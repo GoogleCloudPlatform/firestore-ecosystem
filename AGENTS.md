@@ -87,6 +87,7 @@ All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0
     - `ci: post Cloud Build run link on PR when /gcbrun is commented`
 - **Breaking changes**: Append `!` after the type/scope (e.g., `feat(firesync)!: remove deprecated flag`) and/or include a `BREAKING CHANGE: <details>` footer.
 - **Descriptions**: Use imperative, lowercase-starting descriptions after `: ` with no trailing period. Because PRs squash-merge into `main`, the PR title becomes the permanent commit subject on `main`.
+- **Draft PRs & Reviewers**: Always open newly created pull requests in **draft mode** (for example, `gh pr create --draft`) and do not automatically add reviewers. Let the author review the diff, mark the PR ready for review, and assign reviewers manually (`.github/CODEOWNERS` automatically requests code-owner reviews once a PR is marked ready for review).
 
 ## Security, Licensing & Open-Source Hygiene
 
