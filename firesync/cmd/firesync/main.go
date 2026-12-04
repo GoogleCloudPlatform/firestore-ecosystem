@@ -127,10 +127,15 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 	deps.maximizeFDLimit(log)
 
 	log.Info("Loading configuration...")
-	cfg, err := config.LoadConfig(opts.ConfigPath)
+	cfg, err := config.LoadConfigWithOptions(opts.ConfigPath, config.LoadOptions{
+		AllowInsecureTransport: opts.AllowInsecureTransport,
+	})
 	if err != nil {
 		log.Errorf("Failed to load configuration: %v", err)
 		return fmt.Errorf("failed to load configuration: %w", err)
+	}
+	for _, warning := range cfg.InsecureTransportWarnings() {
+		log.Warnf("WARNING: %s", warning)
 	}
 
 	if opts.FullDocumentMode != "" {

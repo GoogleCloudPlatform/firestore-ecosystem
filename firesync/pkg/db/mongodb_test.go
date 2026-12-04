@@ -16,6 +16,7 @@ package db
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -177,5 +178,63 @@ func TestNewMongoDB_DisconnectsOnPingFailure(t *testing.T) {
 	}
 	if poolClosed.Load() < poolCreated.Load() {
 		t.Fatalf("poolClosed=%d < poolCreated=%d: client was not disconnected on ping failure", poolClosed.Load(), poolCreated.Load())
+	}
+}
+
+func TestBuildClientOptions_EnforcesTLS12Minimum(t *testing.T) {
+	tests := []struct {
+		name          string
+		uri           string
+		socketTimeout time.Duration
+		wantTLS       bool
+		wantMinTLS    uint16
+	}{
+		{
+			name:          "tls_true_with_socket_timeout",
+			uri:           "mongodb://127.0.0.1:27017/db?tls=true",
+			socketTimeout: 120 * time.Second,
+			wantTLS:       true,
+			wantMinTLS:    tls.VersionTLS12,
+		},
+		{
+			name:          "ssl_true_async_index_no_socket_timeout",
+			uri:           "mongodb://127.0.0.1:27017/db?ssl=true",
+			socketTimeout: 0,
+			wantTLS:       true,
+			wantMinTLS:    tls.VersionTLS12,
+		},
+		{
+			name:          "plaintext_uri_leaves_tls_nil",
+			uri:           "mongodb://127.0.0.1:27017/db",
+			socketTimeout: 120 * time.Second,
+			wantTLS:       false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := buildClientOptions(tc.uri, 1, 4, 10*time.Second, tc.socketTimeout, nil)
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("opts.Validate() error = %v", err)
+			}
+			if tc.wantTLS {
+				if opts.TLSConfig == nil {
+					t.Fatal("opts.TLSConfig = nil, want non-nil *tls.Config")
+				}
+				if opts.TLSConfig.MinVersion != tc.wantMinTLS {
+					t.Errorf("opts.TLSConfig.MinVersion = %#x, want %#x", opts.TLSConfig.MinVersion, tc.wantMinTLS)
+				}
+			} else if opts.TLSConfig != nil {
+				t.Errorf("opts.TLSConfig = %+v, want nil for plaintext URI", opts.TLSConfig)
+			}
+
+			if tc.socketTimeout > 0 {
+				if opts.SocketTimeout == nil || *opts.SocketTimeout != tc.socketTimeout {
+					t.Errorf("opts.SocketTimeout = %v, want %v", opts.SocketTimeout, tc.socketTimeout)
+				}
+			} else if opts.SocketTimeout != nil {
+				t.Errorf("opts.SocketTimeout = %v, want nil when socketTimeout=0", *opts.SocketTimeout)
+			}
+		})
 	}
 }

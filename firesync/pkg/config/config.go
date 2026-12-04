@@ -92,6 +92,9 @@ type Config struct {
 
 	// Optional HTTP and JSON file telemetry configuration
 	Telemetry TelemetryConfig `json:"telemetry"`
+
+	// Explicit opt-in required to allow plaintext or weakened-TLS database URIs
+	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
 }
 
 // TelemetryConfig represents optional HTTP and JSON file telemetry settings.
@@ -172,8 +175,18 @@ type IndexSyncConfig struct {
 	IndexNames       []string `json:"indexNames"`
 }
 
+// LoadOptions holds CLI-supplied overrides applied before config validation.
+type LoadOptions struct {
+	AllowInsecureTransport *bool
+}
+
 // LoadConfig loads the configuration from a file
 func LoadConfig(configPath string) (*Config, error) {
+	return LoadConfigWithOptions(configPath, LoadOptions{})
+}
+
+// LoadConfigWithOptions loads the configuration from a file, applies opts, and validates it.
+func LoadConfigWithOptions(configPath string, opts LoadOptions) (*Config, error) {
 	// Set default config path if not provided
 	if configPath == "" {
 		configPath = DefaultConfigPath
@@ -191,6 +204,10 @@ func LoadConfig(configPath string) (*Config, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
 		return nil, fmt.Errorf("error parsing config file (unrecognized configuration fields present): %w", err)
+	}
+
+	if opts.AllowInsecureTransport != nil {
+		config.AllowInsecureTransport = *opts.AllowInsecureTransport
 	}
 
 	// Validate the config
@@ -397,6 +414,10 @@ func validateConfig(config *Config) error {
 	}
 
 	if err := config.Telemetry.Validate(); err != nil {
+		return err
+	}
+
+	if err := config.ValidateTransportSecurity(); err != nil {
 		return err
 	}
 

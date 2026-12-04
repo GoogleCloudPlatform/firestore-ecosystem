@@ -134,7 +134,7 @@ func writeTestConfig(t *testing.T, fullDocMode string, opts ...testConfigOption)
 		"databasePairs": []map[string]any{
 			{
 				"source": map[string]any{
-					"connectionString": "mongodb://alice:s3cr3t-source-pass@source.example.com:27017/srcdb",
+					"connectionString": "mongodb://alice:s3cr3t-source-pass@source.example.com:27017/srcdb?tls=true",
 					"database":         "srcdb",
 				},
 				"target": map[string]any{
@@ -1666,6 +1666,100 @@ func TestRunDirLock(t *testing.T) {
 		}
 		if !migratorCalled {
 			t.Fatal("runMigrator was not called in -dry-run mode")
+		}
+	})
+
+	t.Run("rejects_plaintext_uri_by_default_before_lock_or_migrator", func(t *testing.T) {
+		var stdout bytes.Buffer
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+		cfgPath := filepath.Join(workDir, "plaintext_config.json")
+		const cfgBody = `{"databasePairs":[{"source":{"connectionString":"mongodb://alice:s3cr3t-pw@source.example.com:27017/srcdb","database":"srcdb"},"target":{"connectionString":"mongodb://target.example.com:443/tgtdb?tls=true","database":"tgtdb"}}]}`
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only"}, &stdout, nil, deps)
+		if err == nil {
+			t.Fatal("runWithDeps(plaintext) error = nil, want transport security error")
+		}
+		if strings.Contains(err.Error(), "s3cr3t-pw") {
+			t.Fatalf("error leaked password: %v", err)
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator called despite plaintext rejection")
+		}
+	})
+
+	t.Run("allow_insecure_transport_permits_plaintext_and_warns", func(t *testing.T) {
+		var stdout bytes.Buffer
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+		cfgPath := filepath.Join(workDir, "plaintext_config.json")
+		const cfgBody = `{"databasePairs":[{"source":{"connectionString":"mongodb://alice:s3cr3t-pw@source.example.com:27017/srcdb","database":"srcdb"},"target":{"connectionString":"mongodb://target.example.com:443/tgtdb?tls=true","database":"tgtdb"}}]}`
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-allow-insecure-transport"}, &stdout, nil, deps)
+		if err != nil {
+			t.Fatalf("runWithDeps(-allow-insecure-transport) error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator not called with -allow-insecure-transport")
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "WARNING:") || !strings.Contains(out, "plaintext transport") {
+			t.Errorf("stdout missing insecure transport warning: %s", out)
+		}
+		if strings.Contains(out, "s3cr3t-pw") {
+			t.Fatalf("stdout leaked source password: %s", out)
+		}
+	})
+
+	t.Run("allow_insecure_transport_false_overrides_config_true", func(t *testing.T) {
+		var stdout bytes.Buffer
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+		cfgPath := filepath.Join(workDir, "optin_config.json")
+		const cfgBody = `{"allowInsecureTransport":true,"databasePairs":[{"source":{"connectionString":"mongodb://source.example.com:27017/srcdb","database":"srcdb"},"target":{"connectionString":"mongodb://target.example.com:443/tgtdb?tls=true","database":"tgtdb"}}]}`
+		if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-allow-insecure-transport=false"}, &stdout, nil, deps)
+		if err == nil {
+			t.Fatal("runWithDeps(-allow-insecure-transport=false) error = nil, want rejection")
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator called despite -allow-insecure-transport=false")
 		}
 	})
 }
