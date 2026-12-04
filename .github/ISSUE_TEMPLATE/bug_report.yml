@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in a firestore-ecosystem tool
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please do **not** include credentials,
+        raw connection strings containing passwords/tokens, or customer document
+        payloads. For security vulnerabilities, see
+        [SECURITY.md](../../SECURITY.md).
+
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Affected tool or area
+      options:
+        - firesync
+        - test-infra
+        - Other / repository-wide
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Go version (`go version`), source MongoDB version/topology, and Firestore database setup.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands, CLI flags, and redacted configuration needed to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Paste relevant redacted logs or error messages (strip all passwords, tokens, and document payloads).
+      render: text
+    validations:
+      required: false
