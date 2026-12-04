@@ -45,6 +45,9 @@ The role covers every Firestore database in the project. To limit it to one data
 
 ## 2. Create the VM
 
+> [!TIP]
+> For production migrations requiring private-only networking (no external IP, Private Google Access, VPC Peering/Private Service Connect, IAP SSH, and TLS 1.2+ firewall rules), follow the [VPC Networking and Transport Security Guide](NETWORKING_SECURITY.md).
+
 ```bash
 gcloud compute instances create $VM_NAME \
   --project=$PROJECT_ID \

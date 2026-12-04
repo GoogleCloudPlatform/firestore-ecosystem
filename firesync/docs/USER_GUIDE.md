@@ -96,7 +96,7 @@ fi
 
 ## 2. Provision the Migration VM
 
-Run these commands on your **Workstation** to create the migration VM. Because FireSync authenticates to Firestore with SCRAM, the VM needs no custom Firestore service account or IAM binding. See [Deploying FireSync on Compute Engine](DEPLOYMENT_GCE.md) only for optional VM service-account authentication or Terraform.
+Run these commands on your **Workstation** to create the migration VM. Because FireSync authenticates to Firestore with SCRAM, the VM needs no custom Firestore service account or IAM binding. See [Deploying FireSync on Compute Engine](DEPLOYMENT_GCE.md) for optional VM service-account authentication or Terraform, and the [VPC Networking and Transport Security Guide](NETWORKING_SECURITY.md) for private-IP-only VMs (`--no-address`), Private Google Access, VPC peering, and firewall rules.
 
 ```bash
 gcloud compute instances create "$VM_NAME" \
