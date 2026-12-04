@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new feature, tool, or improvement
+labels: ["enhancement", "triage"]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Target tool or area
+      options:
+        - firesync
+        - test-infra
+        - New tool / repository-wide
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the problem you are trying to solve or the workflow gap.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flags, configuration, or tooling change you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you evaluated.
+    validations:
+      required: false

@@ -18,10 +18,11 @@ again.
 
 ## Code Reviews
 
-All submissions, including submissions by project members, require review. We
-use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
-information on using pull requests.
+All submissions, including submissions by project members, require review. Pull
+requests to `main` require at least one approving review from a
+[`.github/CODEOWNERS`](.github/CODEOWNERS) maintainer and passing CI checks.
+Consult [GitHub Help](https://help.github.com/articles/about-pull-requests/) for
+more information on using pull requests.
 
 ## Pull Request & Commit Conventions
 
@@ -40,6 +41,18 @@ specification:
   `ci: ...`).
 - See [AGENTS.md](AGENTS.md) for repository layout, module boundaries, and
   local build/test commands.
+
+## Issue Triage & Security Response
+
+- **Weekly Issue Triage**: Maintainers review incoming GitHub issues weekly,
+  apply tool and category labels (`bug`, `enhancement`, `documentation`,
+  `firesync`, `test-infra`), request missing reproduction details, and track
+  accepted work.
+- **Security Vulnerability SLA**: Never report security vulnerabilities in
+  public GitHub issues or pull requests. Submit reports through
+  [SECURITY.md](SECURITY.md) (`https://bughunters.google.com/`). Maintainers
+  target a **48-hour initial response SLA** for critical security
+  vulnerabilities and coordinate fixes before public disclosure.
 
 ## Community Guidelines
 
