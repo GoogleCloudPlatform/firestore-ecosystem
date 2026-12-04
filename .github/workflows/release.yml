@@ -34,6 +34,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify tagged commit is on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" --jq '.status')"
+          if [ "$COMPARE_STATUS" != "identical" ] && [ "$COMPARE_STATUS" != "behind" ]; then
+            echo "Tagged commit $COMMIT_SHA is not on main (compare status: $COMPARE_STATUS)." >&2
+            exit 1
+          fi
+
       - name: Validate tag and package source archives
         id: package
         env:
