@@ -1,0 +1,93 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+serviceAccount: "projects/${PROJECT_ID}/serviceAccounts/e2e-runner@${PROJECT_ID}.iam.gserviceaccount.com"
+timeout: "2400s"
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # Phase 1: Run shared test-infra unit tests and pre-compile binaries once.
+  - id: "compile-firesync-and-e2e-tests"
+    name: "mirror.gcr.io/library/golang:1.25"
+    timeout: "300s"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p /workspace/.bin
+      (cd /workspace/test-infra && go test -v ./...)
+      (cd /workspace/firesync && go build -v -o /workspace/.bin/firesync ./cmd/firesync)
+      (cd /workspace/firesync/e2e && go test -c -o /workspace/.bin/firesync-e2e.test .)
+
+  # Phase 2: Validate single-node replica set migration -> Cloud Firestore.
+  - id: "start-mongo-replicaset"
+    name: "mirror.gcr.io/library/docker:27-cli"
+    timeout: "180s"
+    script: |
+      #!/bin/sh
+      set -eu
+      COMPOSE_FILE="test-infra/docker/docker-compose.replicaset.yml"
+      MONGO_RS_HOST="e2e-mongo-rs:27017" docker compose -f "$COMPOSE_FILE" up -d mongo-rs
+      docker network connect cloudbuild e2e-mongo-rs
+      MONGO_RS_HOST="e2e-mongo-rs:27017" docker compose -f "$COMPOSE_FILE" run --rm mongo-rs-init
+
+  - id: "test-e2e-replicaset"
+    name: "gcr.io/google.com/cloudsdktool/cloud-sdk:latest"
+    timeout: "960s"
+    env:
+      - "E2E_GCP_PROJECT=${PROJECT_ID}"
+      - "E2E_FIRESYNC_BIN=/workspace/.bin/firesync"
+      - "E2E_SOURCE_MONGO_URI=mongodb://e2e-mongo-rs:27017/?replicaSet=rs0"
+      - "E2E_SHARDED=false"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      /workspace/.bin/firesync-e2e.test -test.v -test.timeout=15m
+
+  # Phase 3: Tear down replica set and validate sharded cluster migration -> Cloud Firestore.
+  - id: "switch-to-mongo-sharded"
+    name: "mirror.gcr.io/library/docker:27-cli"
+    timeout: "180s"
+    script: |
+      #!/bin/sh
+      set -eu
+      docker network disconnect cloudbuild e2e-mongo-rs >/dev/null 2>&1 || true
+      docker compose -f test-infra/docker/docker-compose.replicaset.yml down -v --remove-orphans
+
+      SHARDED_FILE="test-infra/docker/docker-compose.sharded.yml"
+      docker compose -f "$SHARDED_FILE" up -d configsvr shard1 shard2 mongos
+      docker network connect cloudbuild e2e-mongos
+      docker compose -f "$SHARDED_FILE" run --rm mongo-sharded-init
+
+  - id: "test-e2e-sharded"
+    name: "gcr.io/google.com/cloudsdktool/cloud-sdk:latest"
+    timeout: "960s"
+    env:
+      - "E2E_GCP_PROJECT=${PROJECT_ID}"
+      - "E2E_FIRESYNC_BIN=/workspace/.bin/firesync"
+      - "E2E_SOURCE_MONGO_URI=mongodb://e2e-mongos:27017/"
+      - "E2E_SHARDED=true"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      /workspace/.bin/firesync-e2e.test -test.v -test.timeout=15m
+
+  - id: "teardown-mongo-sharded"
+    name: "mirror.gcr.io/library/docker:27-cli"
+    timeout: "120s"
+    script: |
+      #!/bin/sh
+      set -eu
+      docker network disconnect cloudbuild e2e-mongos >/dev/null 2>&1 || true
+      docker compose -f test-infra/docker/docker-compose.sharded.yml down -v --remove-orphans

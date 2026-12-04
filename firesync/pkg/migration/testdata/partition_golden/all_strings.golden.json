@@ -1,0 +1,104 @@
+{
+  "scenario": "all_strings",
+  "collection": "tenants",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "string": 20000
+    },
+    "globalMinId": "tenant_a_00000",
+    "globalMaxId": "tenant_b_14999"
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "tenants"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "tenants",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "tenants",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "tenants",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 256
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "string",
+        "$lt": "tenant_a_04437"
+      }
+    },
+    {
+      "_id": {
+        "$type": "string",
+        "$gte": "tenant_a_04437",
+        "$lt": "tenant_b_03751"
+      }
+    },
+    {
+      "_id": {
+        "$type": "string",
+        "$gte": "tenant_b_03751",
+        "$lt": "tenant_b_09607"
+      }
+    },
+    {
+      "_id": {
+        "$type": "string",
+        "$gte": "tenant_b_09607"
+      }
+    }
+  ]
+}

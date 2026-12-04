@@ -1,0 +1,32 @@
+{
+  "scenario": "subthreshold_single_scan",
+  "collection": "small_config",
+  "seedSummary": {
+    "totalDocs": 500,
+    "typeCounts": {
+      "objectId": 500
+    },
+    "globalMinId": {
+      "$oid": "65ec87801234567890000001"
+    },
+    "globalMaxId": {
+      "$oid": "65ec897312345678900001f4"
+    }
+  },
+  "partitionerConfig": {
+    "maxPartitions": 8,
+    "minDocsPerPartition": 5000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "small_config"
+    }
+  ],
+  "stage2TypeBoundQueries": [],
+  "stage3SampleQueries": [],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {}
+  ]
+}

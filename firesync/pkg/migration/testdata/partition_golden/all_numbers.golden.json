@@ -1,0 +1,104 @@
+{
+  "scenario": "all_numbers",
+  "collection": "ledger_entries",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "number": 20000
+    },
+    "globalMinId": 1,
+    "globalMaxId": 9007199254841082
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "ledger_entries"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "ledger_entries",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "ledger_entries",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "ledger_entries",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 256
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "number",
+        "$lt": 4438
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 4438,
+        "$lt": 103751.5
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 103751.5,
+        "$lt": 9007199254787162
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 9007199254787162
+      }
+    }
+  ]
+}

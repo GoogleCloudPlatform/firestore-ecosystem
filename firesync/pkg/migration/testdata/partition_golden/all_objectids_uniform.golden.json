@@ -1,0 +1,120 @@
+{
+  "scenario": "all_objectids_uniform",
+  "collection": "audit_logs",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "objectId": 20000
+    },
+    "globalMinId": {
+      "$oid": "6553f1001111111111000001"
+    },
+    "globalMaxId": {
+      "$oid": "6556fe364444444444004e20"
+    }
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "audit_logs"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "audit_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "audit_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "audit_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 256
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "objectId",
+        "$lt": {
+          "$oid": "65549e522222222222001156"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65549e522222222222001156"
+        },
+        "$lt": {
+          "$oid": "655546d64444444444002230"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "655546d64444444444002230"
+        },
+        "$lt": {
+          "$oid": "65562b964444444444003910"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65562b964444444444003910"
+        }
+      }
+    }
+  ]
+}

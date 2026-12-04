@@ -1,0 +1,393 @@
+{
+  "scenario": "all_objectids_skewed_burst",
+  "collection": "events",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "objectId": 20000
+    },
+    "globalMinId": {
+      "$oid": "6553f1001111111111000001"
+    },
+    "globalMaxId": {
+      "$oid": "65ec88e75555555555006d5f"
+    }
+  },
+  "partitionerConfig": {
+    "maxPartitions": 6,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "events"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 384
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "657a188e2aaaaaaaaa8005d6"
+          },
+          "$lt": {
+            "$oid": "65a03c8d333333333300081d"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "657a186799999999998005b0"
+          },
+          "$lt": {
+            "$oid": "65a03c4011111111110007d0"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "6553f48f2222222222000390"
+          },
+          "$lt": {
+            "$oid": "657a186799999999998005b0"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65c663c1aaaaaaaaaa80196a"
+          },
+          "$lt": {
+            "$oid": "65ec87812222222222002743"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65c663c12222222222001951"
+          },
+          "$lt": {
+            "$oid": "65ec87801111111111002710"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "65a040023333333333000b92"
+          },
+          "$lt": {
+            "$oid": "65c663c12222222222001951"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65c663d3b333333333001963"
+          },
+          "$lt": {
+            "$oid": "65ec87801111111111002710"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "65a040275555555555000bb7"
+          },
+          "$lt": {
+            "$oid": "65c663d3b333333333001963"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "657a1893b3333333330005dc"
+          },
+          "$lt": {
+            "$oid": "65a03c4011111111110007d0"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "events",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "6553f4e755555555550003e8"
+          },
+          "$lt": {
+            "$oid": "657a1893b3333333330005dc"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "objectId",
+        "$lt": {
+          "$oid": "65ec87993333333333002c08"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65ec87993333333333002c08"
+        },
+        "$lt": {
+          "$oid": "65ec87cf4444444444003681"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65ec87cf4444444444003681"
+        },
+        "$lt": {
+          "$oid": "65ec88191111111111004510"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65ec88191111111111004510"
+        },
+        "$lt": {
+          "$oid": "65ec885c5555555555005220"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65ec885c5555555555005220"
+        },
+        "$lt": {
+          "$oid": "65ec88a02222222222005f6a"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "65ec88a02222222222005f6a"
+        }
+      }
+    }
+  ]
+}

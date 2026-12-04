@@ -1,0 +1,82 @@
+name: FireSync CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'firesync/**'
+      - 'test-infra/**'
+      - '.github/workflows/firesync-ci.yml'
+  pull_request:
+    paths:
+      - 'firesync/**'
+      - 'test-infra/**'
+      - '.github/workflows/firesync-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firesync
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: firesync/go.mod
+          cache-dependency-path: |
+            firesync/go.sum
+            firesync/e2e/go.sum
+            test-infra/go.sum
+
+      - name: Check formatting (gofmt -s)
+        working-directory: .
+        run: |
+          unformatted="$(gofmt -s -l firesync test-infra)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt -s:"
+            echo "$unformatted"
+            echo "Run: gofmt -s -w firesync test-infra"
+            exit 1
+          fi
+
+      - name: Vet FireSync
+        run: go vet ./...
+
+      - name: Build FireSync (static and cross-platform)
+        run: |
+          CGO_ENABLED=0 go build -v -o /dev/null ./cmd/firesync
+          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/firesync
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./cmd/firesync
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./pkg/migration
+          GOOS=freebsd GOARCH=amd64 go build -o /dev/null ./cmd/firesync
+          GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./cmd/firesync
+          GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./pkg/migration
+          GOOS=aix GOARCH=ppc64 go test -c -o /dev/null ./pkg/migration
+
+      - name: Run FireSync unit tests
+        # Serialize package execution (-p 1) to avoid cross-package CPU starvation
+        # on tight timer tests under -race on 2-vCPU CI runners.
+        run: go test -p 1 -race -v ./...
+
+      - name: Vet and test test-infra
+        working-directory: test-infra
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Vet and compile-test FireSync E2E suite
+        working-directory: firesync/e2e
+        run: |
+          go vet ./...
+          go test -race -v ./...
+          go test -c -o /dev/null .

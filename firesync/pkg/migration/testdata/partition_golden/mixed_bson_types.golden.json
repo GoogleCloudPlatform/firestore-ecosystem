@@ -1,0 +1,421 @@
+{
+  "scenario": "mixed_bson_types",
+  "collection": "legacy_entities",
+  "seedSummary": {
+    "totalDocs": 25000,
+    "typeCounts": {
+      "bool": 2,
+      "number": 6000,
+      "objectId": 13998,
+      "string": 5000
+    },
+    "globalMinId": 10000,
+    "globalMaxId": true
+  },
+  "partitionerConfig": {
+    "maxPartitions": 8,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "legacy_entities"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "number"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "string"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "string"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "object"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "binData"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "bool"
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 512
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65ec8948abcdef0123000b92"
+          },
+          "$lt": {
+            "$oid": "66851e00abcdef0123001394"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65ec8948abcdef0123000b8c"
+          },
+          "$lt": {
+            "$oid": "66851e00abcdef0123001388"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "6553f490abcdef0123000391"
+          },
+          "$lt": {
+            "$oid": "65ec8948abcdef0123000b8c"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "65ec89742bcdef0123000bb8"
+          },
+          "$lt": {
+            "$oid": "66851e00abcdef0123001388"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "legacy_entities",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gt": {
+            "$oid": "6553f4e7abcdef01230003e8"
+          },
+          "$lt": {
+            "$oid": "65ec89742bcdef0123000bb8"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "number",
+        "$lt": 13117
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 13117
+      }
+    },
+    {
+      "_id": {
+        "$type": "string",
+        "$gte": "item_00000"
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$lt": {
+          "$oid": "66851e37abcdef0123001c21"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "66851e37abcdef0123001c21"
+        },
+        "$lt": {
+          "$oid": "66851e8cabcdef0123002984"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "66851e8cabcdef0123002984"
+        },
+        "$lt": {
+          "$oid": "66851ee0abcdef01230036ab"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "66851ee0abcdef01230036ab"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "bool",
+        "$gte": false
+      }
+    }
+  ]
+}

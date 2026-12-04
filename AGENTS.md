@@ -1,0 +1,97 @@
+# AGENTS.md
+
+Guidance for AI coding agents and contributors working in `firestore-ecosystem`.
+
+## Repository Overview
+
+`firestore-ecosystem` is a monorepo of open-source migration tools, operational utilities, and AI skills for [Google Cloud Firestore](https://cloud.google.com/firestore) (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Each tool lives in its own isolated directory so users can build from source with minimal dependencies.
+
+## Tool Discovery Catalog
+
+Use this index to find the right tool for a task. When adding a new tool or skill directory, update **both** [README.md](README.md) and this table.
+
+| Problem / Use Case | Tool Directory | Entry Point & Docs |
+| :--- | :--- | :--- |
+| Bulk backfill + live change-stream CDC replication (`live`), decoupled resume-token capture & live CDC (`capture-resume-token`, `live-only`), index synchronization, compatibility dry-runs, or DLQ replay (`retry-dlq`) from MongoDB to Firestore with MongoDB compatibility | [`firesync/`](firesync/) | CLI: [`firesync/cmd/firesync/`](firesync/cmd/firesync/)<br>Docs: [`firesync/README.md`](firesync/README.md), [`firesync/docs/USER_GUIDE.md`](firesync/docs/USER_GUIDE.md), [`firesync/docs/README_STATS.md`](firesync/docs/README_STATS.md) |
+| Provisioning ephemeral Firestore MongoDB-compatibility databases or local Docker MongoDB topologies (replica set / sharded cluster) for E2E tests | [`test-infra/`](test-infra/) | Go helper: [`test-infra/firestore/`](test-infra/firestore/)<br>Docker Compose: [`test-infra/docker/`](test-infra/docker/) |
+
+## Repository Structure & Module Boundaries
+
+```text
+firestore-ecosystem/
+├── .github/workflows/     # Path-scoped unit CI and PR title check
+├── firesync/              # FireSync Go module (MongoDB -> Firestore migration & CDC)
+│   ├── cmd/firesync/      # CLI entrypoint
+│   ├── pkg/               # Core config, db, logger, and migration packages
+│   ├── docs/              # Production runbook and telemetry guides
+│   └── e2e/               # Isolated Go module + Cloud Build E2E suite (cloudbuild.yaml)
+├── test-infra/            # Shared Go & Docker helpers for E2E integration tests
+├── AGENTS.md              # Agent instructions and tool discovery catalog
+├── CONTRIBUTING.md        # CLA and contributor guidelines
+├── LICENSE                # Apache-2.0 license
+└── README.md              # User-facing overview and tool index
+```
+
+Key architectural rules:
+- **Independent Go Modules**: Keep each tool's `go.mod` self-contained. Do **not** create a root `go.mod` or `go.work` committed to the repository.
+- **Separate E2E Modules**: Keep live E2E tests in `<tool>/e2e/` with their own `go.mod` (using `replace` directives to `../../test-infra`). This keeps customer-compiled tool binaries free of test-only dependencies and excludes live GCP tests from unauthenticated unit-test runs (`go test ./...` in `<tool>/`).
+- **Path-Scoped CI**: Each tool owns a path-filtered GitHub Actions workflow under `.github/workflows/<tool>-ci.yml` (do not restrict `pull_request` to `branches: [main]` so stacked PRs still run CI).
+
+## Build, Test & Verification Commands
+
+Always run formatting, `go vet`, and race-enabled unit tests in every module you touch before opening or updating a PR:
+
+```bash
+# FireSync build & unit tests
+cd firesync
+gofmt -s -w .
+go vet ./...
+go test -race ./...
+go build -o firesync ./cmd/firesync
+
+# Shared test-infra unit tests
+cd ../test-infra
+gofmt -s -w .
+go vet ./...
+go test -race ./...
+
+# Verify FireSync E2E test binary compiles cleanly
+cd ../firesync/e2e
+gofmt -s -w .
+go vet ./...
+go test -c -o /dev/null .
+```
+
+- **Cloud Build E2E Presubmit**: Live E2E tests against ephemeral Firestore databases run in Google Cloud Build via [`firesync/e2e/cloudbuild.yaml`](firesync/e2e/cloudbuild.yaml). On pull requests touching `firesync/**` or `test-infra/**`, a repository collaborator triggers the suite by commenting `/gcbrun`.
+
+## Pull Request & Commit Conventions (Conventional Commits v1.0.0)
+
+All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (enforced in CI by [`.github/workflows/pr-title.yml`](.github/workflows/pr-title.yml)):
+
+```text
+<type>[optional scope][!]: <description>
+
+[optional body]
+
+[optional footer(s)]
+```
+
+- **Allowed `<type>` values**: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
+- **Scope rules**:
+  - **Tool or package changes**: Include the directory name as the scope, e.g.:
+    - `feat(firesync): support pre-capturing change stream resume tokens`
+    - `fix(test-infra): retry Firestore database deletion on ABORTED`
+    - `test(firesync): add sharded cluster E2E migration test`
+  - **Repo-wide changes**: Omit the scope, e.g.:
+    - `docs: add top-level AGENTS.md and Conventional Commits guide`
+    - `ci: post Cloud Build run link on PR when /gcbrun is commented`
+- **Breaking changes**: Append `!` after the type/scope (e.g., `feat(firesync)!: remove deprecated flag`) and/or include a `BREAKING CHANGE: <details>` footer.
+- **Descriptions**: Use imperative, lowercase-starting descriptions after `: ` with no trailing period. Because PRs squash-merge into `main`, the PR title becomes the permanent commit subject on `main`.
+
+## Security, Licensing & Open-Source Hygiene
+
+- **License Headers**: Include the standard Apache-2.0 copyright header on new source and configuration files (`.go`, `.sh`, `cloudbuild.yaml`, Docker Compose files).
+- **Zero Credential / Payload Leakage**: Tools run in customer environments against sensitive workloads. Never log, cache, or expose raw connection strings containing passwords/tokens, OAuth2 access tokens, or customer document payloads. Always mask credentials before logging URIs.
+- **Keyless CI & Transport Security**: Never commit or use static GCP service account keys or long-lived tokens. External service connections must default to TLS 1.2+.
+- **Public Repository Scrubbing**: Never include internal corporate shortlinks, internal issue/changelist references, private hostnames, or non-public URLs in code, comments, tests, commit messages, or PR descriptions.
+- **Versioning & Releases**: Tools are released from source using tool-scoped date tags formatted as `<tool-name>/YYYY.MM.DD.VV` (for example, `firesync/2026.11.11.00`). Do not attach precompiled binaries to GitHub Releases unless explicitly specified.

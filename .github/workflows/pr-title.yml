@@ -1,0 +1,42 @@
+name: PR Title Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  check-pr-title:
+    name: Conventional Commits PR Title
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate PR title against Conventional Commits v1.0.0
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = context.payload.pull_request?.title || '';
+            const pattern = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9][a-zA-Z0-9._/-]*\))?!?: \S.*$/;
+
+            if (!pattern.test(title)) {
+              core.setFailed(
+                [
+                  `Invalid PR title: "${title}"`,
+                  '',
+                  'Pull request titles must follow Conventional Commits v1.0.0 (https://www.conventionalcommits.org/en/v1.0.0/):',
+                  '  <type>[optional scope][!]: <description>',
+                  '',
+                  'Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert',
+                  '',
+                  'Examples:',
+                  '  feat(firesync): support resume token pre-capture mode',
+                  '  fix(test-infra): retry Firestore delete on ABORTED',
+                  '  docs: add top-level AGENTS.md',
+                  '  ci: enforce Conventional Commits on PR titles',
+                ].join('\n')
+              );
+              return;
+            }
+
+            core.info(`PR title matches Conventional Commits v1.0.0: "${title}"`);

@@ -1,0 +1,61 @@
+{
+  "scenario": "nan_endpoint_fallback",
+  "collection": "sensor_metrics",
+  "seedSummary": {
+    "totalDocs": 15000,
+    "typeCounts": {
+      "number": 15000
+    },
+    "globalMinId": {
+      "$numberDouble": "NaN"
+    },
+    "globalMaxId": 14999.0
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "sensor_metrics"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "sensor_metrics",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "sensor_metrics",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {}
+  ]
+}

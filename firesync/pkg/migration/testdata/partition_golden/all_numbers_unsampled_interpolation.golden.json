@@ -1,0 +1,104 @@
+{
+  "scenario": "all_numbers_unsampled_interpolation",
+  "collection": "sequences",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "number": 20000
+    },
+    "globalMinId": 9007199254741992,
+    "globalMaxId": 9007199254761991
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "sequences"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "sequences",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "sequences",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "sequences",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 256
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "number",
+        "$lt": 9007199254746991
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 9007199254746991,
+        "$lt": 9007199254751991
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 9007199254751991,
+        "$lt": 9007199254756991
+      }
+    },
+    {
+      "_id": {
+        "$type": "number",
+        "$gte": 9007199254756991
+      }
+    }
+  ]
+}

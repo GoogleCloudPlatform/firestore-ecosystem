@@ -1,0 +1,146 @@
+{
+  "scenario": "all_objectids_unsampled_interpolation",
+  "collection": "burst_logs",
+  "seedSummary": {
+    "totalDocs": 20000,
+    "typeCounts": {
+      "objectId": 20000
+    },
+    "globalMinId": {
+      "$oid": "6638d2c099887766550003e8"
+    },
+    "globalMaxId": {
+      "$oid": "6638d2c09988776655005207"
+    }
+  },
+  "partitionerConfig": {
+    "maxPartitions": 4,
+    "minDocsPerPartition": 1000,
+    "sampleSize": 64
+  },
+  "stage1SizingQueries": [
+    {
+      "count": "burst_logs"
+    }
+  ],
+  "stage2TypeBoundQueries": [
+    {
+      "find": "burst_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    },
+    {
+      "find": "burst_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {},
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": -1
+      }
+    }
+  ],
+  "stage3SampleQueries": [
+    {
+      "aggregate": "burst_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "pipeline": [
+        {
+          "$sample": {
+            "size": 256
+          }
+        },
+        {
+          "$project": {
+            "_id": 1
+          }
+        }
+      ],
+      "cursor": {}
+    }
+  ],
+  "stage4GapProbeQueries": [
+    {
+      "find": "burst_logs",
+      "collation": {
+        "locale": "simple"
+      },
+      "filter": {
+        "_id": {
+          "$type": "objectId",
+          "$gte": {
+            "$oid": "6638d2c09988776655002af7"
+          },
+          "$lt": {
+            "$oid": "6638d2c09988776655005207"
+          }
+        }
+      },
+      "limit": 1,
+      "projection": {
+        "_id": 1
+      },
+      "singleBatch": true,
+      "sort": {
+        "_id": 1
+      }
+    }
+  ],
+  "stage5SplitFilters": [
+    {
+      "_id": {
+        "$type": "objectId",
+        "$lt": {
+          "$oid": "6638d2c0998877665500176f"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "6638d2c0998877665500176f"
+        },
+        "$lt": {
+          "$oid": "6638d2c09988776655002af7"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "6638d2c09988776655002af7"
+        },
+        "$lt": {
+          "$oid": "6638d2c09988776655003e7f"
+        }
+      }
+    },
+    {
+      "_id": {
+        "$type": "objectId",
+        "$gte": {
+          "$oid": "6638d2c09988776655003e7f"
+        }
+      }
+    }
+  ]
+}

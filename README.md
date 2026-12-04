@@ -1,0 +1,21 @@
+# Firestore Ecosystem
+
+This repository serves as a central hub for resources related to Google Cloud Firestore, providing links to various tools, libraries, and documentation that contribute to the Firestore Ecosystem.
+
+## Contents
+
+* [Migration Tools](#migration-tools)
+* [Contributing](#contributing)
+* [License](#license)
+
+## Migration Tools
+
+* **[FireSync](./firesync)** - A high-throughput data migration suite designed for moving large-scale datasets from MongoDB to Firestore (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Features multi-threaded parallel bulk migration with near-zero downtime, persistent checkpointing, fault-tolerant resumption, and comprehensive error handling.
+
+## Contributing
+
+Contributions to this repository are always welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on how to contribute and information on the Contributor License Agreement (CLA).
+
+## License
+
+This project is licensed under the [Apache 2.0 License](LICENSE). Use of Google Cloud Firestore and related Google Cloud services is subject to the [Google Cloud Terms of Service](https://cloud.google.com/terms).

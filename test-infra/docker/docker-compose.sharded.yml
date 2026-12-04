@@ -1,0 +1,106 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: firesync-e2e-sharded
+
+services:
+  configsvr:
+    image: mirror.gcr.io/library/mongo:7.0
+    container_name: e2e-mongo-configsvr
+    command: ["mongod", "--configsvr", "--replSet", "cfgrs", "--port", "27019", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+
+  shard1:
+    image: mirror.gcr.io/library/mongo:7.0
+    container_name: e2e-mongo-shard1
+    command: ["mongod", "--shardsvr", "--replSet", "shard1rs", "--port", "27018", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+
+  shard2:
+    image: mirror.gcr.io/library/mongo:7.0
+    container_name: e2e-mongo-shard2
+    command: ["mongod", "--shardsvr", "--replSet", "shard2rs", "--port", "27018", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+
+  mongos:
+    image: mirror.gcr.io/library/mongo:7.0
+    container_name: e2e-mongos
+    depends_on:
+      - configsvr
+    command: ["mongos", "--configdb", "cfgrs/e2e-mongo-configsvr:27019", "--port", "27017", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:27018:27017"
+
+  mongo-sharded-init:
+    image: mirror.gcr.io/library/mongo:7.0
+    depends_on:
+      - configsvr
+      - shard1
+      - shard2
+      - mongos
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        wait_until() {
+          local desc="$$1"
+          shift
+          local attempts=0
+          until "$$@"; do
+            attempts=$$((attempts + 1))
+            if [[ "$$attempts" -ge 60 ]]; then
+              echo "Timed out waiting for: $$desc" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+        }
+
+        ping_ok() {
+          mongosh --host "$$1" --quiet --eval "db.adminCommand('ping').ok" | grep -q 1
+        }
+        is_writable_primary() {
+          mongosh --host "$$1" --quiet --eval "db.hello().isWritablePrimary" | grep -q true
+        }
+        shards_ready() {
+          [[ "$$(mongosh --host e2e-mongos:27017 --quiet --eval "db.getSiblingDB('config').shards.countDocuments()")" == "2" ]]
+        }
+
+        init_rs() {
+          local host="$$1"
+          local rs="$$2"
+          wait_until "$$rs ping ($$host)" ping_ok "$$host"
+          mongosh --host "$$host" --quiet --eval "
+            try {
+              rs.status();
+            } catch (e) {
+              if (e.codeName && e.codeName !== 'NotYetInitialized') {
+                throw e;
+              }
+              rs.initiate({_id: '$$rs', members: [{_id: 0, host: '$$host'}]});
+            }
+          "
+          wait_until "$$rs writable primary ($$host)" is_writable_primary "$$host"
+        }
+
+        init_rs "e2e-mongo-configsvr:27019" "cfgrs"
+        init_rs "e2e-mongo-shard1:27018" "shard1rs"
+        init_rs "e2e-mongo-shard2:27018" "shard2rs"
+
+        wait_until "mongos ping" ping_ok "e2e-mongos:27017"
+        mongosh --host e2e-mongos:27017 --quiet --eval "
+          const existing = db.getSiblingDB('config').shards.countDocuments();
+          if (existing === 0) {
+            sh.addShard('shard1rs/e2e-mongo-shard1:27018');
+            sh.addShard('shard2rs/e2e-mongo-shard2:27018');
+          }
+        "
+        wait_until "2 registered shards on mongos" shards_ready

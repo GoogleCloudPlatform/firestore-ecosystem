@@ -1,0 +1,1215 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package migration
+
+import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
+	"github.com/google/go-cmp/cmp"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+)
+
+// helper function to assert success in non-collision tests
+func mustTransform(t *testing.T, doc interface{}, log *logger.Logger, dbName, collName string, docID interface{}) interface{} {
+	t.Helper()
+	transformer := NewFieldTransformer(true, true, false, log)
+	res, err := transformer.Transform(doc, dbName, collName, docID)
+	if err != nil {
+		t.Fatalf("Transform failed unexpectedly: %v", err)
+	}
+	return res
+}
+
+// helper function to assert batch success in non-collision tests
+func mustTransformBatch(t *testing.T, batch []interface{}, log *logger.Logger, dbName, collName string) []interface{} {
+	t.Helper()
+	transformer := NewFieldTransformer(true, true, false, log)
+	res, err := transformer.TransformBatch(batch, dbName, collName)
+	if err != nil {
+		t.Fatalf("TransformBatch failed unexpectedly: %v", err)
+	}
+	return res
+}
+
+func TestTransformRenameFieldNames(t *testing.T) {
+	log := logger.New()
+
+	// Define table-driven test cases for clear visibility of input vs expected output
+	tests := []struct {
+		name     string
+		input    interface{}
+		expected interface{}
+	}{
+		{
+			name: "bson.M mapping: __name__ and ___ should not be renamed",
+			input: bson.M{
+				"__name__":      "alice",
+				"___":           "triple-underscore",
+				"normal":        "value",
+				"_____3_______": "3	underscores",
+			},
+			expected: bson.M{
+				"__name__":      "alice",
+				"___":           "triple-underscore",
+				"normal":        "value",
+				"_____3_______": "3	underscores",
+			},
+		},
+		{
+			name: "map[string]interface{} mapping: __height__ should not be renamed",
+			input: map[string]interface{}{
+				"__height__": 180,
+			},
+			expected: map[string]interface{}{
+				"__height__": 180,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			output := mustTransform(t, tc.input, log, "db", "coll", "id")
+			if diff := cmp.Diff(tc.expected, output); diff != "" {
+				t.Errorf("\n[FAIL] %s mismatch (-want +got):\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestTransformBsonDOrderedRenaming(t *testing.T) {
+	log := logger.New()
+
+	// bson.D needs individual element verification to maintain precise field ordering assertion
+	input := bson.D{
+		{Key: "__age__", Value: 30},
+		{Key: "____", Value: "four-underscores"},
+	}
+
+	expected := bson.D{
+		{Key: "__age__", Value: 30},
+		{Key: "____", Value: "four-underscores"},
+	}
+
+	output := mustTransform(t, input, log, "db", "coll", "id").(bson.D)
+
+	if diff := cmp.Diff(expected, output); diff != "" {
+		t.Errorf("\n[FAIL] bson.D Ordered Renaming mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformStringifyLongNestedKeys(t *testing.T) {
+	log := logger.New()
+	longKey := strings.Repeat("a", 1001)
+
+	// 1. Root-level long key: Must remain unmodified (warnings only, no stringification)
+	rootInput := bson.M{longKey: "root-long"}
+	rootExpected := bson.M{longKey: "root-long"}
+	rootOutput := mustTransform(t, rootInput, log, "db", "coll", "id")
+
+	if diff := cmp.Diff(rootExpected, rootOutput); diff != "" {
+		t.Errorf("\n[FAIL] Root-level long key handling mismatch (-want +got):\n%s", diff)
+	}
+
+	// 2. Nested document with long key: Entire sub-document should be stringified to JSON
+	nestedInput := bson.M{
+		"nested": bson.M{
+			longKey: "nested-long",
+		},
+	}
+	nestedOutput := mustTransform(t, nestedInput, log, "db", "coll", "id").(bson.M)
+
+	expectedVal, ok := nestedOutput["nested"].(string)
+	if !ok {
+		t.Fatalf("\n[FAIL] Long key nested stringify did not produce JSON string, got type: %T", nestedOutput["nested"])
+	}
+
+	var decoded bson.M
+	if err := json.Unmarshal([]byte(expectedVal), &decoded); err != nil {
+		t.Fatalf("\n[FAIL] Failed to unmarshal stringified nested object: %v", err)
+	}
+
+	if decoded[longKey] != "nested-long" {
+		t.Errorf("\n[FAIL] Decoded nested stringify does not contain expected key/value, got: %v", decoded)
+	}
+
+	// 3. Nested bson.D with long key: Entire sub-document should be stringified to JSON
+	nestedDInput := bson.D{
+		{Key: "nested", Value: bson.D{
+			{Key: longKey, Value: "nested-long-d"},
+		}},
+	}
+	nestedDOutput := mustTransform(t, nestedDInput, log, "db", "coll", "id").(bson.D)
+
+	var nestedDVal string
+	for _, elem := range nestedDOutput {
+		if elem.Key == "nested" {
+			nestedDVal = elem.Value.(string)
+		}
+	}
+
+	var decodedD bson.M
+	if err := json.Unmarshal([]byte(nestedDVal), &decodedD); err != nil {
+		t.Fatalf("\n[FAIL] Failed to unmarshal stringified nested bson.D object: %v", err)
+	}
+
+	if decodedD[longKey] != "nested-long-d" {
+		t.Errorf("\n[FAIL] Decoded nested bson.D stringify does not contain expected key/value, got: %v", decodedD)
+	}
+
+	// 4. Nested map[string]interface{} with long key: Entire sub-document should be stringified to JSON
+	nestedMapInput := bson.M{
+		"nested": map[string]interface{}{
+			longKey: "nested-long-map",
+		},
+	}
+	nestedMapOutput := mustTransform(t, nestedMapInput, log, "db", "coll", "id").(bson.M)
+
+	nestedMapVal, ok := nestedMapOutput["nested"].(string)
+	if !ok {
+		t.Fatalf("\n[FAIL] Long key nested map did not produce JSON string, got type: %T", nestedMapOutput["nested"])
+	}
+
+	var decodedMap bson.M
+	if err := json.Unmarshal([]byte(nestedMapVal), &decodedMap); err != nil {
+		t.Fatalf("\n[FAIL] Failed to unmarshal stringified nested map object: %v", err)
+	}
+
+	if decodedMap[longKey] != "nested-long-map" {
+		t.Errorf("\n[FAIL] Decoded nested map stringify does not contain expected key/value, got: %v", decodedMap)
+	}
+}
+
+func TestTransformArraysAndBatches(t *testing.T) {
+	log := logger.New()
+
+	// 1. Standard slice: []interface{}
+	arrayInput := bson.M{
+		"arr": []interface{}{
+			bson.M{"__elem__": "val"},
+			"regular-string",
+		},
+	}
+	arrayExpected := bson.M{
+		"arr": []interface{}{
+			bson.M{"__elem__": "val"},
+			"regular-string",
+		},
+	}
+	arrayOutput := mustTransform(t, arrayInput, log, "db", "coll", "id")
+
+	if diff := cmp.Diff(arrayExpected, arrayOutput); diff != "" {
+		t.Errorf("\n[FAIL] []interface{} Array processing mismatch (-want +got):\n%s", diff)
+	}
+
+	// 2. BSON array: bson.A
+	bsonAInput := bson.M{
+		"arr": bson.A{
+			bson.M{"__elem__": "val"},
+			"regular-string",
+		},
+	}
+	bsonAExpected := bson.M{
+		"arr": bson.A{
+			bson.M{"__elem__": "val"},
+			"regular-string",
+		},
+	}
+	bsonAOutput := mustTransform(t, bsonAInput, log, "db", "coll", "id")
+
+	if diff := cmp.Diff(bsonAExpected, bsonAOutput); diff != "" {
+		t.Errorf("\n[FAIL] bson.A Array processing mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformObjectIDPreserved(t *testing.T) {
+	log := logger.New()
+	oid := primitive.NewObjectID()
+	nestedOid := primitive.NewObjectID()
+
+	doc := bson.M{
+		"_id":  oid,
+		"name": "object_id_preservation",
+		"data": bson.M{
+			"nested_id": nestedOid,
+		},
+	}
+	expected := bson.M{
+		"_id":  oid,
+		"name": "object_id_preservation",
+		"data": bson.M{
+			"nested_id": nestedOid,
+		},
+	}
+
+	res := mustTransform(t, doc, log, "db", "coll", oid)
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] ObjectID preservation mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformPositiveInfinity(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"_id":         primitive.NewObjectID(),
+		"name":        "positive_infinity_value",
+		"description": "A document storing a floating-point Positive Infinity value.",
+		"data":        math.Inf(1),
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id").(bson.M)
+	if res["data"] != math.Inf(1) {
+		t.Errorf("expected Positive Infinity to be preserved, got: %v", res["data"])
+	}
+}
+
+func TestTransformNegativeInfinity(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"_id":         primitive.NewObjectID(),
+		"name":        "negative_infinity_value",
+		"description": "A document storing a floating-point Negative Infinity value.",
+		"data":        math.Inf(-1),
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id").(bson.M)
+	if res["data"] != math.Inf(-1) {
+		t.Errorf("expected Negative Infinity to be preserved, got: %v", res["data"])
+	}
+}
+
+func TestTransformNaNValue(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"_id":         primitive.NewObjectID(),
+		"name":        "nan_value",
+		"description": "A document storing a floating-point Not-a-Number (NaN) value.",
+		"data":        math.NaN(),
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id").(bson.M)
+	val, ok := res["data"].(float64)
+	if !ok || !math.IsNaN(val) {
+		t.Errorf("expected NaN to be preserved, got: %v", res["data"])
+	}
+}
+
+func TestTransformCase1StandardDoubleUnderscoredKey(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 1: Standard double-underscored key",
+		"description": "A standard key matching the '__my_key__' format. Expected: Unchanged",
+		"data": bson.M{
+			"__my_key__": "value_1",
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 1: Standard double-underscored key",
+		"description": "A standard key matching the '__my_key__' format. Expected: Unchanged",
+		"data": bson.M{
+			"__my_key__": "value_1",
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 1 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase2StandardRegularKey(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 2: Standard regular key (No transform)",
+		"description": "A clean regular string key without underscores. Expected: Unchanged ('my_key')",
+		"data": bson.M{
+			"my_key": "value_2",
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 2: Standard regular key (No transform)",
+		"description": "A clean regular string key without underscores. Expected: Unchanged ('my_key')",
+		"data": bson.M{
+			"my_key": "value_2",
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 2 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase3NestedObjectWithMatchingKeys(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 3: Nested object with matching keys",
+		"description": "Recursively matches keys at multiple object levels. Expected: Both unchanged",
+		"data": bson.M{
+			"__outer__": bson.M{
+				"__inner__": "nested_value",
+			},
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 3: Nested object with matching keys",
+		"description": "Recursively matches keys at multiple object levels. Expected: Both unchanged",
+		"data": bson.M{
+			"__outer__": bson.M{
+				"__inner__": "nested_value",
+			},
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 3 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase4MixedRegularAndDoubleUnderscoredKeys(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 4: Mixed regular and double-underscored keys",
+		"description": "Ensures regular keys and double-underscored keys in the same object are left untouched.",
+		"data": bson.M{
+			"__my_key__":  "will_rename",
+			"regular_key": "will_not_change",
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 4: Mixed regular and double-underscored keys",
+		"description": "Ensures regular keys and double-underscored keys in the same object are left untouched.",
+		"data": bson.M{
+			"__my_key__":  "will_rename",
+			"regular_key": "will_not_change",
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 4 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase5ArrayContainingMatchingObjects(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 5: Array containing matching objects",
+		"description": "Recurses into array elements without transforming keys. Expected: Both '__id__' keys unchanged",
+		"data": bson.M{
+			"items": []interface{}{
+				bson.M{"__id__": 1, "name": "item_a"},
+				bson.M{"__id__": 2, "name": "item_b"},
+			},
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 5: Array containing matching objects",
+		"description": "Recurses into array elements without transforming keys. Expected: Both '__id__' keys unchanged",
+		"data": bson.M{
+			"items": []interface{}{
+				bson.M{"__id__": 1, "name": "item_a"},
+				bson.M{"__id__": 2, "name": "item_b"},
+			},
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 5 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase6DeeplyNestedMapWithMixedKeyStyles(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 6: Deeply nested map with mixed key styles",
+		"description": "A deep object graph with double-underscored structural keys. Expected: Unchanged",
+		"data": bson.M{
+			"__root__": bson.M{
+				"regular_level": bson.M{
+					"__leaf__": "deep_value",
+				},
+			},
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 6: Deeply nested map with mixed key styles",
+		"description": "A deep object graph with double-underscored structural keys. Expected: Unchanged",
+		"data": bson.M{
+			"__root__": bson.M{
+				"regular_level": bson.M{
+					"__leaf__": "deep_value",
+				},
+			},
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 6 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase7MixedTypesInsideAnArray(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 7: Mixed types inside an array",
+		"description": "Ensures non-object types inside arrays (strings, numbers) are bypassed safely.",
+		"data": bson.M{
+			"__list__": []interface{}{
+				"plain_string",
+				123,
+				bson.M{"__nested_key__": "value_7"},
+			},
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 7: Mixed types inside an array",
+		"description": "Ensures non-object types inside arrays (strings, numbers) are bypassed safely.",
+		"data": bson.M{
+			"__list__": []interface{}{
+				"plain_string",
+				123,
+				bson.M{"__nested_key__": "value_7"},
+			},
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 7 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase8NegativeTestLeadingUnderscoresOnly(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 8: Negative Test - Leading underscores only",
+		"description": "A key starting with '__' but not ending with it. Expected: Unchanged ('__left_only')",
+		"data": bson.M{
+			"__left_only": "value_8",
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 8: Negative Test - Leading underscores only",
+		"description": "A key starting with '__' but not ending with it. Expected: Unchanged ('__left_only')",
+		"data": bson.M{
+			"__left_only": "value_8",
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 8 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase9NegativeTestTrailingUnderscoresOnly(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 9: Negative Test - Trailing underscores only",
+		"description": "A key ending with '__' but not starting with it. Expected: Unchanged ('right_only__')",
+		"data": bson.M{
+			"right_only__": "value_9",
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 9: Negative Test - Trailing underscores only",
+		"description": "A key ending with '__' but not starting with it. Expected: Unchanged ('right_only__')",
+		"data": bson.M{
+			"right_only__": "value_9",
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 9 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformCase10EmptyAndNullValuesWithMatchingKeys(t *testing.T) {
+	log := logger.New()
+	doc := bson.M{
+		"name":        "Case 10: Empty and null values with matching keys",
+		"description": "Ensures the recursive step doesn't crash on null properties or empty objects.",
+		"data": bson.M{
+			"__null_key__":     nil,
+			"__empty_object__": bson.M{},
+		},
+	}
+	expected := bson.M{
+		"name":        "Case 10: Empty and null values with matching keys",
+		"description": "Ensures the recursive step doesn't crash on null properties or empty objects.",
+		"data": bson.M{
+			"__null_key__":     nil,
+			"__empty_object__": bson.M{},
+		},
+	}
+	res := mustTransform(t, doc, log, "db", "coll", "id")
+	if diff := cmp.Diff(expected, res); diff != "" {
+		t.Errorf("\n[FAIL] Case 10 mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformEmptyFieldKeys(t *testing.T) {
+	log := logger.New()
+
+	// 1. bson.M: empty key should be omitted
+	docM := bson.M{
+		"":     "empty-key-value",
+		"keep": "keep-value",
+	}
+	expectedM := bson.M{
+		"keep": "keep-value",
+	}
+	resM := mustTransform(t, docM, log, "db", "coll", "id")
+	if diff := cmp.Diff(expectedM, resM); diff != "" {
+		t.Errorf("expected empty key in bson.M to be removed, mismatch (-want +got):\n%s", diff)
+	}
+
+	// 2. bson.D: empty key should be omitted
+	docD := bson.D{
+		{Key: "", Value: "empty-key-val"},
+		{Key: "keep", Value: "keep-val"},
+	}
+	expectedD := bson.D{
+		{Key: "keep", Value: "keep-val"},
+	}
+	resD := mustTransform(t, docD, log, "db", "coll", "id")
+	if diff := cmp.Diff(expectedD, resD); diff != "" {
+		t.Errorf("expected empty key in bson.D to be removed, mismatch (-want +got):\n%s", diff)
+	}
+
+	// 3. map[string]interface{}: empty key should be omitted
+	docMap := map[string]interface{}{
+		"":     "empty-map-val",
+		"keep": "keep-map-val",
+	}
+	expectedMap := map[string]interface{}{
+		"keep": "keep-map-val",
+	}
+	resMap := mustTransform(t, docMap, log, "db", "coll", "id")
+	if diff := cmp.Diff(expectedMap, resMap); diff != "" {
+		t.Errorf("expected empty key in map to be removed, mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTransformExtractDocID(t *testing.T) {
+	log := logger.New()
+
+	// 1. bson.D with _id key
+	docD := bson.D{
+		{Key: "_id", Value: "d_id"},
+		{Key: "other", Value: "value"},
+	}
+	batchD := []interface{}{docD}
+	resD := mustTransformBatch(t, batchD, log, "db", "coll")
+	if len(resD) != 1 {
+		t.Fatal("TransformBatch failed")
+	}
+
+	// 2. bson.M with _id key
+	docM := bson.M{
+		"_id": "m_id",
+	}
+	batchM := []interface{}{docM}
+	resM := mustTransformBatch(t, batchM, log, "db", "coll")
+	if len(resM) != 1 {
+		t.Fatal("TransformBatch failed")
+	}
+
+	// 3. map[string]interface{} with _id key
+	docMap := map[string]interface{}{
+		"_id": "map_id",
+	}
+	batchMap := []interface{}{docMap}
+	resMap := mustTransformBatch(t, batchMap, log, "db", "coll")
+	if len(resMap) != 1 {
+		t.Fatal("TransformBatch failed")
+	}
+
+	// 4. Unsupported type or no _id
+	batchUnsupported := []interface{}{
+		"string_type",
+		bson.D{{Key: "no_id", Value: "val"}},
+	}
+	resUnsupported := mustTransformBatch(t, batchUnsupported, log, "db", "coll")
+	if len(resUnsupported) != 2 {
+		t.Fatal("TransformBatch failed")
+	}
+}
+
+func TestTransformStringifyUnsupportedJSONValue(t *testing.T) {
+	log := logger.New()
+	longKey := strings.Repeat("a", 1001)
+
+	unsupportedChan := make(chan int)
+
+	doc := bson.M{
+		"nested": bson.M{
+			longKey:       "long-val",
+			"invalid_val": unsupportedChan,
+		},
+	}
+
+	transformer := NewFieldTransformer(true, true, false, log)
+	_, err := transformer.Transform(doc, "db", "coll", "id")
+	if err == nil {
+		t.Error("expected error when stringifying unsupported JSON value in nested object with long keys, got nil")
+	} else if !strings.Contains(err.Error(), "failed to stringify") {
+		t.Errorf("expected failed to stringify error, got: %v", err)
+	}
+}
+
+func TestTransformSeparateFlags(t *testing.T) {
+	log := logger.New()
+	longKey := strings.Repeat("a", 1001)
+
+	// Sample document containing both issues:
+	// - empty key field name ("")
+	// - long nested field name (longKey)
+	getInputDoc := func() bson.M {
+		return bson.M{
+			"":     "empty-key-val",
+			"keep": "keep-val",
+			"nested": bson.M{
+				longKey: "long-val",
+			},
+		}
+	}
+
+	// Case 1: Only DropEmptyFieldNames is true
+	t.Run("Only DropEmptyFieldNames", func(t *testing.T) {
+		transformer := NewFieldTransformer(true, false, false, log)
+		res, err := transformer.Transform(getInputDoc(), "db", "coll", "id")
+		if err != nil {
+			t.Fatalf("Transform failed: %v", err)
+		}
+		doc := res.(bson.M)
+
+		// Empty key should be removed
+		if _, exists := doc[""]; exists {
+			t.Error("expected empty key to be removed")
+		}
+
+		// Keep key should remain
+		if doc["keep"] != "keep-val" {
+			t.Errorf("expected keep-val, got %v", doc["keep"])
+		}
+
+		// Nested long key should NOT be stringified (remains bson.M)
+		nested, ok := doc["nested"].(bson.M)
+		if !ok {
+			t.Fatalf("expected nested to remain bson.M, got type: %T", doc["nested"])
+		}
+		if nested[longKey] != "long-val" {
+			t.Errorf("expected long-val, got %v", nested[longKey])
+		}
+	})
+
+	// Case 2: Only ConvertLongFieldNamesInNestedDocs is true
+	t.Run("Only ConvertLongFieldNamesInNestedDocs", func(t *testing.T) {
+		transformer := NewFieldTransformer(false, true, false, log)
+		res, err := transformer.Transform(getInputDoc(), "db", "coll", "id")
+		if err != nil {
+			t.Fatalf("Transform failed: %v", err)
+		}
+		doc := res.(bson.M)
+
+		// Empty key should NOT be removed
+		if doc[""] != "empty-key-val" {
+			t.Errorf("expected empty key to remain, got %v", doc[""])
+		}
+
+		// Keep key should remain
+		if doc["keep"] != "keep-val" {
+			t.Errorf("expected keep-val, got %v", doc["keep"])
+		}
+
+		// Nested long key should BE stringified (becomes JSON string)
+		nestedVal, ok := doc["nested"].(string)
+		if !ok {
+			t.Fatalf("expected nested to be stringified to JSON string, got type: %T", doc["nested"])
+		}
+		var decoded bson.M
+		if err := json.Unmarshal([]byte(nestedVal), &decoded); err != nil {
+			t.Fatalf("failed to decode nested stringified object: %v", err)
+		}
+		if decoded[longKey] != "long-val" {
+			t.Errorf("expected decoded long-val, got %v", decoded[longKey])
+		}
+	})
+
+	// Case 3: Both disabled
+	t.Run("Both disabled", func(t *testing.T) {
+		transformer := NewFieldTransformer(false, false, false, log)
+		res, err := transformer.Transform(getInputDoc(), "db", "coll", "id")
+		if err != nil {
+			t.Fatalf("Transform failed: %v", err)
+		}
+		doc := res.(bson.M)
+
+		// Empty key should NOT be removed
+		if doc[""] != "empty-key-val" {
+			t.Errorf("expected empty key to remain, got %v", doc[""])
+		}
+
+		// Nested long key should NOT be stringified
+		nested, ok := doc["nested"].(bson.M)
+		if !ok {
+			t.Fatalf("expected nested to remain bson.M, got type: %T", doc["nested"])
+		}
+		if nested[longKey] != "long-val" {
+			t.Errorf("expected long-val, got %v", nested[longKey])
+		}
+	})
+}
+
+func TestTransformProactiveIDConversion(t *testing.T) {
+	log := logger.New()
+	transformer := NewFieldTransformer(false, false, true, log)
+
+	t.Run("Valid types should remain unchanged", func(t *testing.T) {
+		objectID := primitive.NewObjectID()
+		docs := []bson.M{
+			{"_id": objectID, "name": "objectID"},
+			{"_id": "string-id", "name": "string"},
+			{"_id": "", "name": "empty-string"},
+			{"_id": int64(123456), "name": "int64"},
+			{"_id": int64(0), "name": "zero-int64"},
+			{"_id": int32(456), "name": "int32"},
+			{"_id": int(987), "name": "int"},
+			{"_id": float64(12.34), "name": "float64"},
+			{"_id": float32(5.5), "name": "float32"},
+			{"_id": true, "name": "bool"},
+			{"_id": primitive.Binary{Subtype: 4, Data: []byte{1, 2, 3, 4}}, "name": "binary"},
+			{"_id": []byte{5, 6, 7, 8}, "name": "bytes"},
+			{"_id": bson.D{{Key: "tenant", Value: "acme"}, {Key: "seq", Value: int32(1)}}, "name": "composite-bsonD"},
+			{"_id": bson.D{{Key: "tenant", Value: "acme"}, {Key: "tags", Value: bson.A{"a", int32(2)}}}, "name": "composite-bsonD-nested-array"},
+			{"_id": bson.D{{Key: "__reserved__", Value: int32(1)}}, "name": "composite-bsonD-double-underscore-key"},
+			{"_id": bson.D{{Key: "k", Value: "____"}}, "name": "composite-bsonD-four-underscores-value"},
+			{"_id": bson.D{{Key: "k", Value: "__r:user__"}}, "name": "composite-bsonD-user-escaped-string-value"},
+			{"_id": bson.D{{Key: "k", Value: "__r:__"}}, "name": "composite-bsonD-empty-user-escaped-string-value"},
+			{"_id": bson.M{"tenant": "acme", "seq": int32(1)}, "name": "composite-bsonM"},
+		}
+
+		for _, original := range docs {
+			res, err := transformer.Transform(original, "db", "coll", "id")
+			if err != nil {
+				t.Fatalf("Transform failed: %v", err)
+			}
+			doc := res.(bson.M)
+			if diff := cmp.Diff(original["_id"], doc["_id"]); diff != "" {
+				t.Errorf("expected _id to remain unchanged for %s, diff (-want +got):\n%s", original["name"], diff)
+			}
+		}
+	})
+
+	t.Run("Invalid types should be proactively converted", func(t *testing.T) {
+		dec128, err := primitive.ParseDecimal128("123.45")
+		if err != nil {
+			t.Fatalf("failed to parse decimal128: %v", err)
+		}
+		type testCase struct {
+			originalID   interface{}
+			expectedID   string
+			expectedType string
+		}
+		cases := []testCase{
+			{originalID: nil, expectedID: "_converted:null", expectedType: "<nil>"},
+			{originalID: primitive.DateTime(1700000000000), expectedID: "_converted:datetime:1700000000000", expectedType: "primitive.DateTime"},
+			{originalID: primitive.Timestamp{T: 1700000000, I: 5}, expectedID: "_converted:timestamp:1700000000_5", expectedType: "primitive.Timestamp"},
+			{originalID: dec128, expectedID: "_converted:decimal128:123.45", expectedType: "primitive.Decimal128"},
+			{originalID: bson.A{1, 2}, expectedID: "_converted:array:[1,2]", expectedType: "primitive.A"},
+			{originalID: bson.A{bson.D{{Key: "b", Value: 2}, {Key: "a", Value: 1}}}, expectedID: `_converted:array:[{"b":2,"a":1}]`, expectedType: "primitive.A"},
+			{originalID: bson.D{{Key: "$x", Value: "y"}, {Key: "a", Value: 1}}, expectedID: `_converted:document:{"$x":"y","a":1}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "a", Value: 1}, {Key: "_id", Value: "y"}}, expectedID: `_converted:document:{"a":1,"_id":"y"}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "__:r:x__", Value: int32(1)}}, expectedID: `_converted:document:{"__:r:x__":1}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "k", Value: "__reserved_val__"}}, expectedID: `_converted:document:{"k":"__reserved_val__"}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "k", Value: "__r:fs_foo__"}}, expectedID: `_converted:document:{"k":"__r:fs_foo__"}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "k", Value: "__r:a:b__"}}, expectedID: `_converted:document:{"k":"__r:a:b__"}`, expectedType: "primitive.D"},
+			{originalID: bson.D{{Key: "ts", Value: primitive.Timestamp{T: 1700000000, I: 9}}}, expectedID: `_converted:document:{"ts":{"T":1700000000,"I":9}}`, expectedType: "primitive.D"},
+			{originalID: bson.M{"z": 2, "$a": 1}, expectedID: `_converted:document:{"$a":1,"z":2}`, expectedType: "primitive.M"},
+			{originalID: map[string]interface{}{"z": 2, "$a": 1}, expectedID: `_converted:document:{"$a":1,"z":2}`, expectedType: "map[string]interface{}"},
+			{originalID: []interface{}{"a", "b"}, expectedID: "_converted:array:[\"a\",\"b\"]", expectedType: "[]interface{}"},
+		}
+
+		for _, tc := range cases {
+			// 1. Verify bson.M
+			originalM := bson.M{"_id": tc.originalID}
+			resM, err := transformer.Transform(originalM, "db", "coll", "id")
+			if err != nil {
+				t.Fatalf("Transform failed for bson.M: %v", err)
+			}
+			docM := resM.(bson.M)
+			if docM["_id"] != tc.expectedID {
+				t.Errorf("expected converted bson.M _id to be %s, got %v (original type: %s)", tc.expectedID, docM["_id"], tc.expectedType)
+			}
+
+			// 2. Verify bson.D
+			originalD := bson.D{{Key: "_id", Value: tc.originalID}, {Key: "val", Value: 1}}
+			resD, err := transformer.Transform(originalD, "db", "coll", "id")
+			if err != nil {
+				t.Fatalf("Transform failed for bson.D: %v", err)
+			}
+			docD := resD.(bson.D)
+			if docD[0].Value != tc.expectedID {
+				t.Errorf("expected converted bson.D _id to be %s, got %v (original type: %s)", tc.expectedID, docD[0].Value, tc.expectedType)
+			}
+
+			// 3. Verify map[string]interface{}
+			originalMap := map[string]interface{}{"_id": tc.originalID, "val": 1}
+			resMap, err := transformer.Transform(originalMap, "db", "coll", "id")
+			if err != nil {
+				t.Fatalf("Transform failed for map[string]interface{}: %v", err)
+			}
+			docMap := resMap.(map[string]interface{})
+			if docMap["_id"] != tc.expectedID {
+				t.Errorf("expected converted map _id to be %s, got %v (original type: %s)", tc.expectedID, docMap["_id"], tc.expectedType)
+			}
+		}
+	})
+}
+
+func TestTransformBatch_ConvertInvalidIdsOnly(t *testing.T) {
+	log := logger.New()
+	// Only convertInvalidIds is enabled (matches default production backfill settings)
+	transformer := NewFieldTransformer(false, false, true, log)
+
+	dt := primitive.DateTime(1700000000000)
+	validCompositeID := bson.D{{Key: "region", Value: "us"}, {Key: "id", Value: int32(42)}}
+	invalidCompositeID := bson.D{{Key: "$region", Value: "us"}, {Key: "id", Value: int32(42)}}
+
+	batch := []interface{}{
+		bson.D{{Key: "_id", Value: dt}, {Key: "name", Value: "date_doc"}},
+		bson.D{{Key: "_id", Value: validCompositeID}, {Key: "name", Value: "valid_composite_doc"}},
+		bson.D{{Key: "_id", Value: invalidCompositeID}, {Key: "name", Value: "invalid_composite_doc"}},
+	}
+
+	res, err := transformer.TransformBatch(batch, "db", "coll")
+	if err != nil {
+		t.Fatalf("TransformBatch failed: %v", err)
+	}
+	if len(res) != 3 {
+		t.Fatalf("expected 3 documents in batch, got %d", len(res))
+	}
+
+	doc0 := res[0].(bson.D)
+	if doc0[0].Value != "_converted:datetime:1700000000000" {
+		t.Errorf("expected DateTime _id to be converted in TransformBatch, got %v", doc0[0].Value)
+	}
+
+	doc1 := res[1].(bson.D)
+	if diff := cmp.Diff(validCompositeID, doc1[0].Value); diff != "" {
+		t.Errorf("expected valid composite bson.D _id to remain unchanged in TransformBatch, diff (-want +got):\n%s", diff)
+	}
+
+	doc2 := res[2].(bson.D)
+	expectedComposite := `_converted:document:{"$region":"us","id":42}`
+	if doc2[0].Value != expectedComposite {
+		t.Errorf("expected invalid composite bson.D _id to be converted to %s in TransformBatch, got %v", expectedComposite, doc2[0].Value)
+	}
+}
+
+func TestTransformRawBSON(t *testing.T) {
+	log := logger.New()
+	fastPathTransformer := NewFieldTransformer(false, false, true, log)
+	fullTransformer := NewFieldTransformer(true, true, true, log)
+
+	// 1. Clean raw BSON (including valid composite bson.D _id) returned as-is on fast-path
+	cleanRaw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: bson.D{{Key: "tenant", Value: "acme"}, {Key: "seq", Value: int32(1)}}},
+		{Key: "foo", Value: "bar"},
+		{Key: "nested", Value: bson.D{{Key: "k2", Value: 2}, {Key: "k1", Value: 1}}},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal clean raw: %v", err)
+	}
+
+	resClean, err := fastPathTransformer.Transform(cleanRaw, "db", "coll", nil)
+	if err != nil {
+		t.Fatalf("Transform failed on cleanRaw: %v", err)
+	}
+	resRaw, ok := resClean.(bson.Raw)
+	if !ok {
+		t.Fatalf("expected clean raw BSON to be preserved as bson.Raw on fast-path, got %T", resClean)
+	}
+	if !bytes.Equal(resRaw, cleanRaw) {
+		t.Errorf("expected fast-path raw bytes to be byte-for-byte identical")
+	}
+
+	// 2. Raw BSON with invalid composite _id ($-prefixed key) transformed to bson.D preserving slice order
+	compositeRaw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: bson.D{{Key: "$z", Value: 99}, {Key: "a", Value: 1}}},
+		{Key: "payload", Value: "test"},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal composite raw: %v", err)
+	}
+
+	resComposite, err := fullTransformer.Transform(compositeRaw, "db", "coll", nil)
+	if err != nil {
+		t.Fatalf("Transform failed on compositeRaw: %v", err)
+	}
+	docD, ok := resComposite.(bson.D)
+	if !ok {
+		t.Fatalf("expected transformed raw BSON with invalid _id to be bson.D, got %T", resComposite)
+	}
+	expectedID := `_converted:document:{"$z":99,"a":1}`
+	if docD[0].Value != expectedID {
+		t.Errorf("expected converted _id to be %s, got %v", expectedID, docD[0].Value)
+	}
+	if docD[1].Key != "payload" || docD[1].Value != "test" {
+		t.Errorf("expected payload to be preserved in slice order, got %v", docD[1])
+	}
+
+	// 3. Direct cloneDocWithConvertedID on bson.Raw and []byte
+	convCleanBytes := cloneDocWithConvertedID(cleanRaw, func(id any) bool { return !isValidIDType(id) })
+	if convCleanBytes.converted {
+		t.Errorf("expected valid []byte document not to be converted")
+	}
+	if _, ok := convCleanBytes.doc.([]byte); !ok {
+		t.Errorf("expected untouched []byte document to remain []byte, got %T", convCleanBytes.doc)
+	}
+
+	convInvalidRaw := cloneDocWithConvertedID(bson.Raw(compositeRaw), func(id any) bool { return !isValidIDType(id) })
+	if !convInvalidRaw.converted || convInvalidRaw.newID != expectedID {
+		t.Errorf("cloneDocWithConvertedID(bson.Raw) = (%v, %q), want (true, %q)", convInvalidRaw.converted, convInvalidRaw.newID, expectedID)
+	}
+}
+
+func BenchmarkTransformStandardDoc(b *testing.B) {
+	log := logger.New()
+	log.SetLevel("error")
+	transformer := NewFieldTransformer(true, true, true, log)
+	doc := bson.M{
+		"_id":  "valid_string_id",
+		"name": "john doe",
+		"age":  30,
+		"tags": bson.A{"user", "admin"},
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = transformer.Transform(doc, "db", "coll", "valid_string_id")
+	}
+}
+
+func BenchmarkTransformInvalidIDDoc(b *testing.B) {
+	log := logger.New()
+	log.SetLevel("error")
+	transformer := NewFieldTransformer(true, true, true, log)
+	doc := bson.M{
+		"_id":  bson.A{1, 2, 3},
+		"name": "john doe",
+		"age":  30,
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = transformer.Transform(doc, "db", "coll", bson.A{1, 2, 3})
+	}
+}
+
+func BenchmarkTransformLongNestedKeyDoc(b *testing.B) {
+	log := logger.New()
+	log.SetLevel("error")
+	transformer := NewFieldTransformer(true, true, true, log)
+	longKey := string(make([]byte, 1001))
+	doc := bson.M{
+		"_id": "valid_string_id",
+		"nested": bson.M{
+			longKey: "value",
+		},
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = transformer.Transform(doc, "db", "coll", "valid_string_id")
+	}
+}
+
+func TestToComparableIDKey(t *testing.T) {
+	// 1. Ensure primitive.Binary (UUID) is hashable and does not panic in a map
+	binID := primitive.Binary{Subtype: 4, Data: []byte("12345678-1234-1234-1234-123456789abc")}
+	binKey := toComparableIDKey(binID)
+	if binKey == "" {
+		t.Fatalf("expected non-empty key for primitive.Binary")
+	}
+
+	m := make(map[string]bool)
+	m[binKey] = true
+	if !m[binKey] {
+		t.Fatalf("expected binKey to be present in map")
+	}
+
+	// 2. Ensure different BSON types with identical scalar values produce distinct keys (zero collisions)
+	strID := "100"
+	int32ID := int32(100)
+	int64ID := int64(100)
+	doubleID := float64(100.0)
+	oid := primitive.NewObjectID()
+
+	strKey := toComparableIDKey(strID)
+	int32Key := toComparableIDKey(int32ID)
+	int64Key := toComparableIDKey(int64ID)
+	doubleKey := toComparableIDKey(doubleID)
+	oidKey := toComparableIDKey(oid)
+
+	keys := map[string]string{
+		"string":   strKey,
+		"int32":    int32Key,
+		"int64":    int64Key,
+		"double":   doubleKey,
+		"objectID": oidKey,
+		"binary":   binKey,
+	}
+
+	seen := make(map[string]string)
+	for typeName, key := range keys {
+		if origType, exists := seen[key]; exists {
+			t.Fatalf("collision detected between type %s and %s: key=%s", typeName, origType, key)
+		}
+		seen[key] = typeName
+	}
+}
+
+func TestTransformPreservesNativeCompositeIDFromPayloadTransforms(t *testing.T) {
+	log := logger.New()
+	transformer := NewFieldTransformer(true, true, true, log)
+
+	longKey := strings.Repeat("k", 1100)
+	compositeD := bson.D{{Key: "", Value: int32(1)}, {Key: longKey, Value: "kept"}}
+	compositeM := bson.M{"": int32(1), longKey: "kept"}
+	compositeMap := map[string]interface{}{"": int32(1), longKey: "kept"}
+
+	// 1. bson.D root document
+	resD, err := transformer.Transform(bson.D{
+		{Key: "_id", Value: compositeD},
+		{Key: "", Value: "drop-me"},
+		{Key: "payload", Value: bson.D{{Key: longKey, Value: "stringify-me"}}},
+	}, "db", "coll", compositeD)
+	if err != nil {
+		t.Fatalf("Transform(bson.D) error: %v", err)
+	}
+	gotD := resD.(bson.D)
+	if diff := cmp.Diff(compositeD, gotD[0].Value); diff != "" {
+		t.Errorf("bson.D native composite _id was mutated (-want +got):\n%s", diff)
+	}
+	if len(gotD) != 2 || gotD[1].Key != "payload" {
+		t.Fatalf("expected root empty key dropped and payload retained, got %v", gotD)
+	}
+	if _, isStr := gotD[1].Value.(string); !isStr {
+		t.Errorf("expected nested payload with long key to be stringified, got %T", gotD[1].Value)
+	}
+
+	// 2. bson.M root document
+	resM, err := transformer.Transform(bson.M{
+		"_id":     compositeM,
+		"":        "drop-me",
+		"payload": bson.M{longKey: "stringify-me"},
+	}, "db", "coll", compositeM)
+	if err != nil {
+		t.Fatalf("Transform(bson.M) error: %v", err)
+	}
+	gotM := resM.(bson.M)
+	if diff := cmp.Diff(compositeM, gotM["_id"]); diff != "" {
+		t.Errorf("bson.M native composite _id was mutated (-want +got):\n%s", diff)
+	}
+	if _, exists := gotM[""]; exists {
+		t.Errorf("expected root empty key to be dropped from bson.M")
+	}
+	if _, isStr := gotM["payload"].(string); !isStr {
+		t.Errorf("expected nested bson.M payload with long key to be stringified, got %T", gotM["payload"])
+	}
+
+	// 3. map[string]interface{} root document
+	resMap, err := transformer.Transform(map[string]interface{}{
+		"_id":     compositeMap,
+		"":        "drop-me",
+		"payload": map[string]interface{}{longKey: "stringify-me"},
+	}, "db", "coll", compositeMap)
+	if err != nil {
+		t.Fatalf("Transform(map) error: %v", err)
+	}
+	gotMap := resMap.(map[string]interface{})
+	if diff := cmp.Diff(compositeMap, gotMap["_id"]); diff != "" {
+		t.Errorf("map native composite _id was mutated (-want +got):\n%s", diff)
+	}
+	if _, exists := gotMap[""]; exists {
+		t.Errorf("expected root empty key to be dropped from map")
+	}
+	if _, isStr := gotMap["payload"].(string); !isStr {
+		t.Errorf("expected nested map payload with long key to be stringified, got %T", gotMap["payload"])
+	}
+}
+
+func TestCompositeIDNestingDepthLimit(t *testing.T) {
+	buildNestedDocID := func(levels int) bson.D {
+		var current interface{} = bson.A{}
+		// Innermost bson.A{} counts as 1 container level; wrap with (levels - 1) bson.D containers.
+		for i := 1; i < levels; i++ {
+			current = bson.D{{Key: "n", Value: current}}
+		}
+		return current.(bson.D)
+	}
+
+	depth20 := buildNestedDocID(maxCompositeIDDepth)
+	if !isValidIDType(depth20) {
+		t.Fatalf("isValidIDType(depth=%d) = false, want true", maxCompositeIDDepth)
+	}
+
+	depth21 := buildNestedDocID(maxCompositeIDDepth + 1)
+	if isValidIDType(depth21) {
+		t.Fatalf("isValidIDType(depth=%d) = true, want false", maxCompositeIDDepth+1)
+	}
+
+	// Verify checkAll fallback (nil failedIndices) converts depth-21 composite _id while preserving depth-20.
+	r := &RetryManager{ConvertInvalidIds: true}
+	converted, count := r.convertInvalidIdsWithCount([]interface{}{
+		bson.D{{Key: "_id", Value: depth20}},
+		bson.D{{Key: "_id", Value: depth21}},
+	}, nil, "depth_coll")
+	if count != 1 {
+		t.Fatalf("convertInvalidIdsWithCount(checkAll) count = %d, want 1", count)
+	}
+	if _, ok := converted[0].(bson.D)[0].Value.(bson.D); !ok {
+		t.Errorf("depth-20 composite _id should remain bson.D, got %T", converted[0].(bson.D)[0].Value)
+	}
+	if gotStr, ok := converted[1].(bson.D)[0].Value.(string); !ok || !strings.HasPrefix(gotStr, "_converted:document:") {
+		t.Errorf("depth-21 composite _id should convert to _converted:document:..., got %T (%v)", converted[1].(bson.D)[0].Value, converted[1].(bson.D)[0].Value)
+	}
+}
+
+func TestSerializeIDDeterministically_NullAndNonFiniteFloats(t *testing.T) {
+	if got := serializeIDDeterministically(primitive.Null{}); got != "_converted:null" {
+		t.Errorf("serializeIDDeterministically(primitive.Null{}) = %q, want %q", got, "_converted:null")
+	}
+
+	invalidD := bson.D{
+		{Key: "$a", Value: math.NaN()},
+		{Key: "inf", Value: math.Inf(1)},
+		{Key: "ninf", Value: math.Inf(-1)},
+		{Key: "nul", Value: primitive.Null{}},
+	}
+	invalidM := bson.M{
+		"nul":  primitive.Null{},
+		"ninf": math.Inf(-1),
+		"inf":  math.Inf(1),
+		"$a":   math.NaN(),
+	}
+	want := `_converted:document:{"$a":"NaN","inf":"Infinity","ninf":"-Infinity","nul":null}`
+	if gotD := serializeIDDeterministically(invalidD); gotD != want {
+		t.Errorf("serializeIDDeterministically(bson.D) = %q, want %q", gotD, want)
+	}
+	if gotM := serializeIDDeterministically(invalidM); gotM != want {
+		t.Errorf("serializeIDDeterministically(bson.M) = %q, want %q", gotM, want)
+	}
+}
