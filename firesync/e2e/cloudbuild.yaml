@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Temporary verification comment to test the /gcbrun Cloud Build E2E trigger.
 serviceAccount: "projects/${PROJECT_ID}/serviceAccounts/e2e-runner@${PROJECT_ID}.iam.gserviceaccount.com"
 timeout: "2400s"
 options:
@@ -21,7 +20,7 @@ options:
 steps:
   # Phase 1: Run shared test-infra unit tests and pre-compile binaries once.
   - id: "compile-firesync-and-e2e-tests"
-    name: "mirror.gcr.io/library/golang:1.25"
+    name: "mirror.gcr.io/library/golang:1.26"
     timeout: "300s"
     script: |
       #!/usr/bin/env bash
