@@ -1,0 +1,139 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Source Release
+
+on:
+  push:
+    tags:
+      - '*/[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]'
+
+permissions: {}
+
+jobs:
+  publish-source-release:
+    name: Publish Source Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tagged commit is on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" --jq '.status')"
+          if [ "$COMPARE_STATUS" != "identical" ] && [ "$COMPARE_STATUS" != "behind" ]; then
+            echo "Tagged commit $COMMIT_SHA is not on main (compare status: $COMPARE_STATUS)." >&2
+            exit 1
+          fi
+
+      - name: Validate tag and package source archives
+        id: package
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$TAG_NAME" =~ ^[a-z0-9][a-z0-9-]*/[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME (expected <tool-name>/YYYY.MM.DD.VV)" >&2
+            exit 1
+          fi
+
+          TOOL="${TAG_NAME%%/*}"
+          VERSION="${TAG_NAME#*/}"
+
+          if [ "$TOOL" = "test-infra" ] || [ "$TOOL" = ".github" ] || [ ! -d "$TOOL" ]; then
+            echo "Tag tool directory '$TOOL' is not a valid releasable tool." >&2
+            exit 1
+          fi
+
+          ARCHIVE_PREFIX="${TOOL}-${VERSION}"
+          STAGE_BASE="$RUNNER_TEMP/release"
+          STAGE_DIR="$STAGE_BASE/$ARCHIVE_PREFIX"
+          DIST_DIR="$RUNNER_TEMP/dist"
+
+          rm -rf "$STAGE_BASE" "$DIST_DIR"
+          mkdir -p "$STAGE_DIR/$TOOL" "$DIST_DIR"
+
+          for doc in LICENSE README.md CONTRIBUTING.md SECURITY.md; do
+            if [ -f "$doc" ]; then
+              cp "$doc" "$STAGE_DIR/"
+            fi
+          done
+
+          tar -cf - \
+            --exclude='./e2e' \
+            --exclude='./e2e/*' \
+            --exclude='./.git' \
+            --exclude='./.git/*' \
+            -C "$TOOL" . | tar -xf - -C "$STAGE_DIR/$TOOL"
+
+          tar -czf "$DIST_DIR/${ARCHIVE_PREFIX}-src.tar.gz" -C "$STAGE_BASE" "$ARCHIVE_PREFIX"
+          (cd "$STAGE_BASE" && zip -rq "$DIST_DIR/${ARCHIVE_PREFIX}-src.zip" "$ARCHIVE_PREFIX")
+          (cd "$DIST_DIR" && sha256sum "${ARCHIVE_PREFIX}-src.tar.gz" "${ARCHIVE_PREFIX}-src.zip" > "${ARCHIVE_PREFIX}-SHA256SUMS.txt")
+
+          echo "stage_dir=$STAGE_DIR" >> "$GITHUB_OUTPUT"
+          echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
+          echo "archive_prefix=$ARCHIVE_PREFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Scan packaged source artifacts
+        env:
+          STAGE_DIR: ${{ steps.package.outputs.stage_dir }}
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.env|*.env.*|*.pem|*.key|*.p12|*.pfx)
+                echo "Disallowed credential/env file in release archive: ${f#"$STAGE_DIR"/}" >&2
+                exit 1
+                ;;
+            esac
+
+            mime="$(file -b --mime-type "$f")"
+            case "$mime" in
+              application/x-executable|application/x-pie-executable|application/x-mach-binary|application/x-dosexec|application/vnd.microsoft.portable-executable)
+                echo "Disallowed compiled binary ($mime) in release archive: ${f#"$STAGE_DIR"/}" >&2
+                exit 1
+                ;;
+            esac
+
+            if grep -Eq -- '-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|"type"[[:space:]]*:[[:space:]]*"service_account"' "$f"; then
+              echo "Disallowed credential material detected in release archive: ${f#"$STAGE_DIR"/}" >&2
+              exit 1
+            fi
+          done < <(find "$STAGE_DIR" -type f -print0)
+
+          echo "Release source archive scan passed."
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          DIST_DIR: ${{ steps.package.outputs.dist_dir }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" \
+            "$DIST_DIR"/* \
+            --title "$TAG_NAME" \
+            --notes "Source-only distribution for \`$TAG_NAME\`. Build from source following the tool README; no precompiled binaries are included." \
+            --generate-notes
