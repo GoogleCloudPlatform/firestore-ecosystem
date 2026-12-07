@@ -77,11 +77,11 @@ func TestLoadConfigStrict(t *testing.T) {
 		"databasePairs": [
 			{
 				"source": {
-					"connectionString": "mongodb://localhost:27017",
+					"connectionString": "mongodb://localhost:27017?tls=true",
 					"database": "source_db"
 				},
 				"target": {
-					"connectionString": "mongodb://localhost:27018",
+					"connectionString": "mongodb://localhost:27018?tls=true",
 					"database": "target_db"
 				}
 			}
@@ -111,11 +111,11 @@ func TestLoadConfigStrict(t *testing.T) {
 		"databasePairs": [
 			{
 				"source": {
-					"connectionString": "mongodb://localhost:27017",
+					"connectionString": "mongodb://localhost:27017?tls=true",
 					"database": "source_db"
 				},
 				"target": {
-					"connectionString": "mongodb://localhost:27018",
+					"connectionString": "mongodb://localhost:27018?tls=true",
 					"database": "target_db"
 				}
 			}
@@ -152,8 +152,8 @@ func TestLoadConfigIncrementalStreamPartitions(t *testing.T) {
 	json1 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		]
 	}`
@@ -175,8 +175,8 @@ func TestLoadConfigIncrementalStreamPartitions(t *testing.T) {
 	json2 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		],
 		"incrementalStreamPartitions": 4
@@ -214,8 +214,8 @@ func TestLoadConfigBackfillRampUp(t *testing.T) {
 	json1 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		]
 	}`
@@ -241,8 +241,8 @@ func TestLoadConfigBackfillRampUp(t *testing.T) {
 	json2 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		],
 		"backfillRampUp": {
@@ -300,8 +300,8 @@ func TestLoadConfigIDTypeForPartition(t *testing.T) {
 	json1 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		]
 	}`
@@ -320,8 +320,8 @@ func TestLoadConfigIDTypeForPartition(t *testing.T) {
 	json2 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		],
 		"idTypeForPartition": "objectid"
@@ -341,8 +341,8 @@ func TestLoadConfigIDTypeForPartition(t *testing.T) {
 	json3 := `{
 		"databasePairs": [
 			{
-				"source": { "connectionString": "mongodb://localhost:27017", "database": "db" },
-				"target": { "connectionString": "mongodb://localhost:27018", "database": "db" }
+				"source": { "connectionString": "mongodb://localhost:27017?tls=true", "database": "db" },
+				"target": { "connectionString": "mongodb://localhost:27018?tls=true", "database": "db" }
 			}
 		],
 		"idTypeForPartition": "invalid_type"
@@ -361,8 +361,8 @@ func TestLoadConfigFullDocumentMode(t *testing.T) {
 		json         string
 		expectedMode string
 	}{
-		{`{"databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}]}`, "updateLookup"},
-		{`{"fullDocumentMode":"whenAvailable","databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}]}`, "whenAvailable"},
+		{`{"databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}]}`, "updateLookup"},
+		{`{"fullDocumentMode":"whenAvailable","databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}]}`, "whenAvailable"},
 	}
 
 	for _, tt := range tests {
@@ -393,22 +393,22 @@ func TestLoadConfigMaxBackfillSplits(t *testing.T) {
 	}{
 		{
 			name:       "default_8_readers",
-			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}]}`,
+			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}]}`,
 			wantSplits: 128,
 		},
 		{
 			name:       "scaled_64_readers",
-			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}],"maxReadPartitions":64}`,
+			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}],"maxReadPartitions":64}`,
 			wantSplits: 1024,
 		},
 		{
 			name:       "explicit_override",
-			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}],"maxReadPartitions":16,"maxBackfillSplits":256}`,
+			json:       `{"databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}],"maxReadPartitions":16,"maxBackfillSplits":256}`,
 			wantSplits: 256,
 		},
 		{
 			name:    "negative_rejected",
-			json:    `{"databasePairs":[{"source":{"connectionString":"mongodb://h","database":"d"},"target":{"connectionString":"mongodb://h","database":"d"}}],"maxBackfillSplits":-5}`,
+			json:    `{"databasePairs":[{"source":{"connectionString":"mongodb://h?tls=true","database":"d"},"target":{"connectionString":"mongodb://h?tls=true","database":"d"}}],"maxBackfillSplits":-5}`,
 			wantErr: true,
 		},
 	}
@@ -449,7 +449,7 @@ func TestLoadConfigReplicationMethod(t *testing.T) {
 			if tc.method != "" {
 				methodField = `,"replicationMethod":"` + tc.method + `"`
 			}
-			cfgJSON := `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017","database":"src"` + methodField + `},"target":{"connectionString":"mongodb://localhost:27018","database":"dst"}}]}`
+			cfgJSON := `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"` + methodField + `},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}]}`
 			cfgPath := filepath.Join(t.TempDir(), "config.json")
 			if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
 				t.Fatalf("os.WriteFile(%q) failed: %v", cfgPath, err)
@@ -473,7 +473,7 @@ func TestLoadSampleConfig(t *testing.T) {
 }
 
 func TestLoadConfigTelemetry(t *testing.T) {
-	const basePairs = `"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017","database":"src"},"target":{"connectionString":"mongodb://localhost:27018","database":"dst"}}]`
+	const basePairs = `"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}]`
 
 	tests := []struct {
 		name          string

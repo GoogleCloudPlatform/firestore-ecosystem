@@ -357,7 +357,7 @@ func writeFireSyncConfigPayload(t *testing.T, workDir, filename string, payload 
 func runFireSyncToCompletion(ctx context.Context, t *testing.T, firesyncBin, workDir, cfgPath, mode string) string {
 	t.Helper()
 	t.Logf("Running firesync -mode=%s (config=%s)...", mode, filepath.Base(cfgPath))
-	cmd := exec.CommandContext(ctx, firesyncBin, "-config="+cfgPath, "-mode="+mode)
+	cmd := exec.CommandContext(ctx, firesyncBin, "-config="+cfgPath, "-mode="+mode, "-allow-insecure-transport")
 	cmd.Dir = workDir
 	out, err := cmd.CombinedOutput()
 	redactedOut := firestore.RedactURI(string(out))
@@ -436,7 +436,7 @@ func runFireSyncUntilStopped(ctx context.Context, t *testing.T, firesyncBin, wor
 	t.Logf("Running firesync -mode=%s (config=%s)...", mode, filepath.Base(cfgPath))
 
 	var outBuf syncBuffer
-	cmd := exec.Command(firesyncBin, "-config="+cfgPath, "-mode="+mode)
+	cmd := exec.Command(firesyncBin, "-config="+cfgPath, "-mode="+mode, "-allow-insecure-transport")
 	cmd.Dir = workDir
 	cmd.Env = append(os.Environ(), extraEnv...)
 	cmd.Stdout = &outBuf

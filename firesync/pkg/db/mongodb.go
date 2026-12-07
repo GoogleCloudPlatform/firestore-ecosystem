@@ -16,6 +16,7 @@ package db
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strings"
 	"sync"
@@ -48,23 +49,33 @@ type MongoDB struct {
 	fullDocument   options.FullDocument // fullDocument mode for change streams (options.UpdateLookup, options.WhenAvailable, options.Required, options.Default)
 }
 
-// NewMongoDB creates a new MongoDB connection with pool size and idle timeouts configured dynamically
-func NewMongoDB(connectionString, databaseName string, minPoolSize, maxPoolSize uint64, maxConnIdleTime time.Duration, poolMonitor *event.PoolMonitor, log *logger.Logger) (*MongoDB, error) {
-	// Set client options
+// buildClientOptions constructs MongoDB driver options from connectionString and pool
+// parameters, enforcing TLS 1.2+ whenever TLS is enabled.
+func buildClientOptions(connectionString string, minPoolSize, maxPoolSize uint64, maxConnIdleTime, socketTimeout time.Duration, poolMonitor *event.PoolMonitor) *options.ClientOptions {
 	clientOptions := options.Client().
 		ApplyURI(connectionString).
 		SetMaxPoolSize(maxPoolSize).
 		SetMinPoolSize(minPoolSize).
-		SetConnectTimeout(30 * time.Second).
-		SetSocketTimeout(120 * time.Second)
+		SetConnectTimeout(30 * time.Second)
 
+	if socketTimeout > 0 {
+		clientOptions.SetSocketTimeout(socketTimeout)
+	}
 	if maxConnIdleTime > 0 {
 		clientOptions.SetMaxConnIdleTime(maxConnIdleTime)
 	}
-
 	if poolMonitor != nil {
 		clientOptions.SetPoolMonitor(poolMonitor)
 	}
+	if clientOptions.TLSConfig != nil && clientOptions.TLSConfig.MinVersion < tls.VersionTLS12 {
+		clientOptions.TLSConfig.MinVersion = tls.VersionTLS12
+	}
+	return clientOptions
+}
+
+// NewMongoDB creates a new MongoDB connection with pool size and idle timeouts configured dynamically
+func NewMongoDB(connectionString, databaseName string, minPoolSize, maxPoolSize uint64, maxConnIdleTime time.Duration, poolMonitor *event.PoolMonitor, log *logger.Logger) (*MongoDB, error) {
+	clientOptions := buildClientOptions(connectionString, minPoolSize, maxPoolSize, maxConnIdleTime, 120*time.Second, poolMonitor)
 
 	// Connect to MongoDB
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -361,11 +372,7 @@ func (m *MongoDB) CreateIndexFromDefinitionAsync(connectionString, collectionNam
 		startTime := time.Now()
 
 		// Create a dedicated client with no socket timeout for long-running index builds
-		clientOptions := options.Client().
-			ApplyURI(connectionString).
-			SetMaxPoolSize(4).
-			SetMinPoolSize(1).
-			SetConnectTimeout(30 * time.Second)
+		clientOptions := buildClientOptions(connectionString, 1, 4, 0, 0, nil)
 		// Intentionally NO SetSocketTimeout — index builds can take hours
 
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)

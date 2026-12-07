@@ -4,7 +4,8 @@ FireSync reads its settings from a JSON file. By default it looks for `mongodb_r
 
 - **Strict parsing:** unknown or misspelled keys stop FireSync at startup with `json: unknown field "<key>"`. Check the key names in this reference if you see that error.
 - **Defaults:** omitted settings use the defaults listed below. For numeric settings, `0` or a negative value also falls back to the default.
-- **Command-line overrides:** `-full-document-mode` overrides `fullDocumentMode`; `-telemetry-addr`, `-telemetry-allow-non-loopback`, and `-metrics-file` override the corresponding `telemetry.*` settings (see [Telemetry](#telemetry)). Run `./firesync -help` for all flags.
+- **Transport security:** FireSync requires TLS 1.2+ (`tls=true`, `ssl=true`, or `mongodb+srv://` without `tls=false`) and rejects plaintext or certificate/hostname-skipping URIs by default. For unencrypted local development or test instances, set `"allowInsecureTransport": true` or pass `-allow-insecure-transport`.
+- **Command-line overrides:** `-full-document-mode` overrides `fullDocumentMode`; `-allow-insecure-transport` overrides `allowInsecureTransport`; `-telemetry-addr`, `-telemetry-allow-non-loopback`, and `-metrics-file` override the corresponding `telemetry.*` settings (see [Telemetry](#telemetry)). Run `./firesync -help` for all flags.
 
 ## Examples
 
@@ -159,10 +160,10 @@ A complete file that sets every top-level option is in [`sample_config.json`](..
 
 | Key | Required | Default | Description |
 |---|---|---|---|
-| `source.connectionString` | Yes | — | MongoDB connection string for the source. The source must be a replica set or sharded cluster (`mongos`). |
+| `source.connectionString` | Yes | — | MongoDB connection string for the source. Must use TLS 1.2+ unless `allowInsecureTransport` / `-allow-insecure-transport` is set. The source must be a replica set or sharded cluster (`mongos`). |
 | `source.database` | Yes | — | Source database name. |
 | `source.replicationMethod` | No | `"changestream"` | Only `"changestream"` is supported. Any other value is rejected at startup. |
-| `target.connectionString` | Yes | — | Connection string for the target Firestore with MongoDB compatibility database. |
+| `target.connectionString` | Yes | — | Connection string for the target Firestore with MongoDB compatibility database. Must use TLS 1.2+ unless `allowInsecureTransport` / `-allow-insecure-transport` is set. |
 | `target.database` | Yes | — | Target database name: the Firestore database ID. |
 | `target.upsertMode` | No | `false` | Use upserts instead of inserts for every collection in this target, including auto-detected ones. When `true`, it turns on upserts for all collections; a collection-level `false` does not turn it off. |
 | `target.collections` | No | all collections | List of collections to migrate. If omitted, every source collection is migrated under the same name. |
@@ -369,3 +370,11 @@ FireSync validates telemetry settings fail-fast before opening any MongoDB or Fi
 ```
 
 </details>
+
+## Transport security (`allowInsecureTransport`)
+
+By default, FireSync enforces TLS 1.2+ on all database connections and refuses to start if any `source.connectionString` or `target.connectionString` uses plaintext (`mongodb://` without `tls=true` / `ssl=true`, or `mongodb+srv://` with `tls=false` / `ssl=false`) or disables certificate/hostname verification (`tlsInsecure=true`, `sslInsecure=true`, `tlsAllowInvalidCertificates=true`, `tlsAllowInvalidHostnames=true`).
+
+| Key | CLI Flag | Type | Default | Description |
+|---|---|---|---|---|
+| `allowInsecureTransport` | `-allow-insecure-transport` | `bool` | `false` | Explicit opt-in for unencrypted or weakened-TLS local/debug database URIs. Logs a startup `WARNING` for every insecure endpoint; never use in production. |

@@ -14,7 +14,7 @@ From the repository root, start the replica set that the end-to-end tests use:
 docker compose -f test-infra/docker/docker-compose.replicaset.yml up -d
 ```
 
-It runs MongoDB 7.0 as replica set `rs0` on `127.0.0.1:27017`. Use `mongodb://127.0.0.1:27017/?replicaSet=rs0` as the source connection string. Stop it and delete its data with:
+It runs MongoDB 7.0 as replica set `rs0` on `127.0.0.1:27017`. Use `mongodb://127.0.0.1:27017/?replicaSet=rs0` as the source connection string and pass `-allow-insecure-transport` (since the local Docker topology does not configure TLS). Stop it and delete its data with:
 
 ```bash
 docker compose -f test-infra/docker/docker-compose.replicaset.yml down -v

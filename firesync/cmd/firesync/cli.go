@@ -42,6 +42,7 @@ const (
 	flagDryRun                    = "dry-run"
 	flagTelemetryAddr             = "telemetry-addr"
 	flagTelemetryAllowNonLoopback = "telemetry-allow-non-loopback"
+	flagAllowInsecureTransport    = "allow-insecure-transport"
 	flagMetricsFile               = "metrics-file"
 	flagHelp                      = "help"
 
@@ -70,6 +71,7 @@ type cliOptions struct {
 	DryRun                    bool
 	TelemetryAddr             string
 	TelemetryAllowNonLoopback *bool // nil when -telemetry-allow-non-loopback was omitted
+	AllowInsecureTransport    *bool // nil when -allow-insecure-transport was omitted
 	MetricsFile               string
 }
 
@@ -95,6 +97,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	dryRun := fs.Bool(flagDryRun, false, "Dry run mode (skips writes, outputs partitioning recommendations on backfill)")
 	telemetryAddr := fs.String(flagTelemetryAddr, "", "Listen address (host:port) for telemetry HTTP server (/status)")
 	telemetryAllowNonLoopback := fs.Bool(flagTelemetryAllowNonLoopback, false, "Allow -telemetry-addr to bind to non-loopback interfaces")
+	allowInsecureTransport := fs.Bool(flagAllowInsecureTransport, false, "Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)")
 	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots")
 	help := fs.Bool(flagHelp, false, "Display help information")
 
@@ -112,10 +115,15 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	}
 
 	var allowNonLoopbackFlag *bool
+	var allowInsecureTransportFlag *bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == flagTelemetryAllowNonLoopback {
+		switch f.Name {
+		case flagTelemetryAllowNonLoopback:
 			v := *telemetryAllowNonLoopback
 			allowNonLoopbackFlag = &v
+		case flagAllowInsecureTransport:
+			v := *allowInsecureTransport
+			allowInsecureTransportFlag = &v
 		}
 	})
 
@@ -177,6 +185,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 		DryRun:                    *dryRun,
 		TelemetryAddr:             *telemetryAddr,
 		TelemetryAllowNonLoopback: allowNonLoopbackFlag,
+		AllowInsecureTransport:    allowInsecureTransportFlag,
 		MetricsFile:               *metricsFile,
 	}, false, nil
 }
@@ -249,6 +258,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "        Listen address (host:port) for telemetry HTTP server (/status)\n")
 	fmt.Fprintf(w, "  -%s\n", flagTelemetryAllowNonLoopback)
 	fmt.Fprintf(w, "        Allow -%s to bind to non-loopback interfaces\n", flagTelemetryAddr)
+	fmt.Fprintf(w, "  -%s\n", flagAllowInsecureTransport)
+	fmt.Fprintf(w, "        Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)\n")
 	fmt.Fprintf(w, "  -%s string\n", flagMetricsFile)
 	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots\n")
 	fmt.Fprintf(w, "  -%s\n", flagHelp)
