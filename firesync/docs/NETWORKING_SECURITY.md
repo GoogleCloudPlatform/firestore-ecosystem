@@ -61,9 +61,13 @@ gcloud compute instances create "$VM_NAME" \
 > [!NOTE]
 > If the VM also needs to clone GitHub or download Go without an external IP, temporarily attach Cloud NAT during installation or build the FireSync binary on an isolated build machine and copy the binary to the private VM over IAP (`gcloud compute scp --tunnel-through-iap`).
 
-### VPC Service Controls and Restricted Google APIs VIP
+### VPC Service Controls and Restricted VIPs
 
-For environments inside a **VPC Service Controls** perimeter, configure private Cloud DNS for `*.googleapis.com` and `*.firestore.goog` pointing to `restricted.googleapis.com` (`199.36.153.4/30`) instead of `private.googleapis.com` (`199.36.153.8/30`), and add a VPC route for `199.36.153.4/30` via the default internet gateway (`default-internet-gateway` stays internal to Google's network when paired with Private Google Access).
+Firestore with MongoDB compatibility (`*.firestore.goog`) uses a dedicated Private Google Access domain and IP range separate from `*.googleapis.com` (see [Configure Private Google Access for Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/configure-private-google-access)):
+
+- **Default Private Google Access (`firestore.goog`)**: Routes to `136.124.0.0/23` (traffic from Private Google Access VMs stays on Google's network).
+- **VPC Service Controls / Restricted VIP (`restricted.firestore.goog`)**: Create a private Cloud DNS zone for `firestore.goog.` with an `A` record for `restricted.firestore.goog` pointing to `199.36.153.2` and `199.36.153.3` (`199.36.153.2/31`), plus a wildcard `CNAME` record for `*.firestore.goog` pointing to `restricted.firestore.goog`. Ensure a VPC route exists for `199.36.153.2/31` via `default-internet-gateway` (`default-internet-gateway` stays internal to Google's network when paired with Private Google Access).
+- **Standard Google APIs (`*.googleapis.com`)**: If your VM also calls `*.googleapis.com` inside a VPC Service Controls perimeter, configure private Cloud DNS for `*.googleapis.com` pointing to `restricted.googleapis.com` (`199.36.153.4/30`, versus `199.36.153.8/30` for `private.googleapis.com`) with a corresponding VPC route via `default-internet-gateway`.
 
 ## 2. Private Connectivity to Source MongoDB
 
@@ -103,7 +107,7 @@ gcloud compute ssh "$VM_NAME" \
 
 ### Scope egress to Firestore and source MongoDB
 
-Replace `<SOURCE_MONGO_CIDR>` with your MongoDB cluster CIDR (for example `10.20.0.0/24`) and restrict Google APIs egress to `199.36.153.8/30` (`private.googleapis.com`) or `199.36.153.4/30` (`restricted.googleapis.com`):
+Replace `<SOURCE_MONGO_CIDR>` with your MongoDB cluster CIDR (for example `10.20.0.0/24`). Allow TCP 443 egress to `199.36.153.2/31` for `restricted.firestore.goog` (or `136.124.0.0/23` if using the default `firestore.goog` domain), and include `199.36.153.4/30` (`restricted.googleapis.com`) or `199.36.153.8/30` (`private.googleapis.com`) if the VM also reaches `*.googleapis.com`:
 
 ```bash
 # Default-deny egress for firesync-runner VMs
@@ -117,7 +121,9 @@ gcloud compute firewall-rules create firesync-deny-all-egress \
   --destination-ranges=0.0.0.0/0 \
   --target-tags=firesync-runner
 
-# Allow TLS egress to Cloud Firestore / Google APIs (Private Google Access VIPs)
+# Allow TLS egress to Firestore MongoDB-compatible restricted VIP (199.36.153.2/31)
+# and Google APIs restricted VIP (199.36.153.4/30). Replace 199.36.153.2/31 with
+# 136.124.0.0/23 if using the default firestore.goog domain.
 gcloud compute firewall-rules create firesync-allow-firestore-egress \
   --project="$PROJECT_ID" \
   --network="$NETWORK" \
@@ -125,7 +131,7 @@ gcloud compute firewall-rules create firesync-allow-firestore-egress \
   --priority=1000 \
   --action=ALLOW \
   --rules=tcp:443 \
-  --destination-ranges=199.36.153.4/30,199.36.153.8/30 \
+  --destination-ranges=199.36.153.2/31,199.36.153.4/30 \
   --target-tags=firesync-runner
 
 # Allow egress to source MongoDB (default port 27017)
