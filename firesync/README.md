@@ -133,6 +133,7 @@ rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
 
 - [User Guide](docs/USER_GUIDE.md): production runbook, from pre-flight tests to cutover.
 - [Deploying on Compute Engine](docs/DEPLOYMENT_GCE.md): create a VM, give it access to Firestore, and build FireSync on it.
+- [VPC Networking and Security Guide](docs/NETWORKING_SECURITY.md): private-IP GCE VMs, Private Google Access, VPC peering/PSC, firewall rules, and TLS 1.2+ hardening.
 - [Configuration Reference](docs/CONFIGURATION.md): every option, with defaults and examples.
 - [Architecture](docs/ARCHITECTURE.md): how the backfill, CDC, checkpoints, retries and dry runs work.
 - [Telemetry & Statistics Guide](docs/README_STATS.md): how to read periodic statistics in the log and query real-time `/status` and `-metrics-file` telemetry.
