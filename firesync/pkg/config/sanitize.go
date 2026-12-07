@@ -23,6 +23,7 @@ import (
 const (
 	mongoSchemePrefix    = "mongodb://"
 	mongoSRVSchemePrefix = "mongodb+srv://"
+	schemeSeparator      = "://"
 
 	redactedCredential = "*****"
 
@@ -33,21 +34,17 @@ const (
 	jsonIndent      = "  "
 )
 
-// SanitizeConnectionString masks passwords and tokens in mongodb:// and mongodb+srv://
-// connection strings while preserving scheme, username, host, path, query, and fragment.
-// Non-MongoDB strings and URIs without a credential delimiter in the authority component
-// are returned unchanged.
+// SanitizeConnectionString masks passwords and tokens in connection URIs (including
+// mongodb://, mongodb+srv://, and malformed or mistyped schemes) while preserving
+// scheme, username, host, path, query, and fragment.
+// Strings without a "://" scheme separator or without a credential delimiter in the
+// authority component are returned unchanged.
 func SanitizeConnectionString(uri string) string {
-	var prefix string
-	for _, candidate := range [2]string{mongoSchemePrefix, mongoSRVSchemePrefix} {
-		if len(uri) >= len(candidate) && strings.EqualFold(uri[:len(candidate)], candidate) {
-			prefix = uri[:len(candidate)]
-			break
-		}
-	}
-	if prefix == "" {
+	schemeEnd := strings.Index(uri, schemeSeparator)
+	if schemeEnd == -1 {
 		return uri
 	}
+	prefix := uri[:schemeEnd+len(schemeSeparator)]
 
 	remaining := uri[len(prefix):]
 	authority := remaining

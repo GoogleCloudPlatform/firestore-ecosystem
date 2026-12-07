@@ -130,9 +130,24 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "not-a-mongodb-uri",
 		},
 		{
-			name: "http_uri_unchanged",
+			name: "https_uri_redacted",
 			uri:  "https://user:pass@example.com/path",
-			want: "https://user:pass@example.com/path",
+			want: "https://user:*****@example.com/path",
+		},
+		{
+			name: "mistyped_scheme_redacted",
+			uri:  "mongod://alice:s3cr3t@host:27017/db",
+			want: "mongod://alice:*****@host:27017/db",
+		},
+		{
+			name: "leading_whitespace_redacted",
+			uri:  "  mongodb://alice:s3cr3t@host:27017/db",
+			want: "  mongodb://alice:*****@host:27017/db",
+		},
+		{
+			name: "missing_scheme_before_separator_redacted",
+			uri:  "://alice:s3cr3t@host:27017/db",
+			want: "://alice:*****@host:27017/db",
 		},
 	}
 

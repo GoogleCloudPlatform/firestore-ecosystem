@@ -85,17 +85,22 @@ func TestInspectConnectionTransport(t *testing.T) {
 		},
 		{
 			name:    "conflicting_tls_and_ssl",
-			uri:     "mongodb://db.example.com:27017/appdb?tls=true&ssl=false",
+			uri:     "mongodb://alice:s3cr3t@db.example.com:27017/appdb?tls=true&ssl=false",
 			wantErr: true,
 		},
 		{
 			name:    "invalid_scheme",
-			uri:     "http://db.example.com:27017/appdb",
+			uri:     "http://alice:s3cr3t@db.example.com:27017/appdb",
+			wantErr: true,
+		},
+		{
+			name:    "mistyped_scheme",
+			uri:     "mongod://alice:s3cr3t@db.example.com:27017/appdb",
 			wantErr: true,
 		},
 		{
 			name:    "invalid_tls_bool",
-			uri:     "mongodb://db.example.com:27017/appdb?tls=maybe",
+			uri:     "mongodb://alice:s3cr3t@db.example.com:27017/appdb?tls=maybe",
 			wantErr: true,
 		},
 	}
@@ -109,6 +114,9 @@ func TestInspectConnectionTransport(t *testing.T) {
 			if tc.wantErr {
 				if strings.Contains(err.Error(), "s3cr3t") {
 					t.Errorf("error leaked raw password: %v", err)
+				}
+				if !strings.Contains(err.Error(), redactedCredential) {
+					t.Errorf("error = %q, want masked credential %q", err.Error(), redactedCredential)
 				}
 				return
 			}
