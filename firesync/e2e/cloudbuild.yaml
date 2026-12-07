@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Temporary verification comment to test the /gcbrun Cloud Build E2E trigger.
 serviceAccount: "projects/${PROJECT_ID}/serviceAccounts/e2e-runner@${PROJECT_ID}.iam.gserviceaccount.com"
 timeout: "2400s"
 options:
