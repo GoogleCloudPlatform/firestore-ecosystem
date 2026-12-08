@@ -18,34 +18,9 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 )
-
-func requirePOSIXPerms(t *testing.T) {
-	t.Helper()
-	if !enforcePOSIXPerms {
-		t.Skipf("POSIX file permissions are not enforced on %s", runtime.GOOS)
-	}
-}
-
-func assertNoTempFiles(t *testing.T, dir string) {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("os.ReadDir(%q) error = %v", dir, err)
-	}
-	for _, entry := range entries {
-		matched, err := filepath.Match(atomicTempFilePattern, entry.Name())
-		if err != nil {
-			t.Fatalf("filepath.Match(%q, %q) error = %v", atomicTempFilePattern, entry.Name(), err)
-		}
-		if matched {
-			t.Errorf("found leftover temp file %q in %q, want zero temp files", entry.Name(), dir)
-		}
-	}
-}
 
 func TestWriteFileAtomic_CreatesNestedDirAndOwnerOnlyFile(t *testing.T) {
 	baseDir := t.TempDir()
@@ -57,62 +32,29 @@ func TestWriteFileAtomic_CreatesNestedDirAndOwnerOnlyFile(t *testing.T) {
 		t.Fatalf("writeFileAtomic(%q) error = %v, want nil", target, err)
 	}
 
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("os.ReadFile(%q) error = %v", target, err)
-	}
+	got := mustReadFile(t, target)
 	if !bytes.Equal(got, payload) {
 		t.Errorf("file content = %q, want %q", got, payload)
 	}
 
-	if enforcePOSIXPerms {
-		parentInfo, err := os.Stat(filepath.Join(baseDir, "nested"))
-		if err != nil {
-			t.Fatalf("os.Stat parent dir error = %v", err)
-		}
-		if gotPerm := parentInfo.Mode().Perm(); gotPerm != DirPerm {
-			t.Errorf("created ancestor dir mode = %#o, want %#o", gotPerm, DirPerm)
-		}
-
-		dirInfo, err := os.Stat(nestedDir)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", nestedDir, err)
-		}
-		if gotPerm := dirInfo.Mode().Perm(); gotPerm != DirPerm {
-			t.Errorf("target dir mode = %#o, want %#o", gotPerm, DirPerm)
-		}
-
-		fileInfo, err := os.Stat(target)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", target, err)
-		}
-		if gotPerm := fileInfo.Mode().Perm(); gotPerm != FilePerm {
-			t.Errorf("target file mode = %#o, want %#o", gotPerm, FilePerm)
-		}
-	}
+	assertPOSIXPerm(t, filepath.Join(baseDir, "nested"), DirPerm)
+	assertPOSIXPerm(t, nestedDir, DirPerm)
+	assertPOSIXPerm(t, target, FilePerm)
 
 	assertNoTempFiles(t, nestedDir)
 }
 
 func TestWriteFileAtomic_OverwritesAndTruncatesEmptyPayload(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("os.MkdirAll(%q) error = %v", dir, err)
-	}
+	mustMkdirAll(t, dir, 0o755)
 	if enforcePOSIXPerms {
-		if err := os.Chmod(dir, 0o755); err != nil {
-			t.Fatalf("os.Chmod(%q, 0755) error = %v", dir, err)
-		}
+		mustChmod(t, 0o755, dir)
 	}
 
 	target := filepath.Join(dir, "checkpoint.json")
-	if err := os.WriteFile(target, []byte("stale-longer-payload"), 0o644); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", target, err)
-	}
+	mustWriteFile(t, target, []byte("stale-longer-payload"), 0o644)
 	if enforcePOSIXPerms {
-		if err := os.Chmod(target, 0o644); err != nil {
-			t.Fatalf("os.Chmod(%q, 0644) error = %v", target, err)
-		}
+		mustChmod(t, 0o644, target)
 	}
 
 	updated := []byte("fresh")
@@ -120,30 +62,12 @@ func TestWriteFileAtomic_OverwritesAndTruncatesEmptyPayload(t *testing.T) {
 		t.Fatalf("writeFileAtomic(%q, updated) error = %v, want nil", target, err)
 	}
 
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("os.ReadFile(%q) error = %v", target, err)
-	}
+	got := mustReadFile(t, target)
 	if !bytes.Equal(got, updated) {
 		t.Errorf("overwritten content = %q, want %q", got, updated)
 	}
-	if enforcePOSIXPerms {
-		dirInfo, err := os.Stat(dir)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", dir, err)
-		}
-		if gotPerm := dirInfo.Mode().Perm(); gotPerm != DirPerm {
-			t.Errorf("dir mode after write = %#o, want %#o", gotPerm, DirPerm)
-		}
-
-		fileInfo, err := os.Stat(target)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", target, err)
-		}
-		if gotPerm := fileInfo.Mode().Perm(); gotPerm != FilePerm {
-			t.Errorf("file mode after write = %#o, want %#o", gotPerm, FilePerm)
-		}
-	}
+	assertPOSIXPerm(t, dir, DirPerm)
+	assertPOSIXPerm(t, target, FilePerm)
 	assertNoTempFiles(t, dir)
 
 	for _, emptyCase := range []struct {
@@ -156,22 +80,11 @@ func TestWriteFileAtomic_OverwritesAndTruncatesEmptyPayload(t *testing.T) {
 		if err := writeFileAtomic(target, emptyCase.data); err != nil {
 			t.Fatalf("%s: writeFileAtomic(%q) error = %v, want nil", emptyCase.name, target, err)
 		}
-		gotEmpty, err := os.ReadFile(target)
-		if err != nil {
-			t.Fatalf("%s: os.ReadFile(%q) error = %v", emptyCase.name, target, err)
-		}
+		gotEmpty := mustReadFile(t, target)
 		if len(gotEmpty) != 0 {
 			t.Errorf("%s: file length = %d, want 0", emptyCase.name, len(gotEmpty))
 		}
-		if enforcePOSIXPerms {
-			fileInfo, err := os.Stat(target)
-			if err != nil {
-				t.Fatalf("%s: os.Stat(%q) error = %v", emptyCase.name, target, err)
-			}
-			if gotPerm := fileInfo.Mode().Perm(); gotPerm != FilePerm {
-				t.Errorf("%s: file mode = %#o, want %#o", emptyCase.name, gotPerm, FilePerm)
-			}
-		}
+		assertPOSIXPerm(t, target, FilePerm)
 		assertNoTempFiles(t, dir)
 	}
 }
@@ -182,39 +95,15 @@ func TestEnsureOwnerOnlyDir_TightensWithoutEscalatingOrMutatingParent(t *testing
 	t.Run("tightens_child_and_preserves_parent", func(t *testing.T) {
 		parent := filepath.Join(t.TempDir(), "parent")
 		child := filepath.Join(parent, "state")
-		if err := os.MkdirAll(child, 0o755); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", child, err)
-		}
-		if err := os.Chmod(parent, 0o755); err != nil {
-			t.Fatalf("os.Chmod(%q, 0755) error = %v", parent, err)
-		}
-		if err := os.Chmod(child, 0o755); err != nil {
-			t.Fatalf("os.Chmod(%q, 0755) error = %v", child, err)
-		}
+		mustMkdirAll(t, child, 0o755)
+		mustChmod(t, 0o755, parent, child)
 
 		if err := ensureOwnerOnlyDir(child); err != nil {
 			t.Fatalf("ensureOwnerOnlyDir(%q) error = %v, want nil", child, err)
 		}
 
-		childInfo, err := os.Stat(child)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", child, err)
-		}
-		if enforcePOSIXPerms {
-			if gotPerm := childInfo.Mode().Perm(); gotPerm != DirPerm {
-				t.Errorf("child dir mode = %#o, want %#o", gotPerm, DirPerm)
-			}
-		}
-
-		parentInfo, err := os.Stat(parent)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", parent, err)
-		}
-		if enforcePOSIXPerms {
-			if gotPerm := parentInfo.Mode().Perm(); gotPerm != 0o755 {
-				t.Errorf("parent dir mode = %#o, want %#o (must remain untouched)", gotPerm, 0o755)
-			}
-		}
+		assertPOSIXPerm(t, child, DirPerm)
+		assertPOSIXPerm(t, parent, 0o755)
 	})
 
 	t.Run("strips_group_other_without_escalating_readonly_owner", func(t *testing.T) {
@@ -230,27 +119,15 @@ func TestEnsureOwnerOnlyDir_TightensWithoutEscalatingOrMutatingParent(t *testing
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := filepath.Join(t.TempDir(), tc.name)
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					t.Fatalf("os.MkdirAll(%q) error = %v", dir, err)
-				}
-				if err := os.Chmod(dir, tc.initial); err != nil {
-					t.Fatalf("os.Chmod(%q, %#o) error = %v", dir, tc.initial, err)
-				}
+				mustMkdirAll(t, dir, 0o700)
+				mustChmod(t, tc.initial, dir)
 				t.Cleanup(func() { _ = os.Chmod(dir, DirPerm) })
 
 				if err := ensureOwnerOnlyDir(dir); err != nil {
 					t.Fatalf("ensureOwnerOnlyDir(%q) error = %v, want nil", dir, err)
 				}
 
-				info, err := os.Stat(dir)
-				if err != nil {
-					t.Fatalf("os.Stat(%q) error = %v", dir, err)
-				}
-				if enforcePOSIXPerms {
-					if gotPerm := info.Mode().Perm(); gotPerm != tc.wantPerm {
-						t.Errorf("dir mode = %#o, want %#o", gotPerm, tc.wantPerm)
-					}
-				}
+				assertPOSIXPerm(t, dir, tc.wantPerm)
 			})
 		}
 	})
@@ -273,26 +150,14 @@ func TestEnsureOwnerOnlyFile_TightensWithoutEscalatingOwnerBits(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), tc.name)
-			if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
-				t.Fatalf("os.WriteFile(%q) error = %v", path, err)
-			}
-			if err := os.Chmod(path, tc.initial); err != nil {
-				t.Fatalf("os.Chmod(%q, %#o) error = %v", path, tc.initial, err)
-			}
+			mustWriteFile(t, path, []byte("data"), 0o600)
+			mustChmod(t, tc.initial, path)
 
 			if err := ensureOwnerOnlyFile(path); err != nil {
 				t.Fatalf("ensureOwnerOnlyFile(%q) error = %v, want nil", path, err)
 			}
 
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatalf("os.Stat(%q) error = %v", path, err)
-			}
-			if enforcePOSIXPerms {
-				if gotPerm := info.Mode().Perm(); gotPerm != tc.wantPerm {
-					t.Errorf("file mode = %#o, want %#o", gotPerm, tc.wantPerm)
-				}
-			}
+			assertPOSIXPerm(t, path, tc.wantPerm)
 		})
 	}
 }
@@ -300,13 +165,9 @@ func TestEnsureOwnerOnlyFile_TightensWithoutEscalatingOwnerBits(t *testing.T) {
 func TestEnsureOwnerOnly_InvalidPaths_ReturnError(t *testing.T) {
 	tmpDir := t.TempDir()
 	regFile := filepath.Join(tmpDir, "file.txt")
-	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", regFile, err)
-	}
+	mustWriteFile(t, regFile, []byte("x"), 0o600)
 	subDir := filepath.Join(tmpDir, "subdir")
-	if err := os.MkdirAll(subDir, 0o700); err != nil {
-		t.Fatalf("os.MkdirAll(%q) error = %v", subDir, err)
-	}
+	mustMkdirAll(t, subDir, 0o700)
 
 	for _, badDir := range []string{"", "   ", regFile} {
 		if err := ensureOwnerOnlyDir(badDir); err == nil {
@@ -328,13 +189,9 @@ func TestEnsureOwnerOnly_InvalidPaths_ReturnError(t *testing.T) {
 func TestWriteFileAtomic_TargetIsDirectory_ReturnsErrorWithoutTempLeak(t *testing.T) {
 	parentDir := t.TempDir()
 	targetDir := filepath.Join(parentDir, "existing-dir")
-	if err := os.MkdirAll(targetDir, 0o700); err != nil {
-		t.Fatalf("os.MkdirAll(%q) error = %v", targetDir, err)
-	}
+	mustMkdirAll(t, targetDir, 0o700)
 	sentinel := filepath.Join(targetDir, "keep.txt")
-	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", sentinel, err)
-	}
+	mustWriteFile(t, sentinel, []byte("keep"), 0o600)
 
 	if err := writeFileAtomic(targetDir, []byte("overwrite")); err == nil {
 		t.Fatalf("writeFileAtomic(%q) error = nil, want error when target is a directory", targetDir)
@@ -344,8 +201,8 @@ func TestWriteFileAtomic_TargetIsDirectory_ReturnsErrorWithoutTempLeak(t *testin
 	if err != nil || !info.IsDir() {
 		t.Fatalf("targetDir %q was unexpectedly modified: info=%v, err=%v", targetDir, info, err)
 	}
-	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep" {
-		t.Fatalf("sentinel file altered: got=%q, err=%v", got, err)
+	if got := string(mustReadFile(t, sentinel)); got != "keep" {
+		t.Fatalf("sentinel file altered: got=%q, want %q", got, "keep")
 	}
 	assertNoTempFiles(t, parentDir)
 }
@@ -357,27 +214,18 @@ func TestWriteFileAtomic_ReadOnlyDir_PreservesOriginalAndCleansUpTemp(t *testing
 	}
 
 	dir := filepath.Join(t.TempDir(), "readonly")
-	if err := os.MkdirAll(dir, DirPerm); err != nil {
-		t.Fatalf("os.MkdirAll(%q) error = %v", dir, err)
-	}
+	mustMkdirAll(t, dir, DirPerm)
 	target := filepath.Join(dir, "manifest.json")
 	original := []byte("original-content")
-	if err := os.WriteFile(target, original, FilePerm); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", target, err)
-	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("os.Chmod(%q, 0500) error = %v", dir, err)
-	}
+	mustWriteFile(t, target, original, FilePerm)
+	mustChmod(t, 0o500, dir)
 	t.Cleanup(func() { _ = os.Chmod(dir, DirPerm) })
 
 	if err := writeFileAtomic(target, []byte("new-content")); err == nil {
 		t.Fatalf("writeFileAtomic(%q) in read-only dir error = nil, want error", target)
 	}
 
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("os.ReadFile(%q) error = %v", target, err)
-	}
+	got := mustReadFile(t, target)
 	if !bytes.Equal(got, original) {
 		t.Errorf("original content = %q, want %q", got, original)
 	}
@@ -387,9 +235,7 @@ func TestWriteFileAtomic_ReadOnlyDir_PreservesOriginalAndCleansUpTemp(t *testing
 func TestWriteFileAtomic_InvalidPaths_ReturnsErrorWithoutStrayFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	regFile := filepath.Join(tmpDir, "regular-parent")
-	if err := os.WriteFile(regFile, []byte("parent"), 0o600); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", regFile, err)
-	}
+	mustWriteFile(t, regFile, []byte("parent"), 0o600)
 
 	cases := []struct {
 		name string
@@ -455,22 +301,11 @@ func TestWriteFileAtomic_ConcurrentWrites_NoCorruptionOrTempLeak(t *testing.T) {
 		}
 
 		for _, e := range entries {
-			got, err := os.ReadFile(e.path)
-			if err != nil {
-				t.Fatalf("os.ReadFile(%q) error = %v", e.path, err)
-			}
+			got := mustReadFile(t, e.path)
 			if !bytes.Equal(got, e.payload) {
 				t.Errorf("file %q payload corrupted: got %d bytes, want %d bytes", e.path, len(got), len(e.payload))
 			}
-			if enforcePOSIXPerms {
-				info, err := os.Stat(e.path)
-				if err != nil {
-					t.Fatalf("os.Stat(%q) error = %v", e.path, err)
-				}
-				if gotPerm := info.Mode().Perm(); gotPerm != FilePerm {
-					t.Errorf("file %q mode = %#o, want %#o", e.path, gotPerm, FilePerm)
-				}
-			}
+			assertPOSIXPerm(t, e.path, FilePerm)
 		}
 		assertNoTempFiles(t, dir)
 	})
@@ -509,10 +344,7 @@ func TestWriteFileAtomic_ConcurrentWrites_NoCorruptionOrTempLeak(t *testing.T) {
 			}
 		}
 
-		got, err := os.ReadFile(target)
-		if err != nil {
-			t.Fatalf("os.ReadFile(%q) error = %v", target, err)
-		}
+		got := mustReadFile(t, target)
 		matched := false
 		for _, p := range payloads {
 			if bytes.Equal(got, p) {
@@ -523,15 +355,7 @@ func TestWriteFileAtomic_ConcurrentWrites_NoCorruptionOrTempLeak(t *testing.T) {
 		if !matched {
 			t.Errorf("shared target content (%d bytes) did not match any complete worker payload", len(got))
 		}
-		if enforcePOSIXPerms {
-			info, err := os.Stat(target)
-			if err != nil {
-				t.Fatalf("os.Stat(%q) error = %v", target, err)
-			}
-			if gotPerm := info.Mode().Perm(); gotPerm != FilePerm {
-				t.Errorf("shared target mode = %#o, want %#o", gotPerm, FilePerm)
-			}
-		}
+		assertPOSIXPerm(t, target, FilePerm)
 		assertNoTempFiles(t, dir)
 	})
 }

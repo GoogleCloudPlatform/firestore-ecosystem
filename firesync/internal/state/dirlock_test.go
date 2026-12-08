@@ -34,15 +34,7 @@ func requireAdvisoryDirLockSupport(t *testing.T) {
 func TestDirLock_Acquire_CreatesNestedStateDirAndOwnerOnlyLockFile(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "nested", "state")
 
-	lock, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) error = %v, want nil", stateDir, err)
-	}
-	defer func() {
-		if err := lock.Release(); err != nil {
-			t.Errorf("lock.Release() error = %v, want nil", err)
-		}
-	}()
+	lock := mustAcquireDirLock(t, stateDir)
 
 	wantPath := filepath.Join(stateDir, LockFileName)
 	if got := lock.Path(); got != wantPath {
@@ -56,11 +48,7 @@ func TestDirLock_Acquire_CreatesNestedStateDirAndOwnerOnlyLockFile(t *testing.T)
 	if !dirInfo.IsDir() {
 		t.Fatalf("stateDir %q is not a directory", stateDir)
 	}
-	if enforcePOSIXPerms {
-		if gotPerm := dirInfo.Mode().Perm(); gotPerm != DirPerm {
-			t.Errorf("state dir mode = %#o, want %#o", gotPerm, DirPerm)
-		}
-	}
+	assertPOSIXPerm(t, stateDir, DirPerm)
 
 	lockInfo, err := os.Stat(wantPath)
 	if err != nil {
@@ -69,61 +57,24 @@ func TestDirLock_Acquire_CreatesNestedStateDirAndOwnerOnlyLockFile(t *testing.T)
 	if lockInfo.Size() != 0 {
 		t.Errorf("lock file size = %d, want 0", lockInfo.Size())
 	}
-	if enforcePOSIXPerms {
-		if gotPerm := lockInfo.Mode().Perm(); gotPerm != FilePerm {
-			t.Errorf("lock file mode = %#o, want %#o", gotPerm, FilePerm)
-		}
-	}
+	assertPOSIXPerm(t, wantPath, FilePerm)
 }
 
 func TestDirLock_Acquire_TightensExistingPermissiveDirAndLockFile(t *testing.T) {
 	requirePOSIXPerms(t)
 
 	stateDir := filepath.Join(t.TempDir(), "state")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatalf("os.MkdirAll(%q) error = %v", stateDir, err)
-	}
-	if err := os.Chmod(stateDir, 0o755); err != nil {
-		t.Fatalf("os.Chmod(%q, 0755) error = %v", stateDir, err)
-	}
+	mustMkdirAll(t, stateDir, 0o755)
+	mustChmod(t, 0o755, stateDir)
 
 	lockPath := filepath.Join(stateDir, LockFileName)
-	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", lockPath, err)
-	}
-	if err := os.Chmod(lockPath, 0o644); err != nil {
-		t.Fatalf("os.Chmod(%q, 0644) error = %v", lockPath, err)
-	}
+	mustWriteFile(t, lockPath, nil, 0o644)
+	mustChmod(t, 0o644, lockPath)
 
-	lock, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) error = %v, want nil", stateDir, err)
-	}
-	defer func() {
-		if err := lock.Release(); err != nil {
-			t.Errorf("lock.Release() error = %v, want nil", err)
-		}
-	}()
+	mustAcquireDirLock(t, stateDir)
 
-	dirInfo, err := os.Stat(stateDir)
-	if err != nil {
-		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
-	}
-	if enforcePOSIXPerms {
-		if gotPerm := dirInfo.Mode().Perm(); gotPerm != DirPerm {
-			t.Errorf("state dir mode = %#o, want %#o", gotPerm, DirPerm)
-		}
-	}
-
-	lockInfo, err := os.Stat(lockPath)
-	if err != nil {
-		t.Fatalf("os.Stat(%q) error = %v", lockPath, err)
-	}
-	if enforcePOSIXPerms {
-		if gotPerm := lockInfo.Mode().Perm(); gotPerm != FilePerm {
-			t.Errorf("lock file mode = %#o, want %#o", gotPerm, FilePerm)
-		}
-	}
+	assertPOSIXPerm(t, stateDir, DirPerm)
+	assertPOSIXPerm(t, lockPath, FilePerm)
 }
 
 func TestDirLock_BlankStateDir_DefaultsToDefaultStateDir(t *testing.T) {
@@ -140,42 +91,15 @@ func TestDirLock_BlankStateDir_DefaultsToDefaultStateDir(t *testing.T) {
 			tmpDir := t.TempDir()
 			t.Chdir(tmpDir)
 
-			lock, err := AcquireDirLock(tc.stateDir)
-			if err != nil {
-				t.Fatalf("AcquireDirLock(%q) error = %v, want nil", tc.stateDir, err)
-			}
-			defer func() {
-				if err := lock.Release(); err != nil {
-					t.Errorf("lock.Release() error = %v, want nil", err)
-				}
-			}()
+			lock := mustAcquireDirLock(t, tc.stateDir)
 
 			wantRelPath := filepath.Join(DefaultStateDir, LockFileName)
 			if got := lock.Path(); got != wantRelPath {
 				t.Errorf("lock.Path() = %q, want %q", got, wantRelPath)
 			}
 
-			absDir := filepath.Join(tmpDir, DefaultStateDir)
-			dirInfo, err := os.Stat(absDir)
-			if err != nil {
-				t.Fatalf("os.Stat(%q) error = %v, want default state dir created", absDir, err)
-			}
-			if enforcePOSIXPerms {
-				if gotPerm := dirInfo.Mode().Perm(); gotPerm != DirPerm {
-					t.Errorf("default state dir mode = %#o, want %#o", gotPerm, DirPerm)
-				}
-			}
-
-			absLockPath := filepath.Join(tmpDir, wantRelPath)
-			lockInfo, err := os.Stat(absLockPath)
-			if err != nil {
-				t.Fatalf("os.Stat(%q) error = %v, want lock file in default state dir", absLockPath, err)
-			}
-			if enforcePOSIXPerms {
-				if gotPerm := lockInfo.Mode().Perm(); gotPerm != FilePerm {
-					t.Errorf("default lock file mode = %#o, want %#o", gotPerm, FilePerm)
-				}
-			}
+			assertPOSIXPerm(t, filepath.Join(tmpDir, DefaultStateDir), DirPerm)
+			assertPOSIXPerm(t, filepath.Join(tmpDir, wantRelPath), FilePerm)
 		})
 	}
 }
@@ -184,11 +108,7 @@ func TestDirLock_SameDirContention_ReturnsErrDirLockHeld(t *testing.T) {
 	requireAdvisoryDirLockSupport(t)
 
 	stateDir := t.TempDir()
-	first, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) error = %v, want nil", stateDir, err)
-	}
-	defer func() { _ = first.Release() }()
+	first := mustAcquireDirLock(t, stateDir)
 
 	for attempt := 1; attempt <= 2; attempt++ {
 		second, err := AcquireDirLock(stateDir)
@@ -208,10 +128,7 @@ func TestDirLock_SameDirContention_ReturnsErrDirLockHeld(t *testing.T) {
 		t.Fatalf("first.Release() error = %v, want nil", err)
 	}
 
-	reacquired, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) after release error = %v, want nil", stateDir, err)
-	}
+	reacquired := mustAcquireDirLock(t, stateDir)
 	if err := reacquired.Release(); err != nil {
 		t.Fatalf("reacquired.Release() error = %v, want nil", err)
 	}
@@ -284,13 +201,7 @@ func TestDirLock_SameDirContention_ReturnsErrDirLockHeld(t *testing.T) {
 			t.Fatalf("winner.Release() error = %v, want nil", err)
 		}
 
-		afterWin, err := AcquireDirLock(cdir)
-		if err != nil {
-			t.Fatalf("AcquireDirLock(%q) after winner release error = %v, want nil", cdir, err)
-		}
-		if err := afterWin.Release(); err != nil {
-			t.Fatalf("afterWin.Release() error = %v, want nil", err)
-		}
+		mustAcquireDirLock(t, cdir)
 	})
 }
 
@@ -341,11 +252,7 @@ func TestDirLock_DifferentDirs_AcquireIndependently(t *testing.T) {
 
 func TestDirLock_Release_IdempotentConcurrentSafeAndPreservesLockFile(t *testing.T) {
 	stateDir := t.TempDir()
-	lock, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) error = %v, want nil", stateDir, err)
-	}
-	defer func() { _ = lock.Release() }()
+	lock := mustAcquireDirLock(t, stateDir)
 	lockPath := lock.Path()
 
 	const workers = 8
@@ -380,13 +287,7 @@ func TestDirLock_Release_IdempotentConcurrentSafeAndPreservesLockFile(t *testing
 		t.Fatalf("os.Stat(%q) after Release error = %v, want lock file preserved", lockPath, err)
 	}
 
-	reacquired, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock(%q) after concurrent release error = %v, want nil", stateDir, err)
-	}
-	if err := reacquired.Release(); err != nil {
-		t.Fatalf("reacquired.Release() error = %v, want nil", err)
-	}
+	mustAcquireDirLock(t, stateDir)
 }
 
 func TestDirLock_NilReceiver_SafeNoOp(t *testing.T) {
@@ -404,14 +305,10 @@ func TestDirLock_InvalidStateDir_ReturnsNonContentionError(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	existingFile := filepath.Join(tmpDir, "not-a-dir")
-	if err := os.WriteFile(existingFile, []byte("x"), 0o600); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", existingFile, err)
-	}
+	mustWriteFile(t, existingFile, []byte("x"), 0o600)
 
 	dirWithLockSubdir := filepath.Join(tmpDir, "lock-is-dir")
-	if err := os.MkdirAll(filepath.Join(dirWithLockSubdir, LockFileName), 0o700); err != nil {
-		t.Fatalf("os.MkdirAll error = %v", err)
-	}
+	mustMkdirAll(t, filepath.Join(dirWithLockSubdir, LockFileName), 0o700)
 
 	cases := []struct {
 		name     string
