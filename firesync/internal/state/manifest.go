@@ -251,14 +251,8 @@ func (s *StateStore) getOrCreateProgressWriter(pairIndex int) (*pairProgressWrit
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return nil, ErrStoreClosed
-	}
-	if s.readOnly {
-		return nil, ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return nil, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return nil, err
 	}
 	if s.progressWriters == nil {
 		s.progressWriters = make(map[int]*pairProgressWriter)

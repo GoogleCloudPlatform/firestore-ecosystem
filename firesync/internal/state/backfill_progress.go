@@ -210,14 +210,8 @@ func (s *StateStore) SaveBackfillPlan(pairIndex int, plan BackfillPlan) (Backfil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return BackfillPlan{}, ErrStoreClosed
-	}
-	if s.readOnly {
-		return BackfillPlan{}, ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return BackfillPlan{}, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return BackfillPlan{}, err
 	}
 
 	orderedCollections, err := validateAndSortCollections(plan.Collections)
@@ -259,18 +253,11 @@ func (s *StateStore) SaveBackfillPlan(pairIndex int, plan BackfillPlan) (Backfil
 	}
 
 	// Phase 2: commit ActiveBackfillPlanGen in manifest.json.
-	nextManifest := cloneRunManifest(s.manifest)
-	nextPair, ok := nextManifest.Pairs[key]
-	if !ok {
-		nextPair = newPairManifest(activeEpoch, 0, now)
-	}
+	nextPair, _ := s.pairForUpdateLocked(key, now)
 	nextPair.ActiveBackfillPlanGen = nextGen
-	nextPair.UpdatedAt = now
-	nextManifest.Pairs[key] = nextPair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
 		return BackfillPlan{}, err
 	}
-	s.manifest = nextManifest
 	return saved, nil
 }
 
@@ -285,11 +272,8 @@ func (s *StateStore) LoadBackfillPlan(pairIndex int) (BackfillPlan, bool, error)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return BackfillPlan{}, false, ErrStoreClosed
-	}
-	if pairIndex < 0 {
-		return BackfillPlan{}, false, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, false); err != nil {
+		return BackfillPlan{}, false, err
 	}
 
 	pair, ok := s.manifest.Pairs[PairKey(pairIndex)]
@@ -395,17 +379,9 @@ func (s *StateStore) SyncBackfillProgress(pairIndex int) error {
 		return ErrStoreClosed
 	}
 	s.mu.RLock()
-	if s.closed {
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
 		s.mu.RUnlock()
-		return ErrStoreClosed
-	}
-	if s.readOnly {
-		s.mu.RUnlock()
-		return ErrReadOnly
-	}
-	if pairIndex < 0 {
-		s.mu.RUnlock()
-		return fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+		return err
 	}
 	pw := s.progressWriters[pairIndex]
 	s.mu.RUnlock()
@@ -435,25 +411,17 @@ func (s *StateStore) LoadBackfillProgress(pairIndex int) (ProgressSnapshot, erro
 		return ProgressSnapshot{}, ErrStoreClosed
 	}
 	pw, err := s.getOrCreateProgressWriter(pairIndex)
-	if err != nil {
-		if !errors.Is(err, ErrReadOnly) {
-			return ProgressSnapshot{}, err
+	if err != nil && !errors.Is(err, ErrReadOnly) {
+		return ProgressSnapshot{}, err
+	}
+	if err == nil {
+		pw.mu.Lock()
+		defer pw.mu.Unlock()
+		if pw.closed {
+			return ProgressSnapshot{}, ErrStoreClosed
 		}
-		existed, _, activeGen, epochDir, locErr := s.readProgressTarget(pairIndex, false)
-		if locErr != nil {
-			return ProgressSnapshot{}, locErr
-		}
-		if !existed {
-			return emptyProgressSnapshot(1), nil
-		}
-		return replayProgressGeneration(epochDir, activeGen)
 	}
 
-	pw.mu.Lock()
-	defer pw.mu.Unlock()
-	if pw.closed {
-		return ProgressSnapshot{}, ErrStoreClosed
-	}
 	existed, _, activeGen, epochDir, err := s.readProgressTarget(pairIndex, false)
 	if err != nil {
 		return ProgressSnapshot{}, err
@@ -533,14 +501,10 @@ func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, e
 	// Phase 2: verify the active epoch/generation did not shift while unlocked and commit.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return ProgressSnapshot{}, ErrStoreClosed
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return ProgressSnapshot{}, err
 	}
-	if s.readOnly {
-		return ProgressSnapshot{}, ErrReadOnly
-	}
-	nextManifest := cloneRunManifest(s.manifest)
-	nextPair, ok := nextManifest.Pairs[key]
+	nextPair, ok := s.pairForUpdateLocked(key, now)
 	gotEpoch, gotGen := 1, 1
 	if ok {
 		gotEpoch = nextPair.ActiveEpoch
@@ -556,16 +520,10 @@ func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, e
 			FormatGen(activeGen),
 		)
 	}
-	if !ok {
-		nextPair = newPairManifest(activeEpoch, 0, now)
-	}
 	nextPair.ActiveBackfillProgressGen = nextGen
-	nextPair.UpdatedAt = now
-	nextManifest.Pairs[key] = nextPair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
 		return ProgressSnapshot{}, err
 	}
-	s.manifest = nextManifest
 	return compacted, nil
 }
 
@@ -579,14 +537,8 @@ func (s *StateStore) readProgressTarget(pairIndex int, requireWritable bool) (ex
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return false, 0, 0, "", ErrStoreClosed
-	}
-	if requireWritable && s.readOnly {
-		return false, 0, 0, "", ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return false, 0, 0, "", fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, requireWritable); err != nil {
+		return false, 0, 0, "", err
 	}
 	if pair, ok := s.manifest.Pairs[PairKey(pairIndex)]; ok {
 		return true, pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
@@ -598,13 +550,9 @@ func (s *StateStore) resolveOrInitProgressTarget(pairIndex int) (activeEpoch, ac
 	key := PairKey(pairIndex)
 
 	s.mu.RLock()
-	if s.closed {
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
 		s.mu.RUnlock()
-		return 0, 0, "", ErrStoreClosed
-	}
-	if s.readOnly {
-		s.mu.RUnlock()
-		return 0, 0, "", ErrReadOnly
+		return 0, 0, "", err
 	}
 	if pair, ok := s.manifest.Pairs[key]; ok {
 		epoch := pair.ActiveEpoch
@@ -617,27 +565,21 @@ func (s *StateStore) resolveOrInitProgressTarget(pairIndex int) (activeEpoch, ac
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return 0, 0, "", ErrStoreClosed
-	}
-	if s.readOnly {
-		return 0, 0, "", ErrReadOnly
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return 0, 0, "", err
 	}
 	if pair, ok := s.manifest.Pairs[key]; ok {
 		return pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
 	}
 
 	now := normalizeBSONTime(time.Now())
-	pair := newPairManifest(1, 0, now)
+	pair, _ := s.pairForUpdateLocked(key, now)
 	if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
 		return 0, 0, "", err
 	}
-	nextManifest := cloneRunManifest(s.manifest)
-	nextManifest.Pairs[key] = pair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, pair, now); err != nil {
 		return 0, 0, "", err
 	}
-	s.manifest = nextManifest
 	return pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
 }
 
@@ -1052,36 +994,23 @@ func artifactDesc(label string, gen int, path string) string {
 }
 
 func openAppendRegularOwnerOnly(path string, gen int) (*os.File, error) {
-	base := filepath.Base(path)
-	genLabel := FormatGen(gen)
-
-	lInfo, err := os.Lstat(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("lstat %s %s (%q): %w", progressJournalLabel, genLabel, base, err)
-		}
-	} else if !lInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s %s (%q) is not a regular file", progressJournalLabel, genLabel, base)
+	desc := artifactDesc(progressJournalLabel, gen, path)
+	if _, _, err := lstatOptionalRegular(path, desc); err != nil {
+		return nil, err
 	}
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, FilePerm)
 	if err != nil {
-		return nil, fmt.Errorf("open %s %s (%q): %w", progressJournalLabel, genLabel, base, err)
+		return nil, fmt.Errorf("open %s: %w", desc, err)
 	}
 
 	lInfo2, err := os.Lstat(path)
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("re-lstat %s %s (%q): %w", progressJournalLabel, genLabel, base, err)
+		return nil, fmt.Errorf("re-lstat %s: %w", desc, err)
 	}
-	fInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat open %s %s (%q): %w", progressJournalLabel, genLabel, base, err)
-	}
-	if !lInfo2.Mode().IsRegular() || !fInfo.Mode().IsRegular() || !os.SameFile(lInfo2, fInfo) {
-		_ = f.Close()
-		return nil, fmt.Errorf("%s %s (%q) is not the same regular file after open", progressJournalLabel, genLabel, base)
+	if err := verifyOpenSameRegularFile(f, lInfo2, desc); err != nil {
+		return nil, err
 	}
 
 	if err := ensureOwnerOnlyOpenFile(f); err != nil {

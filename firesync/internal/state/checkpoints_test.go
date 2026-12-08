@@ -733,14 +733,10 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 			t.Errorf("outsideTarget mutated: got %q, want %q", outsideAfter, outsideOriginal)
 		}
 		loaded, found, err := store.LoadCDCCheckpoints(0)
-		if err != nil || !found || diffCmp(committed2, loaded) != "" {
+		if err != nil || !found || cmp.Diff(committed2, loaded) != "" {
 			t.Errorf("LoadCDCCheckpoints(0) after replacing symlink = (%+v, %v, %v), want %+v", loaded, found, err, committed2)
 		}
 	})
-}
-
-func diffCmp(want, got any) string {
-	return cmp.Diff(want, got)
 }
 
 func TestHasCDCAdvanced_Table(t *testing.T) {
