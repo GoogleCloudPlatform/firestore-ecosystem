@@ -401,17 +401,13 @@ func (t *RunTracker) FinalizePhase(candidate Phase) Phase {
 }
 
 func (t *RunTracker) effectivePhaseLocked() Phase {
-	if t.finalized {
-		if t.phase == "" {
-			return PhaseStarting
+	if !t.finalized {
+		if t.hadError {
+			return PhaseFailed
 		}
-		return t.phase
-	}
-	if t.hadError {
-		return PhaseFailed
-	}
-	if t.draining {
-		return PhaseDraining
+		if t.draining {
+			return PhaseDraining
+		}
 	}
 	if t.phase == "" {
 		return PhaseStarting
