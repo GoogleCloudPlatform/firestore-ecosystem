@@ -212,3 +212,14 @@ func readRegularFileOrNotExist(path, desc string) ([]byte, bool, error) {
 	}
 	return data, true, nil
 }
+
+func readRegularFile(path, desc string) ([]byte, error) {
+	data, found, err := readRegularFileOrNotExist(path, desc)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("read %s: %w", desc, os.ErrNotExist)
+	}
+	return data, nil
+}

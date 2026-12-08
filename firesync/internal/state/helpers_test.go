@@ -156,6 +156,15 @@ func mustEnsurePairEpoch(t *testing.T, store *StateStore, pairIndex int) PairMan
 	return pair
 }
 
+func mustEpochDir(t *testing.T, store *StateStore, pairIndex, epoch int) string {
+	t.Helper()
+	dir, err := store.EpochDir(pairIndex, epoch)
+	if err != nil {
+		t.Fatalf("EpochDir(%d, %d) error = %v", pairIndex, epoch, err)
+	}
+	return dir
+}
+
 func seedPairManifest(t *testing.T, stateDir string, pairIndex int, mutate func(*PairManifest)) {
 	t.Helper()
 	mustMkdirAll(t, stateDir, DirPerm)
