@@ -15,7 +15,7 @@
 package pipeline_test
 
 import (
-	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,18 +27,14 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-type stubPhase struct {
-	name string
-}
+func mustPresetForMode(t *testing.T, mode config.Mode) pipeline.Preset {
+	t.Helper()
 
-var _ phase.Phase = (*stubPhase)(nil)
-
-func (s *stubPhase) Name() string {
-	return s.name
-}
-
-func (s *stubPhase) Run(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-	return phase.PhaseResult{Status: phase.Completed}, nil
+	p, err := pipeline.PresetForMode(mode)
+	if err != nil {
+		t.Fatalf("PresetForMode(%q) error = %v", mode, err)
+	}
+	return p
 }
 
 func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
@@ -204,10 +200,7 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			t.Parallel()
 
-			got, err := pipeline.PresetForMode(tc.mode)
-			if err != nil {
-				t.Fatalf("PresetForMode(%q) error = %v, want nil", tc.mode, err)
-			}
+			got := mustPresetForMode(t, tc.mode)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("PresetForMode(%q) mismatch (-want +got):\n%s", tc.mode, diff)
 			}
@@ -267,10 +260,7 @@ func TestAllPresets_CanonicalOrderAndUniqueStepNames(t *testing.T) {
 		if gotPreset.Mode != wantMode {
 			t.Fatalf("AllPresets()[%d].Mode = %q, want %q", i, gotPreset.Mode, wantMode)
 		}
-		wantPreset, err := pipeline.PresetForMode(wantMode)
-		if err != nil {
-			t.Fatalf("PresetForMode(%q) error = %v", wantMode, err)
-		}
+		wantPreset := mustPresetForMode(t, wantMode)
 		if diff := cmp.Diff(wantPreset, gotPreset); diff != "" {
 			t.Fatalf("AllPresets()[%d] mismatch vs PresetForMode(%q) (-want +got):\n%s", i, wantMode, diff)
 		}
@@ -291,20 +281,14 @@ func TestAllPresets_CanonicalOrderAndUniqueStepNames(t *testing.T) {
 func TestPresetForMode_DeepCopyIsolation(t *testing.T) {
 	t.Parallel()
 
-	mutated, err := pipeline.PresetForMode(config.ModeBackfillAndCDC)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeBackfillAndCDC, err)
-	}
+	mutated := mustPresetForMode(t, config.ModeBackfillAndCDC)
 	mutatedRetryPtr := mutated.Steps[3].Retry
 	mutated.Steps[3].Retry.TargetPhase = "mutated-phase"
 	mutated.Steps[3].Retry.ErrorCategory = "mutated-category"
 	mutated.Steps[0].Name = "tampered-step"
 	mutated.Steps = append(mutated.Steps[:1], pipeline.Step{Name: "injected"})
 
-	fresh, err := pipeline.PresetForMode(config.ModeBackfillAndCDC)
-	if err != nil {
-		t.Fatalf("second PresetForMode(%q) error = %v", config.ModeBackfillAndCDC, err)
-	}
+	fresh := mustPresetForMode(t, config.ModeBackfillAndCDC)
 	if fresh.Steps[0].Name != "preflight" {
 		t.Fatalf("fresh.Steps[0].Name = %q, want %q", fresh.Steps[0].Name, "preflight")
 	}
@@ -355,10 +339,7 @@ func TestAllPresets_DeepCopyIsolation(t *testing.T) {
 		t.Fatalf("second[4].Steps[3].Retry mismatch (-want +got):\n%s", diff)
 	}
 
-	fromMode, err := pipeline.PresetForMode(config.ModeBackfillAndCDC)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeBackfillAndCDC, err)
-	}
+	fromMode := mustPresetForMode(t, config.ModeBackfillAndCDC)
 	if diff := cmp.Diff(second[4], fromMode); diff != "" {
 		t.Fatalf("PresetForMode affected by AllPresets mutation (-want +got):\n%s", diff)
 	}
@@ -368,132 +349,55 @@ func TestPreset_RequiredPhaseIDs_AllModesAndFlags(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name                 string
-		mode                 config.Mode
-		autoRetryBackfillDLQ bool
-		dryRun               bool
-		want                 []phase.ID
+		mode              config.Mode
+		want              []phase.ID
+		wantWithAutoRetry []phase.ID
 	}{
-		// capture-resume-token
 		{
-			name: "capture-resume-token/false/false",
-			mode: config.ModeCaptureResumeToken, autoRetryBackfillDLQ: false, dryRun: false,
+			mode: config.ModeCaptureResumeToken,
 			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken},
 		},
 		{
-			name: "capture-resume-token/true/false",
-			mode: config.ModeCaptureResumeToken, autoRetryBackfillDLQ: true, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken},
-		},
-		{
-			name: "capture-resume-token/false/true",
-			mode: config.ModeCaptureResumeToken, autoRetryBackfillDLQ: false, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken},
-		},
-		{
-			name: "capture-resume-token/true/true",
-			mode: config.ModeCaptureResumeToken, autoRetryBackfillDLQ: true, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken},
-		},
-		// backfill-only
-		{
-			name: "backfill-only/false/false",
-			mode: config.ModeBackfillOnly, autoRetryBackfillDLQ: false, dryRun: false,
+			mode: config.ModeBackfillOnly,
 			want: []phase.ID{phase.IDPreflight, phase.IDBackfill},
 		},
 		{
-			name: "backfill-only/true/false",
-			mode: config.ModeBackfillOnly, autoRetryBackfillDLQ: true, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDBackfill},
-		},
-		{
-			name: "backfill-only/false/true",
-			mode: config.ModeBackfillOnly, autoRetryBackfillDLQ: false, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDBackfill},
-		},
-		{
-			name: "backfill-only/true/true",
-			mode: config.ModeBackfillOnly, autoRetryBackfillDLQ: true, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDBackfill},
-		},
-		// retry-dlq (explicit retry mode always requires IDRetryDLQ, even on dryRun)
-		{
-			name: "retry-dlq/false/false",
-			mode: config.ModeRetryDLQ, autoRetryBackfillDLQ: false, dryRun: false,
+			// Explicit retry mode always requires IDRetryDLQ, even on dryRun.
+			mode: config.ModeRetryDLQ,
 			want: []phase.ID{phase.IDPreflight, phase.IDRetryDLQ},
 		},
 		{
-			name: "retry-dlq/true/false",
-			mode: config.ModeRetryDLQ, autoRetryBackfillDLQ: true, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDRetryDLQ},
-		},
-		{
-			name: "retry-dlq/false/true",
-			mode: config.ModeRetryDLQ, autoRetryBackfillDLQ: false, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDRetryDLQ},
-		},
-		{
-			name: "retry-dlq/true/true",
-			mode: config.ModeRetryDLQ, autoRetryBackfillDLQ: true, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDRetryDLQ},
-		},
-		// cdc-only (gate-only step omitted)
-		{
-			name: "cdc-only/false/false",
-			mode: config.ModeCDCOnly, autoRetryBackfillDLQ: false, dryRun: false,
+			// Gate-only step omitted.
+			mode: config.ModeCDCOnly,
 			want: []phase.ID{phase.IDPreflight, phase.IDStreamingCDC},
 		},
 		{
-			name: "cdc-only/true/false",
-			mode: config.ModeCDCOnly, autoRetryBackfillDLQ: true, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDStreamingCDC},
-		},
-		{
-			name: "cdc-only/false/true",
-			mode: config.ModeCDCOnly, autoRetryBackfillDLQ: false, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDStreamingCDC},
-		},
-		{
-			name: "cdc-only/true/true",
-			mode: config.ModeCDCOnly, autoRetryBackfillDLQ: true, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDStreamingCDC},
-		},
-		// backfill-and-cdc (IDRetryDLQ included only when autoRetryBackfillDLQ && !dryRun)
-		{
-			name: "backfill-and-cdc/false/false",
-			mode: config.ModeBackfillAndCDC, autoRetryBackfillDLQ: false, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC},
-		},
-		{
-			name: "backfill-and-cdc/true/false",
-			mode: config.ModeBackfillAndCDC, autoRetryBackfillDLQ: true, dryRun: false,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC},
-		},
-		{
-			name: "backfill-and-cdc/false/true",
-			mode: config.ModeBackfillAndCDC, autoRetryBackfillDLQ: false, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC},
-		},
-		{
-			name: "backfill-and-cdc/true/true",
-			mode: config.ModeBackfillAndCDC, autoRetryBackfillDLQ: true, dryRun: true,
-			want: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC},
+			// IDRetryDLQ included only when autoRetryBackfillDLQ && !dryRun.
+			mode:              config.ModeBackfillAndCDC,
+			want:              []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC},
+			wantWithAutoRetry: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC},
 		},
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		for _, autoRetry := range []bool{false, true} {
+			for _, dryRun := range []bool{false, true} {
+				name := fmt.Sprintf("%s/%t/%t", tc.mode, autoRetry, dryRun)
+				want := tc.want
+				if autoRetry && !dryRun && tc.wantWithAutoRetry != nil {
+					want = tc.wantWithAutoRetry
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
 
-			p, err := pipeline.PresetForMode(tc.mode)
-			if err != nil {
-				t.Fatalf("PresetForMode(%q) error = %v", tc.mode, err)
+					p := mustPresetForMode(t, tc.mode)
+					got := p.RequiredPhaseIDs(autoRetry, dryRun)
+					if diff := cmp.Diff(want, got); diff != "" {
+						t.Fatalf("RequiredPhaseIDs(%v, %v) mismatch (-want +got):\n%s", autoRetry, dryRun, diff)
+					}
+				})
 			}
-			got := p.RequiredPhaseIDs(tc.autoRetryBackfillDLQ, tc.dryRun)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Fatalf("RequiredPhaseIDs(%v, %v) mismatch (-want +got):\n%s", tc.autoRetryBackfillDLQ, tc.dryRun, diff)
-			}
-		})
+		}
 	}
 }
 
@@ -536,14 +440,8 @@ func TestPreset_RequiredPhaseIDs_DeduplicatesAndReturnsNonNilEmptySlice(t *testi
 func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
 	t.Parallel()
 
-	backfillAndCDC, err := pipeline.PresetForMode(config.ModeBackfillAndCDC)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeBackfillAndCDC, err)
-	}
-	backfillOnly, err := pipeline.PresetForMode(config.ModeBackfillOnly)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeBackfillOnly, err)
-	}
+	backfillAndCDC := mustPresetForMode(t, config.ModeBackfillAndCDC)
+	backfillOnly := mustPresetForMode(t, config.ModeBackfillOnly)
 
 	cases := []struct {
 		name                 string
@@ -553,38 +451,23 @@ func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
 		dryRun               bool
 	}{
 		{
-			name:   "exact required phases without auto-retry",
-			preset: backfillAndCDC,
-			registry: pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-			},
+			name:                 "exact required phases without auto-retry",
+			preset:               backfillAndCDC,
+			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
 			autoRetryBackfillDLQ: false,
 			dryRun:               false,
 		},
 		{
-			name:   "dry-run does not require retry-dlq even when autoRetry is true",
-			preset: backfillAndCDC,
-			registry: pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-			},
+			name:                 "dry-run does not require retry-dlq even when autoRetry is true",
+			preset:               backfillAndCDC,
+			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
 			autoRetryBackfillDLQ: true,
 			dryRun:               true,
 		},
 		{
-			name:   "extra registered phases permitted",
-			preset: backfillOnly,
-			registry: pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDRetryDLQ:     &stubPhase{name: "retry-dlq"},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-			},
+			name:                 "extra registered phases permitted",
+			preset:               backfillOnly,
+			registry:             stubRegistry(phase.IDPreflight, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC),
 			autoRetryBackfillDLQ: true,
 			dryRun:               false,
 		},
@@ -614,14 +497,8 @@ func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
 func TestPhaseRegistry_ValidateForPreset_MissingOrNilPhases(t *testing.T) {
 	t.Parallel()
 
-	backfillAndCDC, err := pipeline.PresetForMode(config.ModeBackfillAndCDC)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeBackfillAndCDC, err)
-	}
-	cdcOnly, err := pipeline.PresetForMode(config.ModeCDCOnly)
-	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", config.ModeCDCOnly, err)
-	}
+	backfillAndCDC := mustPresetForMode(t, config.ModeBackfillAndCDC)
+	cdcOnly := mustPresetForMode(t, config.ModeCDCOnly)
 
 	cases := []struct {
 		name                 string
@@ -640,14 +517,9 @@ func TestPhaseRegistry_ValidateForPreset_MissingOrNilPhases(t *testing.T) {
 			wantMissingSuffix:    "preflight, streaming-cdc",
 		},
 		{
-			name:   "auto-retry active requires retry-dlq",
-			preset: backfillAndCDC,
-			registry: pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-			},
+			name:                 "auto-retry active requires retry-dlq",
+			preset:               backfillAndCDC,
+			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
 			autoRetryBackfillDLQ: true,
 			dryRun:               false,
 			wantMissingSuffix:    "retry-dlq",
