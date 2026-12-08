@@ -61,35 +61,45 @@ var (
 
 // RunRequest configures a single execution of Runner.Run.
 //
-// Store.IsReadOnly() must match DryRun. RecoveryEpochRetryBudget defaults to
-// DefaultRecoveryEpochRetryBudget when nil; a pointer to 0 disables resets and
-// negative values are rejected. ShutdownTimeout <= 0 defaults to DefaultShutdownTimeout.
+// Store.IsReadOnly() must match DryRun. ShutdownTimeout <= 0 defaults to DefaultShutdownTimeout.
 type RunRequest struct {
-	Mode                     config.Mode
-	Config                   *config.Config
-	Store                    *state.StateStore
-	DLQ                      phase.DLQInspector
-	Telemetry                telemetry.Reporter
-	Log                      *logger.Logger
-	WorkDir                  string
-	DryRun                   bool
-	AutoRetryBackfillDLQ     bool
+	Mode                 config.Mode
+	Config               *config.Config
+	Store                *state.StateStore
+	DLQ                  phase.DLQInspector
+	Telemetry            telemetry.Reporter
+	Log                  *logger.Logger
+	WorkDir              string
+	DryRun               bool
+	AutoRetryBackfillDLQ bool
+
+	// RecoveryEpochRetryBudget caps how many times each pair may advance its 1-based logical
+	// recovery epoch counter (state.PairManifest.ActiveEpoch, not a timestamp) within a single
+	// Runner.Run invocation, separate from state.PairManifest.EpochResetCount (which is
+	// cumulative across runs). Nil defaults to DefaultRecoveryEpochRetryBudget; a pointer to 0
+	// disables resets and negative values are rejected.
 	RecoveryEpochRetryBudget *int
-	CDCStartTimestamp        *primitive.Timestamp
-	ShutdownTimeout          time.Duration
+
+	CDCStartTimestamp *primitive.Timestamp
+	ShutdownTimeout   time.Duration
 }
 
 // PairResult reports the terminal outcome for a single configured database pair.
-// Epoch is 0 when the pair exits before epoch resolution completes (including a
-// closed-store failure in dry-run EpochDir verification); otherwise it holds the
-// pair's final resolved active epoch. Status is phase.Completed, phase.Interrupted,
-// or empty when Err is non-nil.
+// Status is phase.Completed, phase.Interrupted, or empty when Err is non-nil.
 type PairResult struct {
-	PairIndex   int
-	Epoch       int
+	PairIndex int
+
+	// Epoch is the pair's final resolved 1-based logical baseline counter (not a timestamp),
+	// matching state.PairManifest.ActiveEpoch, or 0 if the pair exited before epoch resolution
+	// completed (including a closed-store failure in dry-run EpochDir verification).
+	Epoch int
+
+	// EpochResets is the number of recovery epoch rollovers performed for this pair during
+	// this Runner.Run invocation.
 	EpochResets int
-	Status      phase.Status
-	Err         error
+
+	Status phase.Status
+	Err    error
 }
 
 // RunResult reports the aggregate outcome of Runner.Run.
