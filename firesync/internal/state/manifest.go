@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,15 +133,22 @@ func WithReadOnly(readOnly bool) Option {
 }
 
 // StateStore manages epoch-scoped migration state under a FireSync state directory.
-// All methods are safe for concurrent use across goroutines via an internal sync.RWMutex.
+// All methods are safe for concurrent use across goroutines. When acquiring both a
+// per-pair backfill progress writer mutex and StateStore.mu, callers must always
+// lock pairProgressWriter.mu before StateStore.mu (never the reverse) to keep lock
+// acquisition strictly acyclic. Close intentionally keeps progressWriters entries
+// populated after setting closed so concurrent Close callers also acquire each
+// pairProgressWriter.mu in ascending pairIndex order and wait until every journal
+// handle is closed before returning.
 // Cross-process exclusion is not handled by StateStore; callers must acquire a DirLock
 // on the state directory when coordinating multiple FireSync processes.
 type StateStore struct {
-	mu       sync.RWMutex
-	stateDir string
-	readOnly bool
-	closed   bool
-	manifest RunManifest
+	mu              sync.RWMutex
+	stateDir        string
+	readOnly        bool
+	closed          bool
+	manifest        RunManifest
+	progressWriters map[int]*pairProgressWriter
 }
 
 // PairKey returns the canonical manifest and directory key for a non-negative pair index.
@@ -213,21 +221,64 @@ func Open(stateDir string, opts ...Option) (*StateStore, error) {
 	}
 
 	return &StateStore{
-		stateDir: cleanDir,
-		readOnly: cfg.readOnly,
-		manifest: manifest,
+		stateDir:        cleanDir,
+		readOnly:        cfg.readOnly,
+		manifest:        manifest,
+		progressWriters: make(map[int]*pairProgressWriter),
 	}, nil
 }
 
-// Close marks the StateStore as closed. It is nil-safe, thread-safe, and idempotent.
+// Close marks the StateStore as closed and closes any open backfill progress journal
+// handles. It is nil-safe, thread-safe, and idempotent.
 func (s *StateStore) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	return nil
+	pairIndices := make([]int, 0, len(s.progressWriters))
+	for pairIndex := range s.progressWriters {
+		pairIndices = append(pairIndices, pairIndex)
+	}
+	slices.Sort(pairIndices)
+	writers := make([]*pairProgressWriter, 0, len(pairIndices))
+	for _, pairIndex := range pairIndices {
+		writers = append(writers, s.progressWriters[pairIndex])
+	}
+	s.mu.Unlock()
+
+	var closeErr error
+	for _, pw := range writers {
+		pw.mu.Lock()
+		pw.closed = true
+		closeErr = errors.Join(closeErr, pw.closeLocked())
+		pw.mu.Unlock()
+	}
+	return closeErr
+}
+
+func (s *StateStore) getOrCreateProgressWriter(pairIndex int) (*pairProgressWriter, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
+	if pairIndex < 0 {
+		return nil, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	}
+	if s.progressWriters == nil {
+		s.progressWriters = make(map[int]*pairProgressWriter)
+	}
+	pw, ok := s.progressWriters[pairIndex]
+	if !ok {
+		pw = &pairProgressWriter{}
+		s.progressWriters[pairIndex] = pw
+	}
+	return pw, nil
 }
 
 // StateDir returns the cleaned root directory path of the store, or "" if s is nil.
@@ -389,6 +440,17 @@ func (s *StateStore) AdvanceEpoch(pairIndex int) (PairManifest, error) {
 	if s == nil {
 		return PairManifest{}, ErrStoreClosed
 	}
+	pw, err := s.getOrCreateProgressWriter(pairIndex)
+	if err != nil {
+		return PairManifest{}, err
+	}
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	if pw.closed {
+		return PairManifest{}, ErrStoreClosed
+	}
+	closeErr := pw.closeLocked()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -398,8 +460,8 @@ func (s *StateStore) AdvanceEpoch(pairIndex int) (PairManifest, error) {
 	if s.readOnly {
 		return PairManifest{}, ErrReadOnly
 	}
-	if pairIndex < 0 {
-		return PairManifest{}, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if closeErr != nil {
+		return PairManifest{}, closeErr
 	}
 
 	key := PairKey(pairIndex)
