@@ -23,14 +23,16 @@ const SchemaVersion = 1
 type Phase string
 
 const (
-	PhaseStarting     Phase = "STARTING"
-	PhaseBackfill     Phase = "BACKFILL"
-	PhaseRetryDLQ     Phase = "RETRY_DLQ"
-	PhaseStreamingCDC Phase = "STREAMING_CDC"
-	PhaseDraining     Phase = "DRAINING"
-	PhaseDone         Phase = "DONE"
-	PhaseInterrupted  Phase = "INTERRUPTED"
-	PhaseFailed       Phase = "FAILED"
+	PhaseStarting           Phase = "STARTING"
+	PhasePreflight          Phase = "PREFLIGHT"
+	PhaseCaptureResumeToken Phase = "CAPTURE_RESUME_TOKEN"
+	PhaseBackfill           Phase = "BACKFILL"
+	PhaseRetryDLQ           Phase = "RETRY_DLQ"
+	PhaseStreamingCDC       Phase = "STREAMING_CDC"
+	PhaseDraining           Phase = "DRAINING"
+	PhaseDone               Phase = "DONE"
+	PhaseInterrupted        Phase = "INTERRUPTED"
+	PhaseFailed             Phase = "FAILED"
 )
 
 // Snapshotter produces point-in-time telemetry snapshots.
