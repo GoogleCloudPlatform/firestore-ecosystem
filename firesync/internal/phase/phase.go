@@ -95,18 +95,27 @@ type RetryOptions struct {
 }
 
 // ExecutionEnv carries run-scoped collaborators and pair-scoped execution context for a Phase.
-// PairIndex is 0-based (>= 0), Epoch is 1-based (>= 1), and ShutdownTimeout <= 0 selects
-// the pipeline runner's default shutdown timeout.
+// ShutdownTimeout <= 0 selects the pipeline runner's default shutdown timeout.
 //
 // A base ExecutionEnv shared across concurrent ForPair calls must be treated as read-only.
 // Shared collaborators (Config, Store, DLQ, Telemetry, Log) are copied by reference and must
 // remain read-only or concurrency-safe; Pair is shallow-copied, so any nested slices on Pair
 // (such as Target.Collections and Target.Indexes) remain shared read-only across clones.
 type ExecutionEnv struct {
-	PairIndex            int
-	Pair                 config.DatabasePair
-	Epoch                int
-	AllowEpochReset      bool
+	// PairIndex is the 0-based index of the active database pair (negative for run-scoped steps).
+	PairIndex int
+
+	Pair config.DatabasePair
+
+	// Epoch is the pair's 1-based (>= 1) logical baseline counter (not a timestamp),
+	// matching state.PairManifest.ActiveEpoch (0 for run-scoped steps). It stays unchanged
+	// across normal restarts and resumes and advances only on a recovery epoch reset.
+	Epoch int
+
+	// AllowEpochReset reports whether the phase may emit SignalResetRecoveryEpoch for this
+	// pair under the active mode, dry-run setting, and remaining per-run reset budget.
+	AllowEpochReset bool
+
 	Mode                 config.Mode
 	Config               *config.Config
 	Store                *state.StateStore

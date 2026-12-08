@@ -56,9 +56,17 @@ type Preset struct {
 	Name                  string
 	Bounded               bool
 	CancelSiblingsOnError bool
-	AllowEpochReset       bool
-	RecoveryRestartStep   phase.ID
-	Steps                 []Step
+
+	// AllowEpochReset reports whether a pair may advance its 1-based logical recovery epoch
+	// counter (state.PairManifest.ActiveEpoch, not a timestamp) when a phase emits
+	// phase.SignalResetRecoveryEpoch, leaving earlier epoch directories archived on disk.
+	AllowEpochReset bool
+
+	// RecoveryRestartStep is the pair-scoped phase.ID re-entered after a recovery epoch reset;
+	// only used when AllowEpochReset is true.
+	RecoveryRestartStep phase.ID
+
+	Steps []Step
 }
 
 // PhaseRegistry maps canonical phase IDs to executable Phase implementations.
