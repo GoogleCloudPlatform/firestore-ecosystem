@@ -16,7 +16,6 @@ package state
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,10 +35,7 @@ func TestCheckCleanCutover_CleanWorkDirAndIgnoresNonLegacyEntries(t *testing.T) 
 		"dlq-notes.json",
 		"README.md",
 	} {
-		path := filepath.Join(workDir, name)
-		if err := os.WriteFile(path, []byte("ok"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(%q) error = %v", path, err)
-		}
+		mustWriteFile(t, filepath.Join(workDir, name), []byte("ok"), FilePerm)
 	}
 
 	// Directories whose names look like legacy state files must be ignored.
@@ -49,10 +45,7 @@ func TestCheckCleanCutover_CleanWorkDirAndIgnoresNonLegacyEntries(t *testing.T) 
 		"initialMigrationState-global.json",
 		"backfillCheckpoint-0.json",
 	} {
-		dirPath := filepath.Join(workDir, dirName)
-		if err := os.MkdirAll(dirPath, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", dirPath, err)
-		}
+		mustMkdirAll(t, filepath.Join(workDir, dirName), DirPerm)
 	}
 
 	report, err := CheckCleanCutover(workDir, stateDir)
@@ -67,9 +60,7 @@ func TestCheckCleanCutover_CleanWorkDirAndIgnoresNonLegacyEntries(t *testing.T) 
 	if diff := cmp.Diff(wantReport, report); diff != "" {
 		t.Errorf("report mismatch (-want +got):\n%s", diff)
 	}
-	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
-		t.Errorf("CheckCleanCutover created %q on disk: err=%v", stateDir, err)
-	}
+	assertNotExist(t, stateDir)
 
 	t.Run("ignores_legacy_named_symlink", func(t *testing.T) {
 		target := filepath.Join(workDir, "config.json")
@@ -101,15 +92,11 @@ func TestCheckCleanCutover_DetectsAllLegacyPatterns(t *testing.T) {
 		"dlq-global.jsonl.retry-temp",
 	}
 	for _, name := range legacyNames {
-		if err := os.WriteFile(filepath.Join(workDir, name), []byte("{}"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(%q) error = %v", name, err)
-		}
+		mustWriteFile(t, filepath.Join(workDir, name), []byte("{}"), FilePerm)
 	}
 
 	// Also add an unrelated file to verify only legacy files are reported.
-	if err := os.WriteFile(filepath.Join(workDir, "notes.txt"), []byte("keep"), FilePerm); err != nil {
-		t.Fatalf("os.WriteFile(notes.txt) error = %v", err)
-	}
+	mustWriteFile(t, filepath.Join(workDir, "notes.txt"), []byte("keep"), FilePerm)
 
 	report, err := CheckCleanCutover(workDir, DefaultStateDir)
 	if !errors.Is(err, ErrLegacyStateDetected) {
@@ -144,21 +131,9 @@ func TestCheckCleanCutover_LockAndLazyOpenInterop(t *testing.T) {
 	workDir := t.TempDir()
 	stateDir := filepath.Join(workDir, DefaultStateDir)
 
-	if err := os.WriteFile(filepath.Join(workDir, "resumeToken-global.json"), []byte(`{}`), FilePerm); err != nil {
-		t.Fatalf("os.WriteFile error = %v", err)
-	}
-
-	lock, err := AcquireDirLock(stateDir)
-	if err != nil {
-		t.Fatalf("AcquireDirLock error = %v", err)
-	}
-	defer func() { _ = lock.Release() }()
-
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	mustWriteFile(t, filepath.Join(workDir, "resumeToken-global.json"), []byte(`{}`), FilePerm)
+	_ = mustAcquireDirLock(t, stateDir)
+	store := openTestStore(t, stateDir)
 
 	// State directory only holds firesync.lock so cutover guard must still fail closed.
 	report, err := CheckCleanCutover(workDir, stateDir)
@@ -170,9 +145,7 @@ func TestCheckCleanCutover_LockAndLazyOpenInterop(t *testing.T) {
 	}
 
 	// First manifest mutation initializes stateDir; cutover guard now succeeds.
-	if _, err := store.EnsurePairEpoch(0); err != nil {
-		t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-	}
+	mustEnsurePairEpoch(t, store, 0)
 	report, err = CheckCleanCutover(workDir, stateDir)
 	if err != nil {
 		t.Fatalf("CheckCleanCutover after EnsurePairEpoch error = %v, want nil", err)
@@ -186,15 +159,9 @@ func TestCheckCleanCutover_InitializedBypassVariants(t *testing.T) {
 	t.Run("manifest_file_only", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
+		mustWriteFile(t, filepath.Join(stateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm)
+		mustWriteFile(t, filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm)
 
 		report, err := CheckCleanCutover(workDir, "")
 		if err != nil {
@@ -208,12 +175,8 @@ func TestCheckCleanCutover_InitializedBypassVariants(t *testing.T) {
 	t.Run("pairs_dir_only", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(filepath.Join(stateDir, "pairs"), DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustMkdirAll(t, filepath.Join(stateDir, "pairs"), DirPerm)
+		mustWriteFile(t, filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm)
 
 		report, err := CheckCleanCutover(workDir, "")
 		if err != nil {
@@ -251,9 +214,7 @@ func TestCheckCleanCutover_PathResolutionAndBlankDefaults(t *testing.T) {
 		workDir := t.TempDir()
 		t.Chdir(workDir)
 
-		if err := os.WriteFile(filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm)
 
 		report, err := CheckCleanCutover("", "   ")
 		if !errors.Is(err, ErrLegacyStateDetected) {
@@ -272,9 +233,7 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 	t.Run("state_dir_is_regular_file", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateFile := filepath.Join(workDir, ".firesync")
-		if err := os.WriteFile(stateFile, []byte("file"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, stateFile, []byte("file"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
 			t.Errorf("CheckCleanCutover error = nil, want error when stateDir is regular file")
 		}
@@ -282,9 +241,7 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 
 	t.Run("manifest_is_directory", func(t *testing.T) {
 		workDir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(workDir, DefaultStateDir, ManifestFileName), DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, filepath.Join(workDir, DefaultStateDir, ManifestFileName), DirPerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
 			t.Errorf("CheckCleanCutover error = nil, want error when manifest.json is directory")
 		}
@@ -293,12 +250,8 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 	t.Run("pairs_is_regular_file_alone", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
+		mustWriteFile(t, filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
 			t.Errorf("CheckCleanCutover error = nil, want error when pairs is regular file")
 		}
@@ -307,15 +260,9 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 	t.Run("pairs_is_regular_file_alongside_manifest", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(manifest.json) error = %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(pairs) error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
+		mustWriteFile(t, filepath.Join(stateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm)
+		mustWriteFile(t, filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
 			t.Errorf("CheckCleanCutover error = nil, want fail closed when pairs is regular file alongside manifest.json")
 		}
@@ -328,9 +275,7 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 		}
 
 		fileWorkDir := filepath.Join(t.TempDir(), "not-a-dir")
-		if err := os.WriteFile(fileWorkDir, []byte("x"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, fileWorkDir, []byte("x"), FilePerm)
 		if _, err := CheckCleanCutover(fileWorkDir, filepath.Join(t.TempDir(), "state")); err == nil {
 			t.Errorf("CheckCleanCutover(regular-file workDir) error = nil, want error")
 		}
@@ -339,16 +284,12 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 	t.Run("never_leaks_legacy_file_contents", func(t *testing.T) {
 		workDir := t.TempDir()
 		secret := "supersecret-customer-credential-payload"
-		if err := os.WriteFile(filepath.Join(workDir, "resumeToken-global.json"), []byte(secret), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, filepath.Join(workDir, "resumeToken-global.json"), []byte(secret), FilePerm)
 		report, err := CheckCleanCutover(workDir, "")
 		if !errors.Is(err, ErrLegacyStateDetected) {
 			t.Fatalf("CheckCleanCutover error = %v, want ErrLegacyStateDetected", err)
 		}
-		if strings.Contains(err.Error(), secret) {
-			t.Errorf("error message leaked legacy file contents: %q", err.Error())
-		}
+		assertNoSentinels(t, err, secret)
 		for _, f := range report.LegacyFiles {
 			if strings.Contains(f, secret) {
 				t.Errorf("report.LegacyFiles leaked file contents: %q", f)
@@ -361,13 +302,9 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 	t.Run("manifest_valid_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
 		realManifest := filepath.Join(t.TempDir(), "outside-manifest.json")
-		if err := os.WriteFile(realManifest, []byte(`{"schemaVersion":1}`), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, realManifest, []byte(`{"schemaVersion":1}`), FilePerm)
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
 		createTestSymlink(t, realManifest, filepath.Join(stateDir, ManifestFileName))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
@@ -378,9 +315,7 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 	t.Run("manifest_dangling_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
 		createTestSymlink(t, filepath.Join(stateDir, "missing.json"), filepath.Join(stateDir, ManifestFileName))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
@@ -391,13 +326,9 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 	t.Run("pairs_valid_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
 		realPairsDir := filepath.Join(t.TempDir(), "outside-pairs")
-		if err := os.MkdirAll(realPairsDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, realPairsDir, DirPerm)
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
 		createTestSymlink(t, realPairsDir, filepath.Join(stateDir, "pairs"))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
@@ -408,9 +339,7 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 	t.Run("pairs_dangling_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
 		createTestSymlink(t, filepath.Join(stateDir, "missing-pairs"), filepath.Join(stateDir, "pairs"))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
@@ -443,9 +372,7 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 	t.Run("state_dir_valid_symlink_to_dir_works", func(t *testing.T) {
 		workDir := t.TempDir()
 		realStateDir := filepath.Join(t.TempDir(), "real-state")
-		if err := os.MkdirAll(realStateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, realStateDir, DirPerm)
 		stateLink := filepath.Join(workDir, DefaultStateDir)
 		createTestSymlink(t, realStateDir, stateLink)
 
@@ -458,17 +385,13 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 		}
 
 		// Legacy file in workDir fails closed while symlinked stateDir is uninitialized.
-		if err := os.WriteFile(filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); !errors.Is(err, ErrLegacyStateDetected) {
 			t.Fatalf("CheckCleanCutover(uninitialized symlinked stateDir + legacy file) error = %v, want ErrLegacyStateDetected", err)
 		}
 
 		// Once manifest.json exists inside target dir, cutover succeeds as initialized.
-		if err := os.WriteFile(filepath.Join(realStateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(manifest.json) error = %v", err)
-		}
+		mustWriteFile(t, filepath.Join(realStateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm)
 		report, err = CheckCleanCutover(workDir, "")
 		if err != nil {
 			t.Fatalf("CheckCleanCutover(initialized symlinked stateDir) error = %v, want nil", err)

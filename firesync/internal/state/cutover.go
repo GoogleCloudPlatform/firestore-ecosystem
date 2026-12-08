@@ -123,18 +123,10 @@ func inspectStateDirInit(resolvedStateDir string) (bool, error) {
 		return false, nil
 	}
 
-	hasManifest := false
 	manifestPath := filepath.Join(resolvedStateDir, ManifestFileName)
-	mInfo, err := os.Lstat(manifestPath)
+	_, hasManifest, err := lstatOptionalRegular(manifestPath, fmt.Sprintf("manifest path %q", manifestPath))
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return false, fmt.Errorf("lstat manifest file %q: %w", manifestPath, err)
-		}
-	} else {
-		if !mInfo.Mode().IsRegular() {
-			return false, fmt.Errorf("manifest path %q is not a regular file", manifestPath)
-		}
-		hasManifest = true
+		return false, err
 	}
 
 	hasPairs := false

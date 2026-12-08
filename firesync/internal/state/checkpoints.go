@@ -21,7 +21,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -75,11 +74,8 @@ func (s *StateStore) CheckpointPath(pairIndex, epoch, gen int) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return "", ErrStoreClosed
-	}
-	if pairIndex < 0 {
-		return "", fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, false); err != nil {
+		return "", err
 	}
 	if epoch < 1 {
 		return "", fmt.Errorf("invalid epoch %d: must be >= 1", epoch)
@@ -102,14 +98,8 @@ func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return CDCCheckpointSet{}, ErrStoreClosed
-	}
-	if s.readOnly {
-		return CDCCheckpointSet{}, ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return CDCCheckpointSet{}, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return CDCCheckpointSet{}, err
 	}
 
 	ordered, err := validateAndSortCheckpointPartitions(set.HashVersion, set.TotalPartitions, set.Partitions)
@@ -117,19 +107,16 @@ func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (
 		return CDCCheckpointSet{}, err
 	}
 
+	now := time.Now().UTC().Round(0)
 	key := PairKey(pairIndex)
-	activeEpoch := 1
-	activeGen := 0
-	if existing, ok := s.manifest.Pairs[key]; ok {
-		activeEpoch = existing.ActiveEpoch
-		activeGen = existing.ActiveCheckpointGen
-	}
+	nextPair, _ := s.pairForUpdateLocked(key, now)
+	activeEpoch := nextPair.ActiveEpoch
+	activeGen := nextPair.ActiveCheckpointGen
 	if activeGen == math.MaxInt {
 		return CDCCheckpointSet{}, fmt.Errorf("pair %q checkpoint generation overflow", key)
 	}
 	nextGen := activeGen + 1
 
-	now := time.Now().UTC().Round(0)
 	committed := CDCCheckpointSet{
 		Generation:      nextGen,
 		HashVersion:     set.HashVersion,
@@ -156,19 +143,10 @@ func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (
 
 	// Phase 2: flip the manifest pointer atomically; a crash before this completes leaves
 	// the prior active generation authoritative and lets the next commit replace nextGen.
-	nextManifest := cloneRunManifest(s.manifest)
-	nextPair, ok := nextManifest.Pairs[key]
-	if !ok {
-		nextPair = newPairManifest(activeEpoch, 0, now)
-	}
 	nextPair.ActiveCheckpointGen = nextGen
-	nextPair.UpdatedAt = now
-	nextManifest.Pairs[key] = nextPair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
 		return CDCCheckpointSet{}, err
 	}
-
-	s.manifest = nextManifest
 
 	epochDir := s.epochDirPath(pairIndex, activeEpoch)
 	pruneExpiredCheckpointFiles(epochDir, nextGen, DefaultRetainedCheckpointGens)
@@ -186,11 +164,8 @@ func (s *StateStore) LoadCDCCheckpoints(pairIndex int) (CDCCheckpointSet, bool, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return CDCCheckpointSet{}, false, ErrStoreClosed
-	}
-	if pairIndex < 0 {
-		return CDCCheckpointSet{}, false, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, false); err != nil {
+		return CDCCheckpointSet{}, false, err
 	}
 
 	pair, ok := s.manifest.Pairs[PairKey(pairIndex)]
@@ -199,17 +174,9 @@ func (s *StateStore) LoadCDCCheckpoints(pairIndex int) (CDCCheckpointSet, bool, 
 	}
 
 	path := s.checkpointFilePath(pairIndex, pair.ActiveEpoch, pair.ActiveCheckpointGen)
-	info, err := os.Lstat(path)
+	data, err := readRegularFile(path, fmt.Sprintf("CDC checkpoint %s (%q)", FormatGen(pair.ActiveCheckpointGen), filepath.Base(path)))
 	if err != nil {
-		return CDCCheckpointSet{}, false, fmt.Errorf("lstat CDC checkpoint %s: %w", FormatGen(pair.ActiveCheckpointGen), err)
-	}
-	if !info.Mode().IsRegular() {
-		return CDCCheckpointSet{}, false, fmt.Errorf("CDC checkpoint %s (%q) is not a regular file", FormatGen(pair.ActiveCheckpointGen), filepath.Base(path))
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return CDCCheckpointSet{}, false, fmt.Errorf("read CDC checkpoint %s (%q): %w", FormatGen(pair.ActiveCheckpointGen), filepath.Base(path), err)
+		return CDCCheckpointSet{}, false, err
 	}
 
 	var loaded CDCCheckpointSet
@@ -270,24 +237,6 @@ func (s *StateStore) checkpointFilePath(pairIndex, epoch, gen int) string {
 
 func formatCheckpointFileName(gen int) string {
 	return checkpointFilePrefix + FormatGen(gen) + checkpointFileSuffix
-}
-
-// parseCheckpointFileName parses canonical "cdc-checkpoints-g<NNNN>.json" filenames
-// with zero-padded generation numbers >= 1.
-func parseCheckpointFileName(name string) (int, bool) {
-	const fullPrefix = checkpointFilePrefix + "g"
-	if !strings.HasPrefix(name, fullPrefix) || !strings.HasSuffix(name, checkpointFileSuffix) {
-		return 0, false
-	}
-	digits := strings.TrimSuffix(strings.TrimPrefix(name, fullPrefix), checkpointFileSuffix)
-	if len(digits) < 4 {
-		return 0, false
-	}
-	n, err := strconv.Atoi(digits)
-	if err != nil || n < 1 || name != formatCheckpointFileName(n) {
-		return 0, false
-	}
-	return n, true
 }
 
 func isValidResumeTokenSource(source string) bool {
@@ -390,7 +339,7 @@ func pruneExpiredCheckpointFiles(epochDir string, activeGen, retainCount int) {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		gen, ok := parseCheckpointFileName(entry.Name())
+		gen, ok := parseCanonicalID(entry.Name(), checkpointFilePrefix+"g", checkpointFileSuffix, 4, 1)
 		if !ok || gen >= minRetainedGen {
 			continue
 		}
