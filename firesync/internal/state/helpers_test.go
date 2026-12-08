@@ -15,10 +15,14 @@
 package state
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func requirePOSIXPerms(t *testing.T) {
@@ -102,4 +106,85 @@ func mustAcquireDirLock(t *testing.T, stateDir string) *DirLock {
 		}
 	})
 	return lock
+}
+
+func createTestSymlink(t *testing.T, target, linkPath string) {
+	t.Helper()
+	if err := os.Symlink(target, linkPath); err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
+			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q) error = %v", target, linkPath, err)
+	}
+}
+
+func openTestStore(t *testing.T, stateDir string, opts ...Option) *StateStore {
+	t.Helper()
+	store, err := Open(stateDir, opts...)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v", stateDir, err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil && !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("store.Close() error = %v", err)
+		}
+	})
+	return store
+}
+
+func assertNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Stat(%q) error = %v, want os.ErrNotExist", path, err)
+	}
+}
+
+func epochHierarchyDirs(stateDir string, pairIndex, epoch int) []string {
+	pairsDir := filepath.Join(stateDir, pairsDirName)
+	pairDir := filepath.Join(pairsDir, PairKey(pairIndex))
+	epochsDir := filepath.Join(pairDir, epochsDirName)
+	epochDir := filepath.Join(epochsDir, FormatEpoch(epoch))
+	return []string{stateDir, pairsDir, pairDir, epochsDir, epochDir}
+}
+
+func mustEnsurePairEpoch(t *testing.T, store *StateStore, pairIndex int) PairManifest {
+	t.Helper()
+	pair, err := store.EnsurePairEpoch(pairIndex)
+	if err != nil {
+		t.Fatalf("EnsurePairEpoch(%d) error = %v", pairIndex, err)
+	}
+	return pair
+}
+
+func seedPairManifest(t *testing.T, stateDir string, pairIndex int, mutate func(*PairManifest)) {
+	t.Helper()
+	mustMkdirAll(t, stateDir, DirPerm)
+	pair := newPairManifest(1, 0, time.Time{})
+	if mutate != nil {
+		mutate(&pair)
+	}
+	m := RunManifest{
+		SchemaVersion: ManifestSchemaVersion,
+		Pairs: map[string]PairManifest{
+			PairKey(pairIndex): pair,
+		},
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatalf("json.MarshalIndent(manifest) error = %v", err)
+	}
+	mustWriteFile(t, filepath.Join(stateDir, ManifestFileName), append(data, '\n'), FilePerm)
+}
+
+func assertNoSentinels(t *testing.T, err error, sentinels ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("got error = nil, want non-nil error")
+	}
+	msg := err.Error()
+	for _, s := range sentinels {
+		if strings.Contains(msg, s) {
+			t.Errorf("error %q leaked forbidden sentinel %q", msg, s)
+		}
+	}
 }
