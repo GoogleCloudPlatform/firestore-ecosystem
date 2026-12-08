@@ -37,53 +37,6 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-type funcPhase struct {
-	name string
-	run  func(context.Context, *phase.ExecutionEnv) (phase.PhaseResult, error)
-}
-
-var _ phase.Phase = (*funcPhase)(nil)
-
-func (f *funcPhase) Name() string {
-	return f.name
-}
-
-func (f *funcPhase) Run(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-	return f.run(ctx, env)
-}
-
-type dlqCall struct {
-	pairIndex int
-	dlqPhase  string
-}
-
-type syncDLQInspector struct {
-	mu    sync.Mutex
-	calls []dlqCall
-	fn    func(context.Context, int, string) (int64, error)
-}
-
-var _ phase.DLQInspector = (*syncDLQInspector)(nil)
-
-func (s *syncDLQInspector) CountUnresolved(ctx context.Context, pairIndex int, dlqPhase string) (int64, error) {
-	s.mu.Lock()
-	s.calls = append(s.calls, dlqCall{pairIndex: pairIndex, dlqPhase: dlqPhase})
-	fn := s.fn
-	s.mu.Unlock()
-	if fn == nil {
-		return 0, nil
-	}
-	return fn(ctx, pairIndex, dlqPhase)
-}
-
-func (s *syncDLQInspector) recordedCalls() []dlqCall {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]dlqCall, len(s.calls))
-	copy(out, s.calls)
-	return out
-}
-
 type pairPhaseEvent struct {
 	kind      string
 	pairIndex int
@@ -332,6 +285,42 @@ func assertPathAbsent(t *testing.T, path string) {
 	}
 }
 
+func baseRunRequest(mode config.Mode, store *state.StateStore) pipeline.RunRequest {
+	req := pipeline.RunRequest{
+		Mode:   mode,
+		Config: makeTestConfig(1),
+		Store:  store,
+		DryRun: store.IsReadOnly(),
+	}
+	if !store.IsReadOnly() {
+		req.DLQ = &fakeDLQInspector{}
+	}
+	return req
+}
+
+func mustPairManifest(t *testing.T, store *state.StateStore, pairIndex int) state.PairManifest {
+	t.Helper()
+	pm, ok := store.PairManifest(pairIndex)
+	if !ok {
+		t.Fatalf("PairManifest(%d) missing", pairIndex)
+	}
+	return pm
+}
+
+func assertDrained(t *testing.T, r *recordingReporter, wantDraining bool) {
+	t.Helper()
+	drainCalls, afterFinalize := r.drainStats()
+	if afterFinalize != 0 {
+		t.Fatalf("markDrainingAfterFinalize = %d, want 0", afterFinalize)
+	}
+	if wantDraining && drainCalls == 0 {
+		t.Fatal("MarkDraining calls = 0, want >= 1")
+	}
+	if !wantDraining && drainCalls != 0 {
+		t.Fatalf("MarkDraining calls = %d, want 0", drainCalls)
+	}
+}
+
 func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 	t.Parallel()
 
@@ -410,27 +399,23 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 
 			store, _ := openTestStore(t, false)
 			tracker := telemetry.NewRunTracker(1)
-			dlq := &syncDLQInspector{}
 
 			var (
 				mu   sync.Mutex
 				seen []invocation
 			)
 			record := func(id phase.ID) phase.Phase {
-				return &funcPhase{
-					name: string(id),
-					run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						mu.Lock()
-						seen = append(seen, invocation{
-							id:              id,
-							pairIndex:       env.PairIndex,
-							epoch:           env.Epoch,
-							allowEpochReset: env.AllowEpochReset,
-						})
-						mu.Unlock()
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				}
+				return newFuncPhase(string(id), func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					mu.Lock()
+					seen = append(seen, invocation{
+						id:              id,
+						pairIndex:       env.PairIndex,
+						epoch:           env.Epoch,
+						allowEpochReset: env.AllowEpochReset,
+					})
+					mu.Unlock()
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				})
 			}
 
 			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
@@ -441,13 +426,9 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 				phase.IDStreamingCDC: record(phase.IDStreamingCDC),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:      tc.mode,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				DLQ:       dlq,
-				Telemetry: tracker,
-			})
+			req := baseRunRequest(tc.mode, store)
+			req.Telemetry = tracker
+			res, err := runner.Run(context.Background(), req)
 			if err != nil {
 				t.Fatalf("Run(%q) error = %v, want nil", tc.mode, err)
 			}
@@ -468,10 +449,7 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 				t.Fatalf("Run(%q) execution order mismatch (-want +got):\n%s", tc.mode, diff)
 			}
 
-			pm, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing after successful run")
-			}
+			pm := mustPairManifest(t, store, 0)
 			gotStates := make(map[string]state.StepState, len(pm.Steps))
 			for name, rec := range pm.Steps {
 				gotStates[name] = rec.State
@@ -486,180 +464,103 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 func TestRunner_Run_RejectsInvalidRequestsWithoutSideEffects(t *testing.T) {
 	t.Parallel()
 
-	var nilCtx context.Context
-
 	cases := []struct {
 		name      string
 		readOnly  bool
-		build     func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest)
+		mutate    func(runner **pipeline.Runner, ctx *context.Context, req *pipeline.RunRequest, sentinel phase.Phase)
 		wantError string
 	}{
 		{
 			name: "nil runner",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, _ phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				return nil, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(runner **pipeline.Runner, _ *context.Context, _ *pipeline.RunRequest, _ phase.Phase) {
+				*runner = nil
 			},
 			wantError: "pipeline runner is nil",
 		},
 		{
 			name: "nil context",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, nilCtx, pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(_ **pipeline.Runner, ctx *context.Context, _ *pipeline.RunRequest, _ phase.Phase) {
+				*ctx = nil
 			},
 			wantError: "pipeline context is nil",
 		},
 		{
 			name: "nil store",
-			build: func(_ *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     nil,
-					Telemetry: tracker,
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.Store = nil
 			},
 			wantError: "state store is required",
 		},
 		{
 			name:     "dry-run with writable store",
 			readOnly: false,
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-					DryRun:    true,
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.DryRun = true
 			},
 			wantError: "dry-run mode requires a read-only state store",
 		},
 		{
 			name:     "non-dry-run with read-only store",
 			readOnly: true,
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-					DryRun:    false,
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.DryRun = false
 			},
 			wantError: "non-dry-run mode requires a writable state store",
 		},
 		{
 			name: "nil config",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    nil,
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.Config = nil
 			},
 			wantError: "config is required",
 		},
 		{
 			name: "empty database pairs",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    &config.Config{},
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.Config = &config.Config{}
 			},
 			wantError: "config must define at least one database pair",
 		},
 		{
 			name: "negative recovery epoch retry budget",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel, phase.IDBackfill: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:                     config.ModeBackfillOnly,
-					Config:                   makeTestConfig(1),
-					Store:                    store,
-					Telemetry:                tracker,
-					RecoveryEpochRetryBudget: intPtr(-1),
-				}
+			mutate: func(_ **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, _ phase.Phase) {
+				req.RecoveryEpochRetryBudget = intPtr(-1)
 			},
 			wantError: "invalid recovery epoch retry budget -1: must be >= 0",
 		},
 		{
 			name: "unsupported mode",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.Mode("unknown-mode"),
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(runner **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, sentinel phase.Phase) {
+				*runner = pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel})
+				req.Mode = config.Mode("unknown-mode")
 			},
 			wantError: `unsupported pipeline mode "unknown-mode"`,
 		},
 		{
 			name: "missing required phase",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-				}
+			mutate: func(runner **pipeline.Runner, _ *context.Context, _ *pipeline.RunRequest, sentinel phase.Phase) {
+				*runner = pipeline.NewRunner(pipeline.PhaseRegistry{phase.IDPreflight: sentinel})
 			},
 			wantError: `missing required phase(s) for preset "backfill-only": backfill`,
 		},
 		{
 			name: "missing retry-dlq when auto-retry active on writable run",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{
-					phase.IDPreflight:    sentinel,
-					phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-					phase.IDBackfill:     &stubPhase{name: "backfill"},
-					phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-				})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:                 config.ModeBackfillAndCDC,
-					Config:               makeTestConfig(1),
-					Store:                store,
-					Telemetry:            tracker,
-					AutoRetryBackfillDLQ: true,
-				}
+			mutate: func(runner **pipeline.Runner, _ *context.Context, req *pipeline.RunRequest, sentinel phase.Phase) {
+				reg := stubRegistry(phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC)
+				reg[phase.IDPreflight] = sentinel
+				*runner = pipeline.NewRunner(reg)
+				req.Mode = config.ModeBackfillAndCDC
+				req.AutoRetryBackfillDLQ = true
 			},
 			wantError: `missing required phase(s) for preset "backfill-and-cdc": retry-dlq`,
 		},
 		{
 			name: "nil registry entry",
-			build: func(store *state.StateStore, tracker telemetry.Reporter, sentinel phase.Phase) (*pipeline.Runner, context.Context, pipeline.RunRequest) {
-				r := pipeline.NewRunner(pipeline.PhaseRegistry{
+			mutate: func(runner **pipeline.Runner, _ *context.Context, _ *pipeline.RunRequest, sentinel phase.Phase) {
+				*runner = pipeline.NewRunner(pipeline.PhaseRegistry{
 					phase.IDPreflight: sentinel,
 					phase.IDBackfill:  nil,
 				})
-				return r, context.Background(), pipeline.RunRequest{
-					Mode:      config.ModeBackfillOnly,
-					Config:    makeTestConfig(1),
-					Store:     store,
-					Telemetry: tracker,
-				}
 			},
 			wantError: `missing required phase(s) for preset "backfill-only": backfill`,
 		},
@@ -672,15 +573,17 @@ func TestRunner_Run_RejectsInvalidRequestsWithoutSideEffects(t *testing.T) {
 			store, stateDir := openTestStore(t, tc.readOnly)
 			tracker := telemetry.NewRunTracker(1)
 			var calls atomic.Int32
-			sentinel := &funcPhase{
-				name: "sentinel",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					calls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			}
+			sentinel := countingPhase("sentinel", &calls)
+			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
+				phase.IDPreflight: sentinel,
+				phase.IDBackfill:  sentinel,
+			})
+			ctx := context.Background()
+			req := baseRunRequest(config.ModeBackfillOnly, store)
+			req.Telemetry = tracker
+			req.DLQ = nil
+			tc.mutate(&runner, &ctx, &req, sentinel)
 
-			runner, ctx, req := tc.build(store, tracker, sentinel)
 			res, err := runner.Run(ctx, req)
 			if err == nil {
 				t.Fatalf("Run() error = nil, want substring %q", tc.wantError)
@@ -722,7 +625,7 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 			seenRetry   = make([]phase.RetryOptions, 2)
 		)
 
-		dlq := &syncDLQInspector{
+		dlq := &fakeDLQInspector{
 			fn: func(_ context.Context, pairIndex int, _ string) (int64, error) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -734,74 +637,55 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 			},
 		}
 
-		reg := pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					assertPathAbsent(t, filepath.Join(stateDir, state.ManifestFileName))
-					assertPathAbsent(t, filepath.Join(stateDir, "pairs"))
-					cfg.DatabasePairs[0].Source.Database = "mutated_src_0"
-					cfg.DatabasePairs[1].Source.Database = "mutated_src_1"
-					cdcTS.T = 999
-					cdcTS.I = 99
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					mu.Lock()
-					seenDBs[env.PairIndex] = env.Pair.Source.Database
-					if env.CDCStartTimestamp != nil {
-						seenTS[env.PairIndex] = *env.CDCStartTimestamp
-					}
-					seenWorkDir[env.PairIndex] = env.WorkDir
-					mu.Unlock()
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDRetryDLQ: &funcPhase{
-				name: "retry-dlq",
-				run: func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if env.PairIndex == 1 {
-						select {
-						case <-pair0MutatedRetry:
-						case <-runCtx.Done():
-							return phase.PhaseResult{}, runCtx.Err()
-						}
-					}
-					mu.Lock()
-					seenRetry[env.PairIndex] = *env.Retry
-					mu.Unlock()
-					if env.PairIndex == 0 {
-						env.Retry.TargetPhase = "mutated-phase"
-						env.Retry.ErrorCategory = "mutated-category"
-						close(pair0MutatedRetry)
-					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-		}
+		reg := stubRegistry(phase.IDCaptureToken, phase.IDStreamingCDC)
+		reg[phase.IDPreflight] = newFuncPhase("preflight", func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			assertPathAbsent(t, filepath.Join(stateDir, state.ManifestFileName))
+			assertPathAbsent(t, filepath.Join(stateDir, "pairs"))
+			cfg.DatabasePairs[0].Source.Database = "mutated_src_0"
+			cfg.DatabasePairs[1].Source.Database = "mutated_src_1"
+			cdcTS.T = 999
+			cdcTS.I = 99
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		})
+		reg[phase.IDBackfill] = newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			mu.Lock()
+			seenDBs[env.PairIndex] = env.Pair.Source.Database
+			if env.CDCStartTimestamp != nil {
+				seenTS[env.PairIndex] = *env.CDCStartTimestamp
+			}
+			seenWorkDir[env.PairIndex] = env.WorkDir
+			mu.Unlock()
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		})
+		reg[phase.IDRetryDLQ] = newFuncPhase("retry-dlq", func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			if env.PairIndex == 1 {
+				select {
+				case <-pair0MutatedRetry:
+				case <-runCtx.Done():
+					return phase.PhaseResult{}, runCtx.Err()
+				}
+			}
+			mu.Lock()
+			seenRetry[env.PairIndex] = *env.Retry
+			mu.Unlock()
+			if env.PairIndex == 0 {
+				env.Retry.TargetPhase = "mutated-phase"
+				env.Retry.ErrorCategory = "mutated-category"
+				close(pair0MutatedRetry)
+			}
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		})
 
 		runner := pipeline.NewRunner(reg)
-		reg[phase.IDBackfill] = &funcPhase{
-			name: "mutated-backfill",
-			run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-				return phase.PhaseResult{}, errors.New("mutated registry entry must not execute")
-			},
-		}
+		reg[phase.IDBackfill] = staticPhase("mutated-backfill", phase.PhaseResult{}, errors.New("mutated registry entry must not execute"))
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                 config.ModeBackfillAndCDC,
-			Config:               cfg,
-			Store:                store,
-			DLQ:                  dlq,
-			WorkDir:              "/synthetic/workdir",
-			AutoRetryBackfillDLQ: true,
-			CDCStartTimestamp:    cdcTS,
-		})
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = cfg
+		req.DLQ = dlq
+		req.WorkDir = "/synthetic/workdir"
+		req.AutoRetryBackfillDLQ = true
+		req.CDCStartTimestamp = cdcTS
+		res, err := runner.Run(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -842,23 +726,16 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 
 			store, _ := openTestStore(t, false)
 			var got time.Duration
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						got = env.ShutdownTimeout
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					got = env.ShutdownTimeout
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}),
 			})
 
-			if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:            config.ModeBackfillOnly,
-				Config:          makeTestConfig(1),
-				Store:           store,
-				ShutdownTimeout: tc.input,
-			}); err != nil {
+			req := baseRunRequest(config.ModeBackfillOnly, store)
+			req.ShutdownTimeout = tc.input
+			if _, err := runner.Run(context.Background(), req); err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
 			if got != tc.want {
@@ -883,27 +760,20 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 
 			store, _ := openTestStore(t, false)
 			var hasTelemetry, hasLogger bool
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						hasTelemetry = env.Telemetry != nil
-						hasLogger = env.Log != nil && env.Log.Logger != nil
-						env.Telemetry.SetPairPhase(env.PairIndex, telemetry.PhaseBackfill)
-						env.Log.Info("discarded test message")
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					hasTelemetry = env.Telemetry != nil
+					hasLogger = env.Log != nil && env.Log.Logger != nil
+					env.Telemetry.SetPairPhase(env.PairIndex, telemetry.PhaseBackfill)
+					env.Log.Info("discarded test message")
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:      config.ModeBackfillOnly,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				Telemetry: tc.reporter,
-				Log:       tc.log,
-			})
+			req := baseRunRequest(config.ModeBackfillOnly, store)
+			req.Telemetry = tc.reporter
+			req.Log = tc.log
+			res, err := runner.Run(context.Background(), req)
 			if err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
@@ -1001,28 +871,14 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			store, _ := openTestStore(t, false)
 			reporter := newRecordingReporter(1)
 			var pairCalls atomic.Int32
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &funcPhase{
-					name: "preflight",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						return tc.result, tc.runErr
-					},
-				},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						pairCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDPreflight: staticPhase("preflight", tc.result, tc.runErr),
+				phase.IDBackfill:  countingPhase("backfill", &pairCalls),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:      config.ModeBackfillOnly,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				Telemetry: reporter,
-			})
+			req := baseRunRequest(config.ModeBackfillOnly, store)
+			req.Telemetry = reporter
+			res, err := runner.Run(context.Background(), req)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Run() error = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -1041,16 +897,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			if got := pairCalls.Load(); got != tc.wantPairCalls {
 				t.Fatalf("pair phase calls = %d, want %d", got, tc.wantPairCalls)
 			}
-			drainCalls, afterFinalize := reporter.drainStats()
-			if afterFinalize != 0 {
-				t.Fatalf("markDrainingAfterFinalize = %d, want 0", afterFinalize)
-			}
-			if tc.wantDraining && drainCalls == 0 {
-				t.Fatal("MarkDraining calls = 0, want >= 1")
-			}
-			if !tc.wantDraining && drainCalls != 0 {
-				t.Fatalf("MarkDraining calls = %d, want 0", drainCalls)
-			}
+			assertDrained(t, reporter, tc.wantDraining)
 		})
 	}
 }
@@ -1078,33 +925,21 @@ func TestRunner_Run_ExecutesPairsConcurrentlyAcrossAllModes(t *testing.T) {
 			tracker := telemetry.NewRunTracker(pairCount)
 			barrier := newPairBarrier(pairCount)
 
-			reg := pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDRetryDLQ:     &stubPhase{name: "retry-dlq"},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-			}
-			reg[tc.barrierStep] = &funcPhase{
-				name: string(tc.barrierStep),
-				run: func(ctx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if err := barrier.wait(ctx); err != nil {
-						return phase.PhaseResult{}, err
-					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			}
+			reg := stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC)
+			reg[tc.barrierStep] = newFuncPhase(string(tc.barrierStep), func(ctx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if err := barrier.wait(ctx); err != nil {
+					return phase.PhaseResult{}, err
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			res, err := pipeline.NewRunner(reg).Run(ctx, pipeline.RunRequest{
-				Mode:      tc.mode,
-				Config:    makeTestConfig(pairCount),
-				Store:     store,
-				DLQ:       &syncDLQInspector{},
-				Telemetry: tracker,
-			})
+			req := baseRunRequest(tc.mode, store)
+			req.Config = makeTestConfig(pairCount)
+			req.Telemetry = tracker
+			res, err := pipeline.NewRunner(reg).Run(ctx, req)
 			if err != nil {
 				t.Fatalf("Run(%q) error = %v, want nil", tc.mode, err)
 			}
@@ -1130,34 +965,17 @@ func TestRunner_Run_ResumeTokenSkipBehavior(t *testing.T) {
 		seedValidResumeToken(t, store, 0, "synthetic-token-1")
 		var captureCalls atomic.Int32
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					captureCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: countingPhase("capture-token", &captureCalls),
 		})
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		}); err != nil {
+		if _, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store)); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := captureCalls.Load(); got != 0 {
 			t.Fatalf("capture-token calls = %d, want 0", got)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["capture-token"].State; got != state.StepSkipped {
 			t.Fatalf("capture-token state = %q, want %q", got, state.StepSkipped)
 		}
@@ -1170,31 +988,17 @@ func TestRunner_Run_ResumeTokenSkipBehavior(t *testing.T) {
 		seedValidResumeToken(t, store, 0, "synthetic-token-1")
 		var captureCalls atomic.Int32
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					captureCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: countingPhase("capture-token", &captureCalls),
 		})
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeCaptureResumeToken,
-			Config: makeTestConfig(1),
-			Store:  store,
-		}); err != nil {
+		if _, err := runner.Run(context.Background(), baseRunRequest(config.ModeCaptureResumeToken, store)); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := captureCalls.Load(); got != 1 {
 			t.Fatalf("capture-token calls = %d, want 1", got)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["capture-token"].State; got != state.StepCompleted {
 			t.Fatalf("capture-token state = %q, want %q", got, state.StepCompleted)
 		}
@@ -1214,25 +1018,11 @@ func TestRunner_Run_ResumeTokenSkipBehavior(t *testing.T) {
 		}
 		var captureCalls atomic.Int32
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					captureCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: countingPhase("capture-token", &captureCalls),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if err == nil {
 			t.Fatal("Run() error = nil, want corrupt checkpoint error")
 		}
@@ -1276,31 +1066,18 @@ func TestRunner_Run_PersistsCompletedWithFailuresAndSkipped(t *testing.T) {
 			t.Parallel()
 
 			store, _ := openTestStore(t, false)
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						return tc.phaseResult, nil
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDBackfill: staticPhase("backfill", tc.phaseResult, nil),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:   config.ModeBackfillOnly,
-				Config: makeTestConfig(1),
-				Store:  store,
-			})
+			res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillOnly, store))
 			if err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
 			if res.Pairs[0].Status != phase.Completed {
 				t.Fatalf("res.Pairs[0].Status = %q, want %q", res.Pairs[0].Status, phase.Completed)
 			}
-			pm, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing")
-			}
+			pm := mustPairManifest(t, store, 0)
 			rec, ok := pm.Steps["backfill"]
 			if !ok {
 				t.Fatal("manifest step \"backfill\" missing")
@@ -1345,41 +1122,22 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 			if err := store.RecordStep(0, "backfill", tc.rec); err != nil {
 				t.Fatalf("RecordStep(backfill) error = %v", err)
 			}
-			beforePM, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing before run")
-			}
+			beforePM := mustPairManifest(t, store, 0)
 			wantRec := beforePM.Steps["backfill"]
 
 			var captureCalls, backfillCalls atomic.Int32
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &funcPhase{
-					name: "capture-token",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						captureCalls.Add(1)
-						if err := commitValidResumeToken(store, 0, "unexpected-fresh-token"); err != nil {
-							return phase.PhaseResult{}, err
-						}
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						backfillCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDCaptureToken: newFuncPhase("capture-token", func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					captureCalls.Add(1)
+					if err := commitValidResumeToken(store, 0, "unexpected-fresh-token"); err != nil {
+						return phase.PhaseResult{}, err
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}),
+				phase.IDBackfill: countingPhase("backfill", &backfillCalls),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:   config.ModeBackfillAndCDC,
-				Config: makeTestConfig(1),
-				Store:  store,
-				DLQ:    &syncDLQInspector{},
-			})
+			res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 			if err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
@@ -1389,10 +1147,7 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 			if captureCalls.Load() != 0 || backfillCalls.Load() != 0 {
 				t.Fatalf("calls = (capture=%d, backfill=%d), want (0, 0)", captureCalls.Load(), backfillCalls.Load())
 			}
-			afterPM, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing after run")
-			}
+			afterPM := mustPairManifest(t, store, 0)
 			gotRec := afterPM.Steps["backfill"]
 			if gotRec.State != wantRec.State ||
 				gotRec.FailedCount != wantRec.FailedCount ||
@@ -1412,34 +1167,18 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 			}
 
 			var captureCalls, backfillCalls atomic.Int32
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &funcPhase{
-					name: "capture-token",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						captureCalls.Add(1)
-						if err := commitValidResumeToken(store, 0, "post-backfill-token"); err != nil {
-							return phase.PhaseResult{}, err
-						}
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						backfillCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDCaptureToken: newFuncPhase("capture-token", func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					captureCalls.Add(1)
+					if err := commitValidResumeToken(store, 0, "post-backfill-token"); err != nil {
+						return phase.PhaseResult{}, err
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}),
+				phase.IDBackfill: countingPhase("backfill", &backfillCalls),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:   config.ModeBackfillAndCDC,
-				Config: makeTestConfig(1),
-				Store:  store,
-				DLQ:    &syncDLQInspector{},
-			})
+			res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 			if !errors.Is(err, pipeline.ErrInvalidResumeState) {
 				t.Fatalf("Run() error = %v, want errors.Is(ErrInvalidResumeState)", err)
 			}
@@ -1469,31 +1208,12 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 		}
 
 		var captureCalls, backfillCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					captureCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					backfillCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: countingPhase("capture-token", &captureCalls),
+			phase.IDBackfill:     countingPhase("backfill", &backfillCalls),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if err == nil {
 			t.Fatal("Run() error = nil, want corrupt checkpoint error")
 		}
@@ -1516,34 +1236,17 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 			t.Fatalf("RecordStep(backfill) error = %v", err)
 		}
 		var backfillCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					backfillCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDBackfill: countingPhase("backfill", &backfillCalls),
 		})
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		}); err != nil {
+		if _, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store)); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := backfillCalls.Load(); got != 1 {
 			t.Fatalf("backfill calls = %d, want 1", got)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["backfill"].State; got != state.StepCompleted {
 			t.Fatalf("backfill state = %q, want %q", got, state.StepCompleted)
 		}
@@ -1559,30 +1262,19 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 		t.Parallel()
 
 		store, _ := openTestStore(t, false)
-		dlq := &syncDLQInspector{}
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-		})
+		dlq := &fakeDLQInspector{}
+		runner := newStubRunner(nil)
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                 config.ModeBackfillAndCDC,
-			Config:               makeTestConfig(1),
-			Store:                store,
-			DLQ:                  dlq,
-			AutoRetryBackfillDLQ: false,
-		}); err != nil {
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.DLQ = dlq
+		req.AutoRetryBackfillDLQ = false
+		if _, err := runner.Run(context.Background(), req); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := len(dlq.recordedCalls()); got != 1 {
 			t.Fatalf("DLQ CountUnresolved calls = %d, want 1 (backfill-gate only)", got)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		rec := pm.Steps["auto-retry-dlq"]
 		if rec.State != state.StepSkipped || rec.Reason != "auto-retry backfill DLQ disabled" {
 			t.Fatalf("auto-retry-dlq record = %+v, want skipped/disabled", rec)
@@ -1593,21 +1285,11 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 		t.Parallel()
 
 		store, stateDir := openTestStore(t, true)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
-		})
+		runner := newStubRunner(nil)
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                 config.ModeBackfillAndCDC,
-			Config:               makeTestConfig(1),
-			Store:                store,
-			DLQ:                  nil,
-			DryRun:               true,
-			AutoRetryBackfillDLQ: true,
-		})
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.AutoRetryBackfillDLQ = true
+		res, err := runner.Run(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -1622,36 +1304,19 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 
 		store, _ := openTestStore(t, false)
 		var retryCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDRetryDLQ: &funcPhase{
-				name: "retry-dlq",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					retryCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDRetryDLQ: countingPhase("retry-dlq", &retryCalls),
 		})
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                 config.ModeBackfillAndCDC,
-			Config:               makeTestConfig(1),
-			Store:                store,
-			DLQ:                  &syncDLQInspector{},
-			AutoRetryBackfillDLQ: true,
-		}); err != nil {
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.AutoRetryBackfillDLQ = true
+		if _, err := runner.Run(context.Background(), req); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := retryCalls.Load(); got != 0 {
 			t.Fatalf("retry-dlq calls = %d, want 0", got)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		rec := pm.Steps["auto-retry-dlq"]
 		if rec.State != state.StepSkipped || rec.Reason != "no unresolved backfill DLQ records" {
 			t.Fatalf("auto-retry-dlq record = %+v, want skipped/no unresolved", rec)
@@ -1668,35 +1333,25 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 			gotRetry   *phase.RetryOptions
 		)
 		remaining.Store(2)
-		dlq := &syncDLQInspector{
+		dlq := &fakeDLQInspector{
 			fn: func(_ context.Context, _ int, _ string) (int64, error) {
 				return remaining.Load(), nil
 			},
 		}
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDRetryDLQ: &funcPhase{
-				name: "retry-dlq",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					retryCalls.Add(1)
-					copied := *env.Retry
-					gotRetry = &copied
-					remaining.Store(0)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDRetryDLQ: newFuncPhase("retry-dlq", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				retryCalls.Add(1)
+				copied := *env.Retry
+				gotRetry = &copied
+				remaining.Store(0)
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
 		})
 
-		if _, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                 config.ModeBackfillAndCDC,
-			Config:               makeTestConfig(1),
-			Store:                store,
-			DLQ:                  dlq,
-			AutoRetryBackfillDLQ: true,
-		}); err != nil {
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.DLQ = dlq
+		req.AutoRetryBackfillDLQ = true
+		if _, err := runner.Run(context.Background(), req); err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if got := retryCalls.Load(); got != 1 {
@@ -1716,10 +1371,7 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 		if diff := cmp.Diff(wantCalls, dlq.recordedCalls(), cmp.AllowUnexported(dlqCall{})); diff != "" {
 			t.Fatalf("DLQ calls mismatch (-want +got):\n%s", diff)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["auto-retry-dlq"].State; got != state.StepCompleted {
 			t.Fatalf("auto-retry-dlq state = %q, want %q", got, state.StepCompleted)
 		}
@@ -1737,22 +1389,14 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 			wantSubstring: `pair 0 step "auto-retry-dlq": DLQ inspector is nil`,
 		},
 		{
-			name: "inspector error",
-			dlq: &syncDLQInspector{
-				fn: func(_ context.Context, _ int, _ string) (int64, error) {
-					return 0, errInspector
-				},
-			},
+			name:          "inspector error",
+			dlq:           &fakeDLQInspector{err: errInspector},
 			wantErrTarget: errInspector,
 			wantSubstring: `pair 0 step "auto-retry-dlq":`,
 		},
 		{
-			name: "negative unresolved count",
-			dlq: &syncDLQInspector{
-				fn: func(_ context.Context, _ int, _ string) (int64, error) {
-					return -1, nil
-				},
-			},
+			name:          "negative unresolved count",
+			dlq:           &fakeDLQInspector{count: -1},
 			wantSubstring: `invalid unresolved backfill DLQ count -1: must be >= 0`,
 		},
 	}
@@ -1763,27 +1407,14 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 
 			store, _ := openTestStore(t, false)
 			var retryCalls atomic.Int32
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDRetryDLQ: &funcPhase{
-					name: "retry-dlq",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						retryCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDRetryDLQ: countingPhase("retry-dlq", &retryCalls),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:                 config.ModeBackfillAndCDC,
-				Config:               makeTestConfig(1),
-				Store:                store,
-				DLQ:                  tc.dlq,
-				AutoRetryBackfillDLQ: true,
-			})
+			req := baseRunRequest(config.ModeBackfillAndCDC, store)
+			req.DLQ = tc.dlq
+			req.AutoRetryBackfillDLQ = true
+			res, err := runner.Run(context.Background(), req)
 			if err == nil {
 				t.Fatal("Run() error = nil, want error")
 			}
@@ -1824,107 +1455,64 @@ func TestRunner_Run_BackfillGateBehavior(t *testing.T) {
 	}
 
 	for _, mc := range modes {
-		t.Run(string(mc.mode)+"/blocks with ErrGateBlocked on unresolved count 3", func(t *testing.T) {
-			t.Parallel()
+		gateCases := []struct {
+			name            string
+			dlq             phase.DLQInspector
+			wantGateBlocked bool
+		}{
+			{
+				name:            "blocks with ErrGateBlocked on unresolved count 3",
+				dlq:             &fakeDLQInspector{count: 3},
+				wantGateBlocked: true,
+			},
+			{
+				name:            "fails without ErrGateBlocked when DLQ is nil",
+				dlq:             nil,
+				wantGateBlocked: false,
+			},
+		}
+		for _, gc := range gateCases {
+			t.Run(string(mc.mode)+"/"+gc.name, func(t *testing.T) {
+				t.Parallel()
 
-			store, _ := openTestStore(t, false)
-			reporter := newRecordingReporter(1)
-			var cdcCalls atomic.Int32
-			dlq := &syncDLQInspector{
-				fn: func(_ context.Context, _ int, _ string) (int64, error) {
-					return 3, nil
-				},
-			}
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &funcPhase{
-					name: "streaming-cdc",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						cdcCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
+				store, _ := openTestStore(t, false)
+				reporter := newRecordingReporter(1)
+				var cdcCalls atomic.Int32
+				runner := newStubRunner(pipeline.PhaseRegistry{
+					phase.IDStreamingCDC: countingPhase("streaming-cdc", &cdcCalls),
+				})
+
+				req := baseRunRequest(mc.mode, store)
+				req.DLQ = gc.dlq
+				req.Telemetry = reporter
+				res, err := runner.Run(context.Background(), req)
+				if gc.wantGateBlocked {
+					if !errors.Is(err, pipeline.ErrGateBlocked) {
+						t.Fatalf("Run() error = %v, want errors.Is(ErrGateBlocked)", err)
+					}
+				} else {
+					if err == nil {
+						t.Fatal("Run() error = nil, want non-nil error")
+					}
+					if errors.Is(err, pipeline.ErrGateBlocked) {
+						t.Fatalf("Run() error = %v, must not wrap ErrGateBlocked", err)
+					}
+				}
+				if res.FinalPhase != telemetry.PhaseFailed {
+					t.Fatalf("res.FinalPhase = %q, want %q", res.FinalPhase, telemetry.PhaseFailed)
+				}
+				if got := cdcCalls.Load(); got != 0 {
+					t.Fatalf("streaming-cdc calls = %d, want 0", got)
+				}
+				pm := mustPairManifest(t, store, 0)
+				if _, exists := pm.Steps["backfill-gate"]; exists {
+					t.Fatalf("backfill-gate must not be persisted in manifest steps: %+v", pm.Steps)
+				}
+				if diff := cmp.Diff(mc.wantPairEvents, reporter.recordedPairEvents(), cmp.AllowUnexported(pairPhaseEvent{})); diff != "" {
+					t.Fatalf("pair telemetry events mismatch (-want +got):\n%s", diff)
+				}
 			})
-
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:      mc.mode,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				DLQ:       dlq,
-				Telemetry: reporter,
-			})
-			if !errors.Is(err, pipeline.ErrGateBlocked) {
-				t.Fatalf("Run() error = %v, want errors.Is(ErrGateBlocked)", err)
-			}
-			if res.FinalPhase != telemetry.PhaseFailed {
-				t.Fatalf("res.FinalPhase = %q, want %q", res.FinalPhase, telemetry.PhaseFailed)
-			}
-			if got := cdcCalls.Load(); got != 0 {
-				t.Fatalf("streaming-cdc calls = %d, want 0", got)
-			}
-			pm, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing")
-			}
-			if _, exists := pm.Steps["backfill-gate"]; exists {
-				t.Fatalf("backfill-gate must not be persisted in manifest steps: %+v", pm.Steps)
-			}
-			if diff := cmp.Diff(mc.wantPairEvents, reporter.recordedPairEvents(), cmp.AllowUnexported(pairPhaseEvent{})); diff != "" {
-				t.Fatalf("pair telemetry events mismatch (-want +got):\n%s", diff)
-			}
-		})
-
-		t.Run(string(mc.mode)+"/fails without ErrGateBlocked when DLQ is nil", func(t *testing.T) {
-			t.Parallel()
-
-			store, _ := openTestStore(t, false)
-			reporter := newRecordingReporter(1)
-			var cdcCalls atomic.Int32
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &funcPhase{
-					name: "streaming-cdc",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						cdcCalls.Add(1)
-						return phase.PhaseResult{Status: phase.Completed}, nil
-					},
-				},
-			})
-
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:      mc.mode,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				DLQ:       nil,
-				Telemetry: reporter,
-			})
-			if err == nil {
-				t.Fatal("Run() error = nil, want non-nil error")
-			}
-			if errors.Is(err, pipeline.ErrGateBlocked) {
-				t.Fatalf("Run() error = %v, must not wrap ErrGateBlocked", err)
-			}
-			if res.FinalPhase != telemetry.PhaseFailed {
-				t.Fatalf("res.FinalPhase = %q, want %q", res.FinalPhase, telemetry.PhaseFailed)
-			}
-			if got := cdcCalls.Load(); got != 0 {
-				t.Fatalf("streaming-cdc calls = %d, want 0", got)
-			}
-			pm, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing")
-			}
-			if _, exists := pm.Steps["backfill-gate"]; exists {
-				t.Fatalf("backfill-gate must not be persisted in manifest steps: %+v", pm.Steps)
-			}
-			if diff := cmp.Diff(mc.wantPairEvents, reporter.recordedPairEvents(), cmp.AllowUnexported(pairPhaseEvent{})); diff != "" {
-				t.Fatalf("pair telemetry events mismatch (-want +got):\n%s", diff)
-			}
-		})
+		}
 	}
 }
 
@@ -1953,52 +1541,39 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 		trace               []stepTrace
 		docsInEpoch2Capture int64 = -1
 	)
-	dlq := &syncDLQInspector{
+	dlq := &fakeDLQInspector{
 		fn: func(_ context.Context, _ int, _ string) (int64, error) {
 			trace = append(trace, stepTrace{step: "backfill-gate"})
 			return 0, nil
 		},
 	}
 
-	runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-		phase.IDPreflight: &stubPhase{name: "preflight"},
-		phase.IDCaptureToken: &funcPhase{
-			name: "capture-token",
-			run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-				trace = append(trace, stepTrace{step: "capture-token", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
-				docsInEpoch2Capture = env.Telemetry.CollectRawCounters().Backfill.DocsApplied
-				return phase.PhaseResult{Status: phase.Completed}, nil
-			},
-		},
-		phase.IDBackfill: &funcPhase{
-			name: "backfill",
-			run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-				trace = append(trace, stepTrace{step: "backfill", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
-				return phase.PhaseResult{Status: phase.Completed}, nil
-			},
-		},
-		phase.IDStreamingCDC: &funcPhase{
-			name: "streaming-cdc",
-			run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-				trace = append(trace, stepTrace{step: "streaming-cdc", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
-				if env.Epoch == 1 {
-					env.Telemetry.RegisterPairSource(0, telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
-						return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: 77}}
-					}))
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				}
-				return phase.PhaseResult{Status: phase.Completed}, nil
-			},
-		},
+	runner := newStubRunner(pipeline.PhaseRegistry{
+		phase.IDCaptureToken: newFuncPhase("capture-token", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			trace = append(trace, stepTrace{step: "capture-token", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
+			docsInEpoch2Capture = env.Telemetry.CollectRawCounters().Backfill.DocsApplied
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		}),
+		phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			trace = append(trace, stepTrace{step: "backfill", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		}),
+		phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			trace = append(trace, stepTrace{step: "streaming-cdc", epoch: env.Epoch, allowEpochReset: env.AllowEpochReset})
+			if env.Epoch == 1 {
+				env.Telemetry.RegisterPairSource(0, telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
+					return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: 77}}
+				}))
+				return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
+			}
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		}),
 	})
 
-	res, err := runner.Run(context.Background(), pipeline.RunRequest{
-		Mode:      config.ModeBackfillAndCDC,
-		Config:    makeTestConfig(1),
-		Store:     store,
-		DLQ:       dlq,
-		Telemetry: reporter,
-	})
+	req := baseRunRequest(config.ModeBackfillAndCDC, store)
+	req.DLQ = dlq
+	req.Telemetry = reporter
+	res, err := runner.Run(context.Background(), req)
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
@@ -2041,10 +1616,7 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 	if info, err := os.Stat(epoch2Dir); err != nil || !info.IsDir() {
 		t.Fatalf("os.Stat(%q) = (%v, %v), want existing directory", epoch2Dir, info, err)
 	}
-	pm, ok := store.PairManifest(0)
-	if !ok {
-		t.Fatal("PairManifest(0) missing")
-	}
+	pm := mustPairManifest(t, store, 0)
 	if pm.ActiveEpoch != 2 || pm.EpochResetCount != 1 {
 		t.Fatalf("PairManifest(0) = (epoch=%d, resetCount=%d), want (2, 1)", pm.ActiveEpoch, pm.EpochResetCount)
 	}
@@ -2069,24 +1641,11 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		t.Parallel()
 
 		store, _ := openTestStore(t, false)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: staticPhase("streaming-cdc", phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if !errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrRecoveryEpochBudgetExhausted)", err)
 		}
@@ -2096,10 +1655,7 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if res.Pairs[0].Epoch != 2 || res.Pairs[0].EpochResets != 1 {
 			t.Fatalf("res.Pairs[0] = %+v, want epoch=2 epochResets=1", res.Pairs[0])
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 2 || pm.EpochResetCount != 1 || pm.Steps["streaming-cdc"].State != state.StepInProgress {
 			t.Fatalf("PairManifest(0) = (epoch=%d, resets=%d, cdc=%q), want (2, 1, in_progress)",
 				pm.ActiveEpoch, pm.EpochResetCount, pm.Steps["streaming-cdc"].State)
@@ -2111,26 +1667,16 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 
 		store, _ := openTestStore(t, false)
 		sawAllowReset := true
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					sawAllowReset = env.AllowEpochReset
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				sawAllowReset = env.AllowEpochReset
+				return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
+			}),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:                     config.ModeBackfillAndCDC,
-			Config:                   makeTestConfig(1),
-			Store:                    store,
-			DLQ:                      &syncDLQInspector{},
-			RecoveryEpochRetryBudget: intPtr(0),
-		})
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.RecoveryEpochRetryBudget = intPtr(0)
+		res, err := runner.Run(context.Background(), req)
 		if !errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrRecoveryEpochBudgetExhausted)", err)
 		}
@@ -2140,10 +1686,7 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if res.Pairs[0].Epoch != 1 || res.Pairs[0].EpochResets != 0 {
 			t.Fatalf("res.Pairs[0] = %+v, want epoch=1 epochResets=0", res.Pairs[0])
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 1 || pm.EpochResetCount != 0 || pm.Steps["streaming-cdc"].State != state.StepInProgress {
 			t.Fatalf("PairManifest(0) = (epoch=%d, resets=%d, cdc=%q), want (1, 0, in_progress)",
 				pm.ActiveEpoch, pm.EpochResetCount, pm.Steps["streaming-cdc"].State)
@@ -2154,35 +1697,22 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		t.Parallel()
 
 		store, _ := openTestStore(t, false)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if err := commitValidResumeToken(store, env.PairIndex, fmt.Sprintf("epoch-%d-token", env.Epoch)); err != nil {
-						return phase.PhaseResult{}, err
-					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if env.AllowEpochReset {
-						return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: newFuncPhase("capture-token", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if err := commitValidResumeToken(store, env.PairIndex, fmt.Sprintf("epoch-%d-token", env.Epoch)); err != nil {
+					return phase.PhaseResult{}, err
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.AllowEpochReset {
+					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
 		})
 
-		req := pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		}
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
 		first, err := runner.Run(context.Background(), req)
 		if err != nil {
 			t.Fatalf("first Run() error = %v, want nil", err)
@@ -2198,10 +1728,7 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if second.Pairs[0].Epoch != 3 || second.Pairs[0].EpochResets != 1 {
 			t.Fatalf("second Run().Pairs[0] = %+v, want epoch=3 epochResets=1", second.Pairs[0])
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 3 || pm.EpochResetCount != 2 {
 			t.Fatalf("PairManifest(0) = (epoch=%d, resets=%d), want (3, 2)", pm.ActiveEpoch, pm.EpochResetCount)
 		}
@@ -2217,63 +1744,52 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		pair1Checked := make(chan struct{})
 		var pair1ObservedDocs atomic.Int64
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &funcPhase{
-				name: "capture-token",
-				run: func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if env.PairIndex == 0 && env.Epoch == 2 {
-						close(pair0InEpoch2)
-						select {
-						case <-pair1Checked:
-						case <-ctx.Done():
-							return phase.PhaseResult{}, ctx.Err()
-						}
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: newFuncPhase("capture-token", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 && env.Epoch == 2 {
+					close(pair0InEpoch2)
+					select {
+					case <-pair1Checked:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
 					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if env.Epoch == 1 {
-						docs := int64(10)
-						if env.PairIndex == 1 {
-							docs = 55
-						}
-						env.Telemetry.RegisterPairSource(env.PairIndex, telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
-							return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: docs}}
-						}))
-						if err := cdcBarrier.wait(ctx); err != nil {
-							return phase.PhaseResult{}, err
-						}
-						if env.PairIndex == 0 {
-							return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-						}
-						select {
-						case <-pair0InEpoch2:
-						case <-ctx.Done():
-							return phase.PhaseResult{}, ctx.Err()
-						}
-						pair1ObservedDocs.Store(env.Telemetry.CollectRawCounters().Backfill.DocsApplied)
-						close(pair1Checked)
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.Epoch == 1 {
+					docs := int64(10)
+					if env.PairIndex == 1 {
+						docs = 55
 					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
+					env.Telemetry.RegisterPairSource(env.PairIndex, telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
+						return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: docs}}
+					}))
+					if err := cdcBarrier.wait(ctx); err != nil {
+						return phase.PhaseResult{}, err
+					}
+					if env.PairIndex == 0 {
+						return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
+					}
+					select {
+					case <-pair0InEpoch2:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					pair1ObservedDocs.Store(env.Telemetry.CollectRawCounters().Backfill.DocsApplied)
+					close(pair1Checked)
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
 		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeBackfillAndCDC,
-			Config:    makeTestConfig(2),
-			Store:     store,
-			DLQ:       &syncDLQInspector{},
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = makeTestConfig(2)
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -2293,29 +1809,15 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		t.Parallel()
 
 		store, _ := openTestStore(t, false)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: staticPhase("streaming-cdc", phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil),
 		})
 
-		_, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeCDCOnly,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		})
+		_, err := runner.Run(context.Background(), baseRunRequest(config.ModeCDCOnly, store))
 		if !errors.Is(err, pipeline.ErrEpochResetNotAllowed) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrEpochResetNotAllowed)", err)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 1 || pm.Steps["streaming-cdc"].State != state.StepInProgress {
 			t.Fatalf("PairManifest(0) = (epoch=%d, cdc=%q), want (1, in_progress)", pm.ActiveEpoch, pm.Steps["streaming-cdc"].State)
 		}
@@ -2325,24 +1827,11 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		t.Parallel()
 
 		store, stateDir := openTestStore(t, true)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: staticPhase("streaming-cdc", phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil),
 		})
 
-		_, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DryRun: true,
-		})
+		_, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if !errors.Is(err, pipeline.ErrEpochResetDryRun) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrEpochResetDryRun)", err)
 		}
@@ -2354,34 +1843,18 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 
 		errBoom := errors.New("cdc boom")
 		store, _ := openTestStore(t, false)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, errBoom
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: staticPhase("streaming-cdc", phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, errBoom),
 		})
 
-		_, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DLQ:    &syncDLQInspector{},
-		})
+		_, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if !errors.Is(err, errBoom) {
 			t.Fatalf("Run() error = %v, want errors.Is(errBoom)", err)
 		}
 		if errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) || errors.Is(err, pipeline.ErrEpochResetNotAllowed) || errors.Is(err, pipeline.ErrEpochResetDryRun) {
 			t.Fatalf("Run() error = %v, must not wrap epoch reset sentinel", err)
 		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 1 || pm.Steps["streaming-cdc"].State != state.StepInProgress {
 			t.Fatalf("PairManifest(0) = (epoch=%d, cdc=%q), want (1, in_progress)", pm.ActiveEpoch, pm.Steps["streaming-cdc"].State)
 		}
@@ -2424,24 +1897,11 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 			t.Parallel()
 
 			store, _ := openTestStore(t, false)
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill: &funcPhase{
-					name: "backfill",
-					run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						return tc.result, nil
-					},
-				},
-				phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDBackfill: staticPhase("backfill", tc.result, nil),
 			})
 
-			res, err := runner.Run(context.Background(), pipeline.RunRequest{
-				Mode:   config.ModeBackfillAndCDC,
-				Config: makeTestConfig(1),
-				Store:  store,
-				DLQ:    &syncDLQInspector{},
-			})
+			res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 			if err == nil {
 				t.Fatalf("Run() error = nil, want substring %q", tc.wantSubstring)
 			}
@@ -2454,10 +1914,7 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 			if res.FinalPhase != telemetry.PhaseFailed {
 				t.Fatalf("res.FinalPhase = %q, want %q", res.FinalPhase, telemetry.PhaseFailed)
 			}
-			pm, ok := store.PairManifest(0)
-			if !ok {
-				t.Fatal("PairManifest(0) missing")
-			}
+			pm := mustPairManifest(t, store, 0)
 			if pm.ActiveEpoch != 1 || pm.Steps["backfill"].State != state.StepInProgress {
 				t.Fatalf("PairManifest(0) = (epoch=%d, backfill=%q), want (1, in_progress)", pm.ActiveEpoch, pm.Steps["backfill"].State)
 			}
@@ -2473,25 +1930,14 @@ func TestRunner_Run_DryRunReadOnlyImmutability(t *testing.T) {
 
 		store, stateDir := openTestStore(t, true)
 		var observedEpoch int
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					observedEpoch = env.Epoch
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				observedEpoch = env.Epoch
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DryRun: true,
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, store))
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -2534,25 +1980,14 @@ func TestRunner_Run_DryRunReadOnlyImmutability(t *testing.T) {
 		})
 
 		var observedEpoch int
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					observedEpoch = env.Epoch
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				observedEpoch = env.Epoch
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillAndCDC,
-			Config: makeTestConfig(1),
-			Store:  roStore,
-			DryRun: true,
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillAndCDC, roStore))
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -2569,89 +2004,66 @@ func TestRunner_Run_DryRunReadOnlyImmutability(t *testing.T) {
 func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 	t.Parallel()
 
-	t.Run("pre-canceled context interrupts before preflight", func(t *testing.T) {
-		t.Parallel()
-
-		store, _ := openTestStore(t, false)
-		reporter := newRecordingReporter(1)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		var preflightCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					preflightCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
+	preStartCtxCases := []struct {
+		name           string
+		newCtx         func() context.Context
+		wantErr        error
+		wantRes        pipeline.RunResult
+		wantDrainCalls int
+	}{
+		{
+			name: "pre-canceled context interrupts before preflight",
+			newCtx: func() context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
 			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
-		})
-
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeBackfillOnly,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			Telemetry: reporter,
-		})
-		if err != nil {
-			t.Fatalf("Run() error = %v, want nil", err)
-		}
-		want := pipeline.RunResult{Status: phase.Interrupted, FinalPhase: telemetry.PhaseInterrupted}
-		if diff := cmp.Diff(want, res); diff != "" {
-			t.Fatalf("Run() mismatch (-want +got):\n%s", diff)
-		}
-		if got := preflightCalls.Load(); got != 0 {
-			t.Fatalf("preflight calls = %d, want 0", got)
-		}
-		drainCalls, afterFinalize := reporter.drainStats()
-		if drainCalls != 1 || afterFinalize != 0 {
-			t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (1, 0)", drainCalls, afterFinalize)
-		}
-	})
-
-	t.Run("pre-expired context fails without MarkDraining", func(t *testing.T) {
-		t.Parallel()
-
-		store, _ := openTestStore(t, false)
-		reporter := newRecordingReporter(1)
-		ctx, expire := newManualDeadlineContext()
-		expire()
-
-		var preflightCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					preflightCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
+			wantRes:        pipeline.RunResult{Status: phase.Interrupted, FinalPhase: telemetry.PhaseInterrupted},
+			wantDrainCalls: 1,
+		},
+		{
+			name: "pre-expired context fails without MarkDraining",
+			newCtx: func() context.Context {
+				ctx, expire := newManualDeadlineContext()
+				expire()
+				return ctx
 			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
-		})
+			wantErr:        context.DeadlineExceeded,
+			wantRes:        pipeline.RunResult{FinalPhase: telemetry.PhaseFailed},
+			wantDrainCalls: 0,
+		},
+	}
+	for _, tc := range preStartCtxCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeBackfillOnly,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			Telemetry: reporter,
+			store, _ := openTestStore(t, false)
+			reporter := newRecordingReporter(1)
+			ctx := tc.newCtx()
+
+			var preflightCalls atomic.Int32
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDPreflight: countingPhase("preflight", &preflightCalls),
+			})
+
+			req := baseRunRequest(config.ModeBackfillOnly, store)
+			req.Telemetry = reporter
+			res, err := runner.Run(ctx, req)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Run() error = %v, want %v", err, tc.wantErr)
+			}
+			if diff := cmp.Diff(tc.wantRes, res); diff != "" {
+				t.Fatalf("Run() mismatch (-want +got):\n%s", diff)
+			}
+			if got := preflightCalls.Load(); got != 0 {
+				t.Fatalf("preflight calls = %d, want 0", got)
+			}
+			drainCalls, afterFinalize := reporter.drainStats()
+			if drainCalls != tc.wantDrainCalls || afterFinalize != 0 {
+				t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (%d, 0)", drainCalls, afterFinalize, tc.wantDrainCalls)
+			}
 		})
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Run() error = %v, want errors.Is(context.DeadlineExceeded)", err)
-		}
-		want := pipeline.RunResult{FinalPhase: telemetry.PhaseFailed}
-		if diff := cmp.Diff(want, res); diff != "" {
-			t.Fatalf("Run() mismatch (-want +got):\n%s", diff)
-		}
-		if got := preflightCalls.Load(); got != 0 {
-			t.Fatalf("preflight calls = %d, want 0", got)
-		}
-		drainCalls, afterFinalize := reporter.drainStats()
-		if drainCalls != 0 || afterFinalize != 0 {
-			t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (0, 0)", drainCalls, afterFinalize)
-		}
-	})
+	}
 
 	t.Run("mid-flight cancel drains before FinalizePhase and leaves StepInProgress", func(t *testing.T) {
 		t.Parallel()
@@ -2667,26 +2079,18 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					cancel()
-					<-runCtx.Done()
-					<-drainingSeen
-					return phase.PhaseResult{}, runCtx.Err()
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				cancel()
+				<-runCtx.Done()
+				<-drainingSeen
+				return phase.PhaseResult{}, runCtx.Err()
+			}),
 		})
 
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeCDCOnly,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			DLQ:       &syncDLQInspector{},
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeCDCOnly, store)
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
@@ -2698,14 +2102,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		if diff := cmp.Diff(want, res); diff != "" {
 			t.Fatalf("Run() mismatch (-want +got):\n%s", diff)
 		}
-		drainCalls, afterFinalize := reporter.drainStats()
-		if drainCalls == 0 || afterFinalize != 0 {
-			t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (>=1, 0)", drainCalls, afterFinalize)
-		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		assertDrained(t, reporter, true)
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["streaming-cdc"].State; got != state.StepInProgress {
 			t.Fatalf("streaming-cdc state = %q, want %q", got, state.StepInProgress)
 		}
@@ -2719,41 +2117,25 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight:    &stubPhase{name: "preflight"},
-			phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-			phase.IDBackfill:     &stubPhase{name: "backfill"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					cancel()
-					<-runCtx.Done()
-					return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				cancel()
+				<-runCtx.Done()
+				return phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch}, nil
+			}),
 		})
 
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeBackfillAndCDC,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			DLQ:       &syncDLQInspector{},
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if res.Status != phase.Interrupted || res.FinalPhase != telemetry.PhaseInterrupted {
 			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Interrupted, telemetry.PhaseInterrupted)
 		}
-		drainCalls, afterFinalize := reporter.drainStats()
-		if drainCalls == 0 || afterFinalize != 0 {
-			t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (>=1, 0)", drainCalls, afterFinalize)
-		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		assertDrained(t, reporter, true)
+		pm := mustPairManifest(t, store, 0)
 		if pm.ActiveEpoch != 1 || pm.EpochResetCount != 0 || pm.Steps["streaming-cdc"].State != state.StepInProgress {
 			t.Fatalf("PairManifest(0) = (epoch=%d, resets=%d, cdc=%q), want (1, 0, in_progress)",
 				pm.ActiveEpoch, pm.EpochResetCount, pm.Steps["streaming-cdc"].State)
@@ -2765,37 +2147,21 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 
 		store, _ := openTestStore(t, false)
 		reporter := newRecordingReporter(1)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDStreamingCDC: &funcPhase{
-				name: "streaming-cdc",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{Status: phase.Interrupted}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: staticPhase("streaming-cdc", phase.PhaseResult{Status: phase.Interrupted}, nil),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:      config.ModeCDCOnly,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			DLQ:       &syncDLQInspector{},
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeCDCOnly, store)
+		req.Telemetry = reporter
+		res, err := runner.Run(context.Background(), req)
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
 		if res.Status != phase.Interrupted || res.FinalPhase != telemetry.PhaseInterrupted {
 			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Interrupted, telemetry.PhaseInterrupted)
 		}
-		drainCalls, afterFinalize := reporter.drainStats()
-		if drainCalls == 0 || afterFinalize != 0 {
-			t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (>=1, 0)", drainCalls, afterFinalize)
-		}
-		pm, ok := store.PairManifest(0)
-		if !ok {
-			t.Fatal("PairManifest(0) missing")
-		}
+		assertDrained(t, reporter, true)
+		pm := mustPairManifest(t, store, 0)
 		if got := pm.Steps["streaming-cdc"].State; got != state.StepInProgress {
 			t.Fatalf("streaming-cdc state = %q, want %q", got, state.StepInProgress)
 		}
@@ -2816,38 +2182,27 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 			reporter := newRecordingReporter(1)
 			ctx, expire := newManualDeadlineContext()
 
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight: &stubPhase{name: "preflight"},
-				phase.IDStreamingCDC: &funcPhase{
-					name: "streaming-cdc",
-					run: func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						expire()
-						<-runCtx.Done()
-						if tc.returnInterrupted {
-							return phase.PhaseResult{Status: phase.Interrupted}, nil
-						}
-						return phase.PhaseResult{}, runCtx.Err()
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(runCtx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					expire()
+					<-runCtx.Done()
+					if tc.returnInterrupted {
+						return phase.PhaseResult{Status: phase.Interrupted}, nil
+					}
+					return phase.PhaseResult{}, runCtx.Err()
+				}),
 			})
 
-			res, err := runner.Run(ctx, pipeline.RunRequest{
-				Mode:      config.ModeCDCOnly,
-				Config:    makeTestConfig(1),
-				Store:     store,
-				DLQ:       &syncDLQInspector{},
-				Telemetry: reporter,
-			})
+			req := baseRunRequest(config.ModeCDCOnly, store)
+			req.Telemetry = reporter
+			res, err := runner.Run(ctx, req)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("Run() error = %v, want errors.Is(context.DeadlineExceeded)", err)
 			}
 			if res.Status != "" || res.FinalPhase != telemetry.PhaseFailed {
 				t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, "", telemetry.PhaseFailed)
 			}
-			drainCalls, afterFinalize := reporter.drainStats()
-			if drainCalls != 0 || afterFinalize != 0 {
-				t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (0, 0)", drainCalls, afterFinalize)
-			}
+			assertDrained(t, reporter, false)
 		})
 	}
 
@@ -2856,136 +2211,74 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 
 		store, _ := openTestStore(t, false)
 		reporter := newRecordingReporter(1)
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					return phase.PhaseResult{}, context.Canceled
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDBackfill: staticPhase("backfill", phase.PhaseResult{}, context.Canceled),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:      config.ModeBackfillOnly,
-			Config:    makeTestConfig(1),
-			Store:     store,
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeBackfillOnly, store)
+		req.Telemetry = reporter
+		res, err := runner.Run(context.Background(), req)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run() error = %v, want errors.Is(context.Canceled)", err)
 		}
 		if res.Status != "" || res.FinalPhase != telemetry.PhaseFailed {
 			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, "", telemetry.PhaseFailed)
 		}
-		drainCalls, _ := reporter.drainStats()
-		if drainCalls != 0 {
-			t.Fatalf("MarkDraining calls = %d, want 0", drainCalls)
-		}
+		assertDrained(t, reporter, false)
 	})
 
-	t.Run("pre-closed writable store fails before preflight", func(t *testing.T) {
-		t.Parallel()
+	preClosedCases := []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "pre-closed writable store fails before preflight", readOnly: false},
+		{name: "pre-closed read-only store under dry-run fails before preflight without disk writes", readOnly: true},
+	}
+	for _, tc := range preClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		store, _ := openTestStore(t, false)
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close() error = %v", err)
-		}
-		var preflightCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					preflightCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
+			store, stateDir := openTestStore(t, tc.readOnly)
+			if err := store.Close(); err != nil {
+				t.Fatalf("store.Close() error = %v", err)
+			}
+			var preflightCalls atomic.Int32
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDPreflight: countingPhase("preflight", &preflightCalls),
+			})
+
+			res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillOnly, store))
+			if !errors.Is(err, state.ErrStoreClosed) {
+				t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
+			}
+			if res.FinalPhase != telemetry.PhaseFailed || res.Pairs != nil {
+				t.Fatalf("Run() = %+v, want FinalPhase=FAILED Pairs=nil", res)
+			}
+			if got := preflightCalls.Load(); got != 0 {
+				t.Fatalf("preflight calls = %d, want 0", got)
+			}
+			if tc.readOnly {
+				assertPathAbsent(t, stateDir)
+			}
 		})
-
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillOnly,
-			Config: makeTestConfig(1),
-			Store:  store,
-		})
-		if !errors.Is(err, state.ErrStoreClosed) {
-			t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
-		}
-		if res.FinalPhase != telemetry.PhaseFailed || res.Pairs != nil {
-			t.Fatalf("Run() = %+v, want FinalPhase=FAILED Pairs=nil", res)
-		}
-		if got := preflightCalls.Load(); got != 0 {
-			t.Fatalf("preflight calls = %d, want 0", got)
-		}
-	})
-
-	t.Run("pre-closed read-only store under dry-run fails before preflight without disk writes", func(t *testing.T) {
-		t.Parallel()
-
-		store, stateDir := openTestStore(t, true)
-		if err := store.Close(); err != nil {
-			t.Fatalf("store.Close() error = %v", err)
-		}
-		var preflightCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					preflightCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &stubPhase{name: "backfill"},
-		})
-
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillOnly,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DryRun: true,
-		})
-		if !errors.Is(err, state.ErrStoreClosed) {
-			t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
-		}
-		if res.FinalPhase != telemetry.PhaseFailed || res.Pairs != nil {
-			t.Fatalf("Run() = %+v, want FinalPhase=FAILED Pairs=nil", res)
-		}
-		if got := preflightCalls.Load(); got != 0 {
-			t.Fatalf("preflight calls = %d, want 0", got)
-		}
-		assertPathAbsent(t, stateDir)
-	})
+	}
 
 	t.Run("read-only store closed during preflight fails pair with Epoch 0 and zero disk writes", func(t *testing.T) {
 		t.Parallel()
 
 		store, stateDir := openTestStore(t, true)
 		var backfillCalls atomic.Int32
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &funcPhase{
-				name: "preflight",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					if err := store.Close(); err != nil {
-						return phase.PhaseResult{}, err
-					}
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					backfillCalls.Add(1)
-					return phase.PhaseResult{Status: phase.Completed}, nil
-				},
-			},
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDPreflight: newFuncPhase("preflight", func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if err := store.Close(); err != nil {
+					return phase.PhaseResult{}, err
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDBackfill: countingPhase("backfill", &backfillCalls),
 		})
 
-		res, err := runner.Run(context.Background(), pipeline.RunRequest{
-			Mode:   config.ModeBackfillOnly,
-			Config: makeTestConfig(1),
-			Store:  store,
-			DryRun: true,
-		})
+		res, err := runner.Run(context.Background(), baseRunRequest(config.ModeBackfillOnly, store))
 		if !errors.Is(err, state.ErrStoreClosed) {
 			t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
 		}
@@ -3014,38 +2307,29 @@ func TestRunner_Run_MultiPairFailurePropagation(t *testing.T) {
 			reporter := newRecordingReporter(2)
 			pair1Waiting := make(chan struct{})
 
-			runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
-				phase.IDStreamingCDC: &funcPhase{
-					name: "streaming-cdc",
-					run: func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-						if env.PairIndex == 1 {
-							close(pair1Waiting)
-							<-runCtx.Done()
-							return phase.PhaseResult{}, runCtx.Err()
-						}
-						select {
-						case <-pair1Waiting:
-						case <-runCtx.Done():
-							return phase.PhaseResult{}, runCtx.Err()
-						}
-						return phase.PhaseResult{}, errPair0
-					},
-				},
+			runner := newStubRunner(pipeline.PhaseRegistry{
+				phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+					if env.PairIndex == 1 {
+						close(pair1Waiting)
+						<-runCtx.Done()
+						return phase.PhaseResult{}, runCtx.Err()
+					}
+					select {
+					case <-pair1Waiting:
+					case <-runCtx.Done():
+						return phase.PhaseResult{}, runCtx.Err()
+					}
+					return phase.PhaseResult{}, errPair0
+				}),
 			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			res, err := runner.Run(ctx, pipeline.RunRequest{
-				Mode:      mode,
-				Config:    makeTestConfig(2),
-				Store:     store,
-				DLQ:       &syncDLQInspector{},
-				Telemetry: reporter,
-			})
+			req := baseRunRequest(mode, store)
+			req.Config = makeTestConfig(2)
+			req.Telemetry = reporter
+			res, err := runner.Run(ctx, req)
 			if !errors.Is(err, errPair0) {
 				t.Fatalf("Run() error = %v, want errors.Is(errPair0)", err)
 			}
@@ -3062,10 +2346,7 @@ func TestRunner_Run_MultiPairFailurePropagation(t *testing.T) {
 			if diff := cmp.Diff(wantPair1, res.Pairs[1]); diff != "" {
 				t.Fatalf("res.Pairs[1] mismatch (-want +got):\n%s", diff)
 			}
-			drainCalls, afterFinalize := reporter.drainStats()
-			if drainCalls != 0 || afterFinalize != 0 {
-				t.Fatalf("drain stats = (calls=%d, afterFinalize=%d), want (0, 0)", drainCalls, afterFinalize)
-			}
+			assertDrained(t, reporter, false)
 		})
 	}
 
@@ -3089,43 +2370,37 @@ func TestRunner_Run_MultiPairFailurePropagation(t *testing.T) {
 		}
 
 		var pair1CtxErr error
-		runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-			phase.IDPreflight: &stubPhase{name: "preflight"},
-			phase.IDBackfill: &funcPhase{
-				name: "backfill",
-				run: func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
-					switch env.PairIndex {
-					case 2:
-						return phase.PhaseResult{}, errPair2
-					case 0:
-						select {
-						case <-pair2Failed:
-						case <-runCtx.Done():
-							return phase.PhaseResult{}, runCtx.Err()
-						}
-						return phase.PhaseResult{}, errPair0
-					default:
-						select {
-						case <-bothFailed:
-						case <-runCtx.Done():
-							return phase.PhaseResult{}, runCtx.Err()
-						}
-						pair1CtxErr = runCtx.Err()
-						return phase.PhaseResult{Status: phase.Completed}, nil
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDBackfill: newFuncPhase("backfill", func(runCtx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				switch env.PairIndex {
+				case 2:
+					return phase.PhaseResult{}, errPair2
+				case 0:
+					select {
+					case <-pair2Failed:
+					case <-runCtx.Done():
+						return phase.PhaseResult{}, runCtx.Err()
 					}
-				},
-			},
+					return phase.PhaseResult{}, errPair0
+				default:
+					select {
+					case <-bothFailed:
+					case <-runCtx.Done():
+						return phase.PhaseResult{}, runCtx.Err()
+					}
+					pair1CtxErr = runCtx.Err()
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+			}),
 		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		res, err := runner.Run(ctx, pipeline.RunRequest{
-			Mode:      config.ModeBackfillOnly,
-			Config:    makeTestConfig(3),
-			Store:     store,
-			Telemetry: reporter,
-		})
+		req := baseRunRequest(config.ModeBackfillOnly, store)
+		req.Config = makeTestConfig(3)
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
 		if !errors.Is(err, errPair0) || !errors.Is(err, errPair2) {
 			t.Fatalf("Run() error = %v, want both errPair0 and errPair2", err)
 		}
@@ -3150,10 +2425,7 @@ func TestRunner_Run_MultiPairFailurePropagation(t *testing.T) {
 		if !errors.Is(res.Pairs[2].Err, errPair2) {
 			t.Fatalf("res.Pairs[2].Err = %v, want errPair2", res.Pairs[2].Err)
 		}
-		drainCalls, _ := reporter.drainStats()
-		if drainCalls != 0 {
-			t.Fatalf("MarkDraining calls = %d, want 0", drainCalls)
-		}
+		assertDrained(t, reporter, false)
 	})
 }
 
@@ -3161,19 +2433,13 @@ func TestRunner_Run_SharedRunnerConcurrentInvocations(t *testing.T) {
 	t.Parallel()
 
 	barrier := newPairBarrier(2)
-	runner := pipeline.NewRunner(pipeline.PhaseRegistry{
-		phase.IDPreflight:    &stubPhase{name: "preflight"},
-		phase.IDCaptureToken: &stubPhase{name: "capture-token"},
-		phase.IDBackfill: &funcPhase{
-			name: "backfill",
-			run: func(ctx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
-				if err := barrier.wait(ctx); err != nil {
-					return phase.PhaseResult{}, err
-				}
-				return phase.PhaseResult{Status: phase.Completed}, nil
-			},
-		},
-		phase.IDStreamingCDC: &stubPhase{name: "streaming-cdc"},
+	runner := newStubRunner(pipeline.PhaseRegistry{
+		phase.IDBackfill: newFuncPhase("backfill", func(ctx context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+			if err := barrier.wait(ctx); err != nil {
+				return phase.PhaseResult{}, err
+			}
+			return phase.PhaseResult{Status: phase.Completed}, nil
+		}),
 	})
 
 	storeA, _ := openTestStore(t, false)
@@ -3190,13 +2456,9 @@ func TestRunner_Run_SharedRunnerConcurrentInvocations(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = runner.Run(ctx, pipeline.RunRequest{
-				Mode:      config.ModeBackfillAndCDC,
-				Config:    makeTestConfig(1),
-				Store:     stores[idx],
-				DLQ:       &syncDLQInspector{},
-				Telemetry: telemetry.NewRunTracker(1),
-			})
+			req := baseRunRequest(config.ModeBackfillAndCDC, stores[idx])
+			req.Telemetry = telemetry.NewRunTracker(1)
+			results[idx], errs[idx] = runner.Run(ctx, req)
 		}(i)
 	}
 	wg.Wait()

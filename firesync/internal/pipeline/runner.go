@@ -697,31 +697,15 @@ func (p *pairExecution) advanceRecoveryEpoch(step Step) bool {
 // recordStepOutcome persists a completed or skipped non-signal PhaseResult. On
 // interruption, empty status, or persistence failure it populates p.res and returns false.
 func (p *pairExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) bool {
+	var stepState state.StepState
 	switch phaseRes.Status {
 	case phase.Completed:
-		stepState := state.StepCompleted
+		stepState = state.StepCompleted
 		if phaseRes.FailedCount > 0 {
 			stepState = state.StepCompletedWithFailures
 		}
-		if err := p.recordStep(step.Name, state.StepRecord{
-			State:       stepState,
-			FailedCount: phaseRes.FailedCount,
-			Reason:      phaseRes.Reason,
-		}); err != nil {
-			p.fail(err)
-			return false
-		}
-		return true
 	case phase.Skipped:
-		if err := p.recordStep(step.Name, state.StepRecord{
-			State:       state.StepSkipped,
-			FailedCount: phaseRes.FailedCount,
-			Reason:      phaseRes.Reason,
-		}); err != nil {
-			p.fail(err)
-			return false
-		}
-		return true
+		stepState = state.StepSkipped
 	case phase.Interrupted:
 		p.interrupt(true)
 		return false
@@ -729,6 +713,26 @@ func (p *pairExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult)
 		p.fail(fmt.Errorf("pair %d step %q (%s): empty phase status without reset signal", p.pairIndex, step.Name, step.PhaseID))
 		return false
 	}
+	if err := p.recordStep(step.Name, state.StepRecord{
+		State:       stepState,
+		FailedCount: phaseRes.FailedCount,
+		Reason:      phaseRes.Reason,
+	}); err != nil {
+		p.fail(err)
+		return false
+	}
+	return true
+}
+
+func (p *pairExecution) recordSkipped(stepName, reason string) (skip, done bool) {
+	if err := p.recordStep(stepName, state.StepRecord{
+		State:  state.StepSkipped,
+		Reason: reason,
+	}); err != nil {
+		p.fail(err)
+		return false, true
+	}
+	return true, false
 }
 
 // checkAndRecordStepSkip evaluates step skip rules prior to transitioning telemetry
@@ -744,14 +748,7 @@ func (p *pairExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
 			return false, true
 		}
 		if hasToken {
-			if err := p.recordStep(step.Name, state.StepRecord{
-				State:  state.StepSkipped,
-				Reason: "valid resume token already exists",
-			}); err != nil {
-				p.fail(err)
-				return false, true
-			}
-			return true, false
+			return p.recordSkipped(step.Name, "valid resume token already exists")
 		}
 	}
 
@@ -770,14 +767,7 @@ func (p *pairExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
 			return true, false
 		}
 		if !p.coord.baseEnv.AutoRetryBackfillDLQ {
-			if err := p.recordStep(step.Name, state.StepRecord{
-				State:  state.StepSkipped,
-				Reason: "auto-retry backfill DLQ disabled",
-			}); err != nil {
-				p.fail(err)
-				return false, true
-			}
-			return true, false
+			return p.recordSkipped(step.Name, "auto-retry backfill DLQ disabled")
 		}
 		if p.coord.baseEnv.DLQ == nil {
 			p.fail(fmt.Errorf("pair %d step %q: DLQ inspector is nil", p.pairIndex, step.Name))
@@ -797,14 +787,7 @@ func (p *pairExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
 			return false, true
 		}
 		if count == 0 {
-			if err := p.recordStep(step.Name, state.StepRecord{
-				State:  state.StepSkipped,
-				Reason: "no unresolved backfill DLQ records",
-			}); err != nil {
-				p.fail(err)
-				return false, true
-			}
-			return true, false
+			return p.recordSkipped(step.Name, "no unresolved backfill DLQ records")
 		}
 	}
 
