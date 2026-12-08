@@ -95,23 +95,51 @@ type StepRecord struct {
 }
 
 // PairManifest holds the active epoch, generation counters, and step records for one database pair.
-// ActiveEpoch, ActiveBackfillProgressGen, ActiveBackfillDLQGen, and ActiveCDCDLQGen are 1-based (>= 1).
-// ActiveCheckpointGen, ActiveBackfillPlanGen, and EpochResetCount are 0-based (>= 0), where 0 means
-// no checkpoint, backfill plan, or epoch reset has been recorded yet.
 type PairManifest struct {
-	ActiveEpoch               int                   `json:"activeEpoch"`
-	ActiveCheckpointGen       int                   `json:"activeCheckpointGen"`
-	ActiveBackfillPlanGen     int                   `json:"activeBackfillPlanGen"`
-	ActiveBackfillProgressGen int                   `json:"activeBackfillProgressGen"`
-	ActiveBackfillDLQGen      int                   `json:"activeBackfillDLQGen"`
-	ActiveCDCDLQGen           int                   `json:"activeCDCDLQGen"`
-	EpochResetCount           int                   `json:"epochResetCount"`
-	Steps                     map[string]StepRecord `json:"steps,omitempty"`
-	UpdatedAt                 time.Time             `json:"updatedAt,omitempty"`
+	// ActiveEpoch is a 1-based (>= 1) monotonically increasing logical counter (not a
+	// timestamp), formatted via FormatEpoch (e.g., "e0001"), scoping one consistent
+	// resume-token, backfill, and CDC baseline for this pair. It stays unchanged across
+	// normal restarts and resumes; only AdvanceEpoch advances it, leaving earlier epoch
+	// directories intact on disk as an archive.
+	ActiveEpoch int `json:"activeEpoch"`
+
+	// ActiveCheckpointGen is a 0-based (>= 0) revision counter within ActiveEpoch.
+	// Zero means no CDC checkpoint is committed yet; resets to 0 on AdvanceEpoch.
+	ActiveCheckpointGen int `json:"activeCheckpointGen"`
+
+	// ActiveBackfillPlanGen is a 0-based (>= 0) revision counter within ActiveEpoch.
+	// Zero means no backfill split plan is saved yet; resets to 0 on AdvanceEpoch.
+	ActiveBackfillPlanGen int `json:"activeBackfillPlanGen"`
+
+	// ActiveBackfillProgressGen is a 1-based (>= 1) revision counter within ActiveEpoch
+	// for the active backfill progress snapshot/journal pair; resets to 1 on AdvanceEpoch.
+	ActiveBackfillProgressGen int `json:"activeBackfillProgressGen"`
+
+	// ActiveBackfillDLQGen is a 1-based (>= 1) revision counter within ActiveEpoch for the
+	// backfill DLQ ledger; resets to 1 on AdvanceEpoch.
+	ActiveBackfillDLQGen int `json:"activeBackfillDLQGen"`
+
+	// ActiveCDCDLQGen is a 1-based (>= 1) revision counter within ActiveEpoch for the
+	// CDC DLQ ledger; resets to 1 on AdvanceEpoch.
+	ActiveCDCDLQGen int `json:"activeCDCDLQGen"`
+
+	// EpochResetCount is the 0-based (>= 0) cumulative lifetime count of AdvanceEpoch
+	// rollovers for this pair across all process runs, unlike the runner's per-run retry budget.
+	EpochResetCount int `json:"epochResetCount"`
+
+	// Steps holds per-step execution records keyed by step name within ActiveEpoch;
+	// cleared on AdvanceEpoch.
+	Steps map[string]StepRecord `json:"steps,omitempty"`
+
+	// UpdatedAt is the UTC wall-clock timestamp of the most recent update to this pair's
+	// manifest entry.
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
 // RunManifest is the root schema persisted in manifest.json.
 type RunManifest struct {
+	// SchemaVersion is the JSON format version for manifest.json (ManifestSchemaVersion),
+	// independent of pair epoch and artifact generation counters.
 	SchemaVersion int                     `json:"schemaVersion"`
 	CreatedAt     time.Time               `json:"createdAt,omitempty"`
 	UpdatedAt     time.Time               `json:"updatedAt,omitempty"`
