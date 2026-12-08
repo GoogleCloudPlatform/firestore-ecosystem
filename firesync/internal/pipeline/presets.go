@@ -64,6 +64,27 @@ type Preset struct {
 // PhaseRegistry maps canonical phase IDs to executable Phase implementations.
 type PhaseRegistry map[phase.ID]phase.Phase
 
+// Shared Step value templates; none hold pointer fields, so struct copies stay isolated.
+var (
+	preflightStep = Step{
+		Name:           "preflight",
+		Scope:          StepScopeRun,
+		PhaseID:        phase.IDPreflight,
+		TelemetryPhase: telemetry.PhasePreflight,
+	}
+	backfillGateStep = Step{
+		Name:  backfillGateName,
+		Scope: StepScopePair,
+		Gate:  BackfillGate{},
+	}
+	streamingCDCStep = Step{
+		Name:           "streaming-cdc",
+		Scope:          StepScopePair,
+		PhaseID:        phase.IDStreamingCDC,
+		TelemetryPhase: telemetry.PhaseStreamingCDC,
+	}
+)
+
 // presetTemplates is the single source of truth for all supported pipeline presets,
 // kept in canonical order for both PresetForMode and AllPresets.
 var presetTemplates = []Preset{
@@ -72,12 +93,7 @@ var presetTemplates = []Preset{
 		Name:    string(config.ModeCaptureResumeToken),
 		Bounded: true,
 		Steps: []Step{
-			{
-				Name:           "preflight",
-				Scope:          StepScopeRun,
-				PhaseID:        phase.IDPreflight,
-				TelemetryPhase: telemetry.PhasePreflight,
-			},
+			preflightStep,
 			{
 				Name:                   "capture-token",
 				Scope:                  StepScopePair,
@@ -92,12 +108,7 @@ var presetTemplates = []Preset{
 		Name:    string(config.ModeBackfillOnly),
 		Bounded: true,
 		Steps: []Step{
-			{
-				Name:           "preflight",
-				Scope:          StepScopeRun,
-				PhaseID:        phase.IDPreflight,
-				TelemetryPhase: telemetry.PhasePreflight,
-			},
+			preflightStep,
 			{
 				Name:           "backfill",
 				Scope:          StepScopePair,
@@ -111,12 +122,7 @@ var presetTemplates = []Preset{
 		Name:    string(config.ModeRetryDLQ),
 		Bounded: true,
 		Steps: []Step{
-			{
-				Name:           "preflight",
-				Scope:          StepScopeRun,
-				PhaseID:        phase.IDPreflight,
-				TelemetryPhase: telemetry.PhasePreflight,
-			},
+			preflightStep,
 			{
 				Name:           "retry-dlq",
 				Scope:          StepScopePair,
@@ -131,23 +137,9 @@ var presetTemplates = []Preset{
 		Bounded:               false,
 		CancelSiblingsOnError: true,
 		Steps: []Step{
-			{
-				Name:           "preflight",
-				Scope:          StepScopeRun,
-				PhaseID:        phase.IDPreflight,
-				TelemetryPhase: telemetry.PhasePreflight,
-			},
-			{
-				Name:  "backfill-gate",
-				Scope: StepScopePair,
-				Gate:  BackfillGate{},
-			},
-			{
-				Name:           "streaming-cdc",
-				Scope:          StepScopePair,
-				PhaseID:        phase.IDStreamingCDC,
-				TelemetryPhase: telemetry.PhaseStreamingCDC,
-			},
+			preflightStep,
+			backfillGateStep,
+			streamingCDCStep,
 		},
 	},
 	{
@@ -158,12 +150,7 @@ var presetTemplates = []Preset{
 		AllowEpochReset:       true,
 		RecoveryRestartStep:   phase.IDCaptureToken,
 		Steps: []Step{
-			{
-				Name:           "preflight",
-				Scope:          StepScopeRun,
-				PhaseID:        phase.IDPreflight,
-				TelemetryPhase: telemetry.PhasePreflight,
-			},
+			preflightStep,
 			{
 				Name:                   "capture-token",
 				Scope:                  StepScopePair,
@@ -189,17 +176,8 @@ var presetTemplates = []Preset{
 					ErrorCategory: phase.DLQErrorCategoryTransient,
 				},
 			},
-			{
-				Name:  "backfill-gate",
-				Scope: StepScopePair,
-				Gate:  BackfillGate{},
-			},
-			{
-				Name:           "streaming-cdc",
-				Scope:          StepScopePair,
-				PhaseID:        phase.IDStreamingCDC,
-				TelemetryPhase: telemetry.PhaseStreamingCDC,
-			},
+			backfillGateStep,
+			streamingCDCStep,
 		},
 	},
 }

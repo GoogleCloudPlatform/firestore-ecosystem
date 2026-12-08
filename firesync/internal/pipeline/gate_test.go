@@ -27,26 +27,6 @@ import (
 
 type ctxKey string
 
-type fakeDLQInspector struct {
-	count int64
-	err   error
-
-	calls     int
-	ctx       context.Context
-	pairIndex int
-	dlqPhase  string
-}
-
-var _ phase.DLQInspector = (*fakeDLQInspector)(nil)
-
-func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, pairIndex int, dlqPhase string) (int64, error) {
-	f.calls++
-	f.ctx = ctx
-	f.pairIndex = pairIndex
-	f.dlqPhase = dlqPhase
-	return f.count, f.err
-}
-
 func TestBackfillGate_Name(t *testing.T) {
 	t.Parallel()
 
