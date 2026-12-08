@@ -37,13 +37,29 @@ func newTestCheckpointSet(partitions ...PartitionResumeToken) CDCCheckpointSet {
 	}
 }
 
+func mustCheckpointPath(t *testing.T, store *StateStore, pairIndex, epoch, gen int) string {
+	t.Helper()
+	p, err := store.CheckpointPath(pairIndex, epoch, gen)
+	if err != nil {
+		t.Fatalf("CheckpointPath(%d, %d, %d) error = %v", pairIndex, epoch, gen, err)
+	}
+	return p
+}
+
+func mustCommitSingleToken(t *testing.T, store *StateStore, pairIndex int, data, source string) CDCCheckpointSet {
+	t.Helper()
+	committed, err := store.CommitCDCCheckpoints(pairIndex, newTestCheckpointSet(
+		PartitionResumeToken{PartitionIndex: 0, Data: data, Source: source},
+	))
+	if err != nil {
+		t.Fatalf("CommitCDCCheckpoints(pairIndex=%d, data=%q, source=%q) error = %v", pairIndex, data, source, err)
+	}
+	return committed
+}
+
 func TestCommitAndLoadCDCCheckpoints_LifecycleAndIsolation(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	if err := store.RecordStep(0, "backfill", StepRecord{State: StepCompleted}); err != nil {
 		t.Fatalf("RecordStep(0, backfill) error = %v", err)
@@ -149,11 +165,7 @@ func TestCommitAndLoadCDCCheckpoints_LifecycleAndIsolation(t *testing.T) {
 	}
 
 	// Verify read-only reopen round-trip.
-	roStore, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("Open(readOnly=true) error = %v", err)
-	}
-	defer func() { _ = roStore.Close() }()
+	roStore := openTestStore(t, stateDir, WithReadOnly(true))
 
 	roLoaded, roFound, err := roStore.LoadCDCCheckpoints(0)
 	if err != nil || !roFound {
@@ -169,21 +181,14 @@ func TestCommitAndLoadCDCCheckpoints_LifecycleAndIsolation(t *testing.T) {
 		t.Errorf("roStore.HasCDCAdvanced(0) = (%v, %q, %v), want (true, %q, nil)", adv2, reason2, err, wantReason)
 	}
 
-	epochDir, err := store.EpochDir(0, 1)
-	if err != nil {
-		t.Fatalf("EpochDir(0, 1) error = %v", err)
-	}
+	epochDir := mustEpochDir(t, store, 0, 1)
 	assertNoTempFiles(t, stateDir)
 	assertNoTempFiles(t, epochDir)
 }
 
 func TestCDCCheckpoints_AbsentAndCheckpointPath(t *testing.T) {
 	missingDir := filepath.Join(t.TempDir(), "missing-state")
-	roStore, err := Open(missingDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("Open(missingDir, readOnly=true) error = %v", err)
-	}
-	defer func() { _ = roStore.Close() }()
+	roStore := openTestStore(t, missingDir, WithReadOnly(true))
 
 	got, found, err := roStore.LoadCDCCheckpoints(0)
 	if err != nil || found || !cmp.Equal(got, CDCCheckpointSet{}) {
@@ -198,39 +203,25 @@ func TestCDCCheckpoints_AbsentAndCheckpointPath(t *testing.T) {
 		t.Errorf("HasCDCAdvanced(0) on missing store = (%v, %q, %v), want (false, \"\", nil)", adv, reason, err)
 	}
 
-	p4, err := roStore.CheckpointPath(0, 1, 1)
-	if err != nil {
-		t.Fatalf("CheckpointPath(0, 1, 1) error = %v", err)
-	}
+	p4 := mustCheckpointPath(t, roStore, 0, 1, 1)
 	wantP4 := filepath.Join(missingDir, "pairs", "pair0", "epochs", "e0001", "cdc-checkpoints-g0001.json")
 	if p4 != wantP4 {
 		t.Errorf("CheckpointPath(0, 1, 1) = %q, want %q", p4, wantP4)
 	}
 
-	p5, err := roStore.CheckpointPath(2, 2, 10000)
-	if err != nil {
-		t.Fatalf("CheckpointPath(2, 2, 10000) error = %v", err)
-	}
+	p5 := mustCheckpointPath(t, roStore, 2, 2, 10000)
 	wantP5 := filepath.Join(missingDir, "pairs", "pair2", "epochs", "e0002", "cdc-checkpoints-g10000.json")
 	if p5 != wantP5 {
 		t.Errorf("CheckpointPath(2, 2, 10000) = %q, want %q", p5, wantP5)
 	}
 
-	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
-		t.Errorf("read-only queries created %q on disk (stat err = %v)", missingDir, statErr)
-	}
+	assertNotExist(t, missingDir)
 
 	// Also verify ActiveCheckpointGen == 0 after EnsurePairEpoch.
 	rwDir := filepath.Join(t.TempDir(), "rw-state")
-	rwStore, err := Open(rwDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", rwDir, err)
-	}
-	defer func() { _ = rwStore.Close() }()
+	rwStore := openTestStore(t, rwDir)
 
-	if _, err := rwStore.EnsurePairEpoch(0); err != nil {
-		t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-	}
+	mustEnsurePairEpoch(t, rwStore, 0)
 	got, found, err = rwStore.LoadCDCCheckpoints(0)
 	if err != nil || found || !cmp.Equal(got, CDCCheckpointSet{}) {
 		t.Errorf("LoadCDCCheckpoints(0) with gen=0 = (%+v, %v, %v), want (zero, false, nil)", got, found, err)
@@ -239,24 +230,14 @@ func TestCDCCheckpoints_AbsentAndCheckpointPath(t *testing.T) {
 
 func TestLoadCDCCheckpoints_SortsDiskPartitionsAndNormalizesTimestamps(t *testing.T) {
 	stateDir := t.TempDir()
-	manifestJSON := `{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":1,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`
-	if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-		t.Fatalf("write manifest.json error = %v", err)
-	}
+	seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+		pm.ActiveCheckpointGen = 1
+	})
 
-	store, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("Open(readOnly=true) error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir, WithReadOnly(true))
 
-	cpPath, err := store.CheckpointPath(0, 1, 1)
-	if err != nil {
-		t.Fatalf("CheckpointPath error = %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(cpPath), DirPerm); err != nil {
-		t.Fatalf("os.MkdirAll error = %v", err)
-	}
+	cpPath := mustCheckpointPath(t, store, 0, 1, 1)
+	mustMkdirAll(t, filepath.Dir(cpPath), DirPerm)
 
 	diskJSON := `{
   "generation": 1,
@@ -268,9 +249,7 @@ func TestLoadCDCCheckpoints_SortsDiskPartitionsAndNormalizesTimestamps(t *testin
     {"partitionIndex": 0, "_data": "tok-0", "source": "initial_capture"}
   ]
 }`
-	if err := os.WriteFile(cpPath, []byte(diskJSON), FilePerm); err != nil {
-		t.Fatalf("write checkpoint error = %v", err)
-	}
+	mustWriteFile(t, cpPath, []byte(diskJSON), FilePerm)
 
 	loaded, found, err := store.LoadCDCCheckpoints(0)
 	if err != nil || !found {
@@ -311,26 +290,12 @@ func TestCDCCheckpoints_CrashAfterPhase1Recovery(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
-			store, err := Open(stateDir)
-			if err != nil {
-				t.Fatalf("Open error = %v", err)
-			}
-			defer func() { _ = store.Close() }()
+			store := openTestStore(t, stateDir)
 
-			gen1, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: "committed-gen1", Source: ResumeTokenSourceInitialCapture},
-			))
-			if err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen1) error = %v", err)
-			}
+			gen1 := mustCommitSingleToken(t, store, 0, "committed-gen1", ResumeTokenSourceInitialCapture)
 
-			orphanPath, err := store.CheckpointPath(0, 1, 2)
-			if err != nil {
-				t.Fatalf("CheckpointPath error = %v", err)
-			}
-			if err := os.WriteFile(orphanPath, tc.orphanBytes, FilePerm); err != nil {
-				t.Fatalf("write orphan g0002 error = %v", err)
-			}
+			orphanPath := mustCheckpointPath(t, store, 0, 1, 2)
+			mustWriteFile(t, orphanPath, tc.orphanBytes, FilePerm)
 
 			// Reads still observe gen 1.
 			loaded1, found, err := store.LoadCDCCheckpoints(0)
@@ -348,12 +313,7 @@ func TestCDCCheckpoints_CrashAfterPhase1Recovery(t *testing.T) {
 			}
 
 			// Subsequent commit supersedes orphan g0002 and flips ActiveCheckpointGen to 2.
-			gen2, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: "new-gen2", Source: ResumeTokenSourceCDCCheckpoint},
-			))
-			if err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen2) error = %v", err)
-			}
+			gen2 := mustCommitSingleToken(t, store, 0, "new-gen2", ResumeTokenSourceCDCCheckpoint)
 			if gen2.Generation != 2 {
 				t.Errorf("gen2.Generation = %d, want 2", gen2.Generation)
 			}
@@ -368,10 +328,7 @@ func TestCDCCheckpoints_CrashAfterPhase1Recovery(t *testing.T) {
 				t.Errorf("HasCDCAdvanced(0) after recovery = (%v, _, %v), want (true, nil)", adv, err)
 			}
 
-			epochDir, err := store.EpochDir(0, 1)
-			if err != nil {
-				t.Fatalf("EpochDir error = %v", err)
-			}
+			epochDir := mustEpochDir(t, store, 0, 1)
 			assertNoTempFiles(t, stateDir)
 			assertNoTempFiles(t, epochDir)
 		})
@@ -383,53 +340,31 @@ func TestCommitCDCCheckpoints_Phase2FailureLeavesStoreConsistent(t *testing.T) {
 
 	t.Run("new_pair", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		// Block Phase 2 by placing a directory at manifest.json.
-		if err := os.Mkdir(filepath.Join(stateDir, ManifestFileName), DirPerm); err != nil {
-			t.Fatalf("os.Mkdir(manifest.json) error = %v", err)
-		}
+		mustMkdirAll(t, filepath.Join(stateDir, ManifestFileName), DirPerm)
 
 		before := store.Manifest()
-		_, err = store.CommitCDCCheckpoints(0, newTestCheckpointSet(
+		_, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
 			PartitionResumeToken{PartitionIndex: 0, Data: sentinelToken, Source: ResumeTokenSourceInitialCapture},
 		))
-		if err == nil {
-			t.Fatalf("CommitCDCCheckpoints error = nil, want Phase 2 error")
-		}
-		if strings.Contains(err.Error(), sentinelToken) {
-			t.Errorf("Phase 2 error leaked sentinel token: %v", err)
-		}
+		assertNoSentinels(t, err, sentinelToken)
 		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
 			t.Errorf("Manifest() mutated after Phase 2 failure (-want +got):\n%s", diff)
 		}
 
-		epochDir, err := store.EpochDir(0, 1)
-		if err != nil {
-			t.Fatalf("EpochDir error = %v", err)
-		}
+		epochDir := mustEpochDir(t, store, 0, 1)
 		assertNoTempFiles(t, stateDir)
 		assertNoTempFiles(t, epochDir)
 	})
 
 	t.Run("existing_pair_skips_pruning_on_phase2_failure", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		for i := 1; i <= DefaultRetainedCheckpointGens; i++ {
-			if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("tok-%d", i), Source: ResumeTokenSourceCDCCheckpoint},
-			)); err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen=%d) error = %v", i, err)
-			}
+			mustCommitSingleToken(t, store, 0, fmt.Sprintf("tok-%d", i), ResumeTokenSourceCDCCheckpoint)
 		}
 
 		// Replace manifest.json with a directory so gen 11 fails at Phase 2.
@@ -437,37 +372,24 @@ func TestCommitCDCCheckpoints_Phase2FailureLeavesStoreConsistent(t *testing.T) {
 		if err := os.Remove(manifestPath); err != nil {
 			t.Fatalf("os.Remove(manifest.json) error = %v", err)
 		}
-		if err := os.Mkdir(manifestPath, DirPerm); err != nil {
-			t.Fatalf("os.Mkdir(manifest.json) error = %v", err)
-		}
+		mustMkdirAll(t, manifestPath, DirPerm)
 
 		before := store.Manifest()
-		_, err = store.CommitCDCCheckpoints(0, newTestCheckpointSet(
+		_, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
 			PartitionResumeToken{PartitionIndex: 0, Data: sentinelToken, Source: ResumeTokenSourceCDCCheckpoint},
 		))
-		if err == nil {
-			t.Fatalf("CommitCDCCheckpoints(gen=11) error = nil, want Phase 2 error")
-		}
-		if strings.Contains(err.Error(), sentinelToken) {
-			t.Errorf("Phase 2 error leaked sentinel token: %v", err)
-		}
+		assertNoSentinels(t, err, sentinelToken)
 		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
 			t.Errorf("Manifest() mutated after Phase 2 failure (-want +got):\n%s", diff)
 		}
 
 		// g0001 must still exist because pruning is skipped when Phase 2 fails.
-		gen1Path, err := store.CheckpointPath(0, 1, 1)
-		if err != nil {
-			t.Fatalf("CheckpointPath error = %v", err)
-		}
+		gen1Path := mustCheckpointPath(t, store, 0, 1, 1)
 		if _, err := os.Stat(gen1Path); err != nil {
 			t.Errorf("expected g0001 to remain unpruned on Phase 2 failure, stat err = %v", err)
 		}
 
-		epochDir, err := store.EpochDir(0, 1)
-		if err != nil {
-			t.Fatalf("EpochDir error = %v", err)
-		}
+		epochDir := mustEpochDir(t, store, 0, 1)
 		assertNoTempFiles(t, stateDir)
 		assertNoTempFiles(t, epochDir)
 	})
@@ -582,22 +504,11 @@ func TestCommitCDCCheckpoints_RejectsInvalidInputWithoutDiskWrites(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
-			store, err := Open(stateDir)
-			if err != nil {
-				t.Fatalf("Open error = %v", err)
-			}
-			defer func() { _ = store.Close() }()
+			store := openTestStore(t, stateDir)
 
-			_, err = store.CommitCDCCheckpoints(0, tc.set)
-			if err == nil {
-				t.Fatalf("CommitCDCCheckpoints(%s) error = nil, want validation error", tc.name)
-			}
-			if strings.Contains(err.Error(), sentinelToken) {
-				t.Errorf("CommitCDCCheckpoints(%s) error leaked sentinel token: %v", tc.name, err)
-			}
-			if _, statErr := os.Stat(stateDir); !os.IsNotExist(statErr) {
-				t.Errorf("invalid commit %s created %q on disk (stat err = %v)", tc.name, stateDir, statErr)
-			}
+			_, err := store.CommitCDCCheckpoints(0, tc.set)
+			assertNoSentinels(t, err, sentinelToken)
+			assertNotExist(t, stateDir)
 		})
 	}
 }
@@ -692,58 +603,35 @@ func TestLoadCDCCheckpoints_RejectsMissingOrCorruptFilesWithoutTokenLeakage(t *t
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
-			manifestJSON := `{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":1,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`
-			if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-				t.Fatalf("write manifest.json error = %v", err)
-			}
+			seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+				pm.ActiveCheckpointGen = 1
+			})
 
-			store, err := Open(stateDir)
-			if err != nil {
-				t.Fatalf("Open error = %v", err)
-			}
-			defer func() { _ = store.Close() }()
+			store := openTestStore(t, stateDir)
 
-			cpPath, err := store.CheckpointPath(0, 1, 1)
-			if err != nil {
-				t.Fatalf("CheckpointPath error = %v", err)
-			}
-			if err := os.MkdirAll(filepath.Dir(cpPath), DirPerm); err != nil {
-				t.Fatalf("os.MkdirAll error = %v", err)
-			}
+			cpPath := mustCheckpointPath(t, store, 0, 1, 1)
+			mustMkdirAll(t, filepath.Dir(cpPath), DirPerm)
 			if !tc.missingFile {
-				if err := os.WriteFile(cpPath, []byte(tc.content), FilePerm); err != nil {
-					t.Fatalf("write checkpoint error = %v", err)
-				}
-			}
-
-			checkNoLeak := func(op string, err error) {
-				t.Helper()
-				if err == nil {
-					t.Fatalf("%s(%s) error = nil, want error", op, tc.name)
-				}
-				msg := err.Error()
-				if strings.Contains(msg, sentinelToken) || strings.Contains(msg, numericSentinel) {
-					t.Errorf("%s(%s) leaked raw token/value in error: %v", op, tc.name, err)
-				}
+				mustWriteFile(t, cpPath, []byte(tc.content), FilePerm)
 			}
 
 			_, found, loadErr := store.LoadCDCCheckpoints(0)
 			if found {
 				t.Errorf("LoadCDCCheckpoints(%s) found = true, want false", tc.name)
 			}
-			checkNoLeak("LoadCDCCheckpoints", loadErr)
+			assertNoSentinels(t, loadErr, sentinelToken, numericSentinel)
 
 			valid, validErr := store.HasValidResumeToken(0)
 			if valid {
 				t.Errorf("HasValidResumeToken(%s) = true, want false", tc.name)
 			}
-			checkNoLeak("HasValidResumeToken", validErr)
+			assertNoSentinels(t, validErr, sentinelToken, numericSentinel)
 
 			adv, reason, advErr := store.HasCDCAdvanced(0)
 			if adv || reason != "" {
 				t.Errorf("HasCDCAdvanced(%s) = (%v, %q), want (false, \"\")", tc.name, adv, reason)
 			}
-			checkNoLeak("HasCDCAdvanced", advErr)
+			assertNoSentinels(t, advErr, sentinelToken, numericSentinel)
 
 			assertNoTempFiles(t, stateDir)
 			assertNoTempFiles(t, filepath.Dir(cpPath))
@@ -755,23 +643,12 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 	setupActiveGen1 := func(t *testing.T) (*StateStore, string) {
 		t.Helper()
 		stateDir := t.TempDir()
-		manifestJSON := `{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":1,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("write manifest.json error = %v", err)
-		}
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		cpPath, err := store.CheckpointPath(0, 1, 1)
-		if err != nil {
-			_ = store.Close()
-			t.Fatalf("CheckpointPath error = %v", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(cpPath), DirPerm); err != nil {
-			_ = store.Close()
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.ActiveCheckpointGen = 1
+		})
+		store := openTestStore(t, stateDir)
+		cpPath := mustCheckpointPath(t, store, 0, 1, 1)
+		mustMkdirAll(t, filepath.Dir(cpPath), DirPerm)
 		return store, cpPath
 	}
 
@@ -790,20 +667,16 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 
 	t.Run("active_checkpoint_valid_symlink_fails_closed", func(t *testing.T) {
 		store, cpPath := setupActiveGen1(t)
-		defer func() { _ = store.Close() }()
 
 		target := filepath.Join(t.TempDir(), "real.json")
 		validJSON := `{"generation":1,"hashVersion":"v2-flat-2char-fnv","totalPartitions":1,"partitions":[{"partitionIndex":0,"_data":"tok","source":"cdc_checkpoint"}]}`
-		if err := os.WriteFile(target, []byte(validJSON), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(target) error = %v", err)
-		}
+		mustWriteFile(t, target, []byte(validJSON), FilePerm)
 		createTestSymlink(t, target, cpPath)
 		assertAllReadersFail(t, store)
 	})
 
 	t.Run("active_checkpoint_dangling_symlink_fails_closed", func(t *testing.T) {
 		store, cpPath := setupActiveGen1(t)
-		defer func() { _ = store.Close() }()
 
 		createTestSymlink(t, filepath.Join(t.TempDir(), "missing.json"), cpPath)
 		assertAllReadersFail(t, store)
@@ -811,35 +684,21 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 
 	t.Run("active_checkpoint_directory_fails_closed", func(t *testing.T) {
 		store, cpPath := setupActiveGen1(t)
-		defer func() { _ = store.Close() }()
 
-		if err := os.Mkdir(cpPath, DirPerm); err != nil {
-			t.Fatalf("os.Mkdir(%q) error = %v", cpPath, err)
-		}
+		mustMkdirAll(t, cpPath, DirPerm)
 		assertAllReadersFail(t, store)
 	})
 
 	t.Run("valid_symlinked_state_dir_succeeds", func(t *testing.T) {
 		root := t.TempDir()
 		realDir := filepath.Join(root, "real-state")
-		if err := os.MkdirAll(realDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, realDir, DirPerm)
 		linkDir := filepath.Join(root, "state-link")
 		createTestSymlink(t, realDir, linkDir)
 
-		store, err := Open(linkDir)
-		if err != nil {
-			t.Fatalf("Open(symlinkedStateDir) error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, linkDir)
 
-		committed, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-			PartitionResumeToken{PartitionIndex: 0, Data: "tok-via-link", Source: ResumeTokenSourceCDCCheckpoint},
-		))
-		if err != nil {
-			t.Fatalf("CommitCDCCheckpoints via symlinked stateDir error = %v", err)
-		}
+		committed := mustCommitSingleToken(t, store, 0, "tok-via-link", ResumeTokenSourceCDCCheckpoint)
 		loaded, found, err := store.LoadCDCCheckpoints(0)
 		if err != nil || !found {
 			t.Fatalf("LoadCDCCheckpoints via symlinked stateDir = (_, %v, %v)", found, err)
@@ -851,35 +710,17 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 
 	t.Run("uncommitted_symlink_replaced_without_mutating_target", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-			PartitionResumeToken{PartitionIndex: 0, Data: "gen1", Source: ResumeTokenSourceInitialCapture},
-		)); err != nil {
-			t.Fatalf("CommitCDCCheckpoints(gen1) error = %v", err)
-		}
+		mustCommitSingleToken(t, store, 0, "gen1", ResumeTokenSourceInitialCapture)
 
 		outsideTarget := filepath.Join(t.TempDir(), "outside.json")
 		outsideOriginal := []byte("outside-sentinel-content")
-		if err := os.WriteFile(outsideTarget, outsideOriginal, FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(outsideTarget) error = %v", err)
-		}
-		g2Path, err := store.CheckpointPath(0, 1, 2)
-		if err != nil {
-			t.Fatalf("CheckpointPath error = %v", err)
-		}
+		mustWriteFile(t, outsideTarget, outsideOriginal, FilePerm)
+		g2Path := mustCheckpointPath(t, store, 0, 1, 2)
 		createTestSymlink(t, outsideTarget, g2Path)
 
-		committed2, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-			PartitionResumeToken{PartitionIndex: 0, Data: "gen2", Source: ResumeTokenSourceCDCCheckpoint},
-		))
-		if err != nil {
-			t.Fatalf("CommitCDCCheckpoints(gen2) error = %v", err)
-		}
+		committed2 := mustCommitSingleToken(t, store, 0, "gen2", ResumeTokenSourceCDCCheckpoint)
 		info, err := os.Lstat(g2Path)
 		if err != nil {
 			t.Fatalf("os.Lstat(g2Path) error = %v", err)
@@ -887,10 +728,7 @@ func TestCDCCheckpoints_SymlinkAndNonRegularHandling(t *testing.T) {
 		if !info.Mode().IsRegular() {
 			t.Errorf("g2Path mode = %v, want regular file replacing symlink", info.Mode())
 		}
-		outsideAfter, err := os.ReadFile(outsideTarget)
-		if err != nil {
-			t.Fatalf("os.ReadFile(outsideTarget) error = %v", err)
-		}
+		outsideAfter := mustReadFile(t, outsideTarget)
 		if !bytes.Equal(outsideAfter, outsideOriginal) {
 			t.Errorf("outsideTarget mutated: got %q, want %q", outsideAfter, outsideOriginal)
 		}
@@ -988,11 +826,7 @@ func TestHasCDCAdvanced_Table(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store, err := Open(t.TempDir())
-			if err != nil {
-				t.Fatalf("Open error = %v", err)
-			}
-			defer func() { _ = store.Close() }()
+			store := openTestStore(t, t.TempDir())
 
 			if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(tc.partitions...)); err != nil {
 				t.Fatalf("CommitCDCCheckpoints error = %v", err)
@@ -1015,19 +849,10 @@ func TestHasCDCAdvanced_Table(t *testing.T) {
 func TestCommitCDCCheckpoints_PrunesExpiredGenerations(t *testing.T) {
 	t.Run("retains_last_10_and_preserves_non_canonical_entries", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		epochDir, err := store.EpochDir(0, 1)
-		if err != nil {
-			t.Fatalf("EpochDir error = %v", err)
-		}
-		if err := os.MkdirAll(epochDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		epochDir := mustEpochDir(t, store, 0, 1)
+		mustMkdirAll(t, epochDir, DirPerm)
 
 		preservedNames := []string{
 			"plan-g0001.json",
@@ -1037,42 +862,29 @@ func TestCommitCDCCheckpoints_PrunesExpiredGenerations(t *testing.T) {
 			"cdc-checkpoints-g0001.json.bak",
 		}
 		for _, name := range preservedNames {
-			if err := os.WriteFile(filepath.Join(epochDir, name), []byte("keep"), FilePerm); err != nil {
-				t.Fatalf("write %q error = %v", name, err)
-			}
+			mustWriteFile(t, filepath.Join(epochDir, name), []byte("keep"), FilePerm)
 		}
 
 		for gen := 1; gen <= DefaultRetainedCheckpointGens; gen++ {
-			if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("tok-%d", gen), Source: ResumeTokenSourceCDCCheckpoint},
-			)); err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen=%d) error = %v", gen, err)
-			}
+			mustCommitSingleToken(t, store, 0, fmt.Sprintf("tok-%d", gen), ResumeTokenSourceCDCCheckpoint)
 		}
 
 		for gen := 1; gen <= DefaultRetainedCheckpointGens; gen++ {
-			p, _ := store.CheckpointPath(0, 1, gen)
+			p := mustCheckpointPath(t, store, 0, 1, gen)
 			if _, err := os.Stat(p); err != nil {
 				t.Errorf("at gen 10, expected %q to exist, stat err = %v", p, err)
 			}
 		}
 
 		for gen := 11; gen <= 12; gen++ {
-			if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("tok-%d", gen), Source: ResumeTokenSourceCDCCheckpoint},
-			)); err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen=%d) error = %v", gen, err)
-			}
+			mustCommitSingleToken(t, store, 0, fmt.Sprintf("tok-%d", gen), ResumeTokenSourceCDCCheckpoint)
 		}
 
 		for gen := 1; gen <= 2; gen++ {
-			p, _ := store.CheckpointPath(0, 1, gen)
-			if _, err := os.Stat(p); !os.IsNotExist(err) {
-				t.Errorf("at gen 12, expected %q to be pruned, stat err = %v", p, err)
-			}
+			assertNotExist(t, mustCheckpointPath(t, store, 0, 1, gen))
 		}
 		for gen := 3; gen <= 12; gen++ {
-			p, _ := store.CheckpointPath(0, 1, gen)
+			p := mustCheckpointPath(t, store, 0, 1, gen)
 			if _, err := os.Stat(p); err != nil {
 				t.Errorf("at gen 12, expected %q to be retained, stat err = %v", p, err)
 			}
@@ -1088,31 +900,20 @@ func TestCommitCDCCheckpoints_PrunesExpiredGenerations(t *testing.T) {
 
 	t.Run("skips_expired_dir_and_symlink_entries_without_failing_commit", func(t *testing.T) {
 		stateDir := t.TempDir()
-		manifestJSON := `{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":10,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("write manifest.json error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.ActiveCheckpointGen = 10
+		})
 
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		g1Dir, _ := store.CheckpointPath(0, 1, 1)
-		if err := os.MkdirAll(g1Dir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(g1Dir) error = %v", err)
-		}
-		g2Link, _ := store.CheckpointPath(0, 1, 2)
+		g1Dir := mustCheckpointPath(t, store, 0, 1, 1)
+		mustMkdirAll(t, g1Dir, DirPerm)
+		g2Link := mustCheckpointPath(t, store, 0, 1, 2)
 		createTestSymlink(t, filepath.Join(t.TempDir(), "outside.json"), g2Link)
 
 		// Commit gen 11 and gen 12: pruning checks g0001 and g0002 but skips dir and symlink.
 		for gen := 11; gen <= 12; gen++ {
-			if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("tok-%d", gen), Source: ResumeTokenSourceCDCCheckpoint},
-			)); err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen=%d) error = %v", gen, err)
-			}
+			mustCommitSingleToken(t, store, 0, fmt.Sprintf("tok-%d", gen), ResumeTokenSourceCDCCheckpoint)
 		}
 
 		if info, err := os.Lstat(g1Dir); err != nil || !info.IsDir() {
@@ -1125,52 +926,31 @@ func TestCommitCDCCheckpoints_PrunesExpiredGenerations(t *testing.T) {
 
 	t.Run("five_digit_generation_boundary_10009_to_10010", func(t *testing.T) {
 		stateDir := t.TempDir()
-		manifestJSON := `{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":10008,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("write manifest.json error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.ActiveCheckpointGen = 10008
+		})
 
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		epochDir, err := store.EpochDir(0, 1)
-		if err != nil {
-			t.Fatalf("EpochDir error = %v", err)
-		}
-		if err := os.MkdirAll(epochDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		epochDir := mustEpochDir(t, store, 0, 1)
+		mustMkdirAll(t, epochDir, DirPerm)
 
 		for gen := 9999; gen <= 10008; gen++ {
-			p, _ := store.CheckpointPath(0, 1, gen)
-			if err := os.WriteFile(p, []byte(`{"stub":true}`), FilePerm); err != nil {
-				t.Fatalf("write gen %d error = %v", gen, err)
-			}
+			mustWriteFile(t, mustCheckpointPath(t, store, 0, 1, gen), []byte(`{"stub":true}`), FilePerm)
 		}
 
 		for _, wantGen := range []int{10009, 10010} {
-			committed, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-				PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("tok-%d", wantGen), Source: ResumeTokenSourceCDCCheckpoint},
-			))
-			if err != nil {
-				t.Fatalf("CommitCDCCheckpoints(gen=%d) error = %v", wantGen, err)
-			}
+			committed := mustCommitSingleToken(t, store, 0, fmt.Sprintf("tok-%d", wantGen), ResumeTokenSourceCDCCheckpoint)
 			if committed.Generation != wantGen {
 				t.Fatalf("committed.Generation = %d, want %d", committed.Generation, wantGen)
 			}
 		}
 
 		for _, prunedGen := range []int{9999, 10000} {
-			p, _ := store.CheckpointPath(0, 1, prunedGen)
-			if _, err := os.Stat(p); !os.IsNotExist(err) {
-				t.Errorf("expected gen %d (%q) to be pruned, stat err = %v", prunedGen, p, err)
-			}
+			assertNotExist(t, mustCheckpointPath(t, store, 0, 1, prunedGen))
 		}
 		for gen := 10001; gen <= 10010; gen++ {
-			p, _ := store.CheckpointPath(0, 1, gen)
+			p := mustCheckpointPath(t, store, 0, 1, gen)
 			if _, err := os.Stat(p); err != nil {
 				t.Errorf("expected gen %d (%q) to be retained, stat err = %v", gen, p, err)
 			}
@@ -1179,32 +959,13 @@ func TestCommitCDCCheckpoints_PrunesExpiredGenerations(t *testing.T) {
 }
 
 func TestCDCCheckpoints_AdvanceEpochAndPairIsolation(t *testing.T) {
-	store, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, t.TempDir())
 
-	if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-		PartitionResumeToken{PartitionIndex: 0, Data: "pair0-epoch1", Source: ResumeTokenSourceCDCCheckpoint},
-	)); err != nil {
-		t.Fatalf("CommitCDCCheckpoints(pair 0) error = %v", err)
-	}
-	pair1Gen1, err := store.CommitCDCCheckpoints(1, newTestCheckpointSet(
-		PartitionResumeToken{PartitionIndex: 0, Data: "pair1-epoch1", Source: ResumeTokenSourceCDCCheckpoint},
-	))
-	if err != nil {
-		t.Fatalf("CommitCDCCheckpoints(pair 1) error = %v", err)
-	}
+	mustCommitSingleToken(t, store, 0, "pair0-epoch1", ResumeTokenSourceCDCCheckpoint)
+	pair1Gen1 := mustCommitSingleToken(t, store, 1, "pair1-epoch1", ResumeTokenSourceCDCCheckpoint)
 
-	e1Path, err := store.CheckpointPath(0, 1, 1)
-	if err != nil {
-		t.Fatalf("CheckpointPath error = %v", err)
-	}
-	e1Before, err := os.ReadFile(e1Path)
-	if err != nil {
-		t.Fatalf("os.ReadFile(%q) error = %v", e1Path, err)
-	}
+	e1Path := mustCheckpointPath(t, store, 0, 1, 1)
+	e1Before := mustReadFile(t, e1Path)
 
 	advancedPair, err := store.AdvanceEpoch(0)
 	if err != nil {
@@ -1227,22 +988,14 @@ func TestCDCCheckpoints_AdvanceEpochAndPairIsolation(t *testing.T) {
 
 	// Commit 12 generations in epoch 2 on pair 0.
 	for gen := 1; gen <= 12; gen++ {
-		committed, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-			PartitionResumeToken{PartitionIndex: 0, Data: fmt.Sprintf("pair0-epoch2-gen%d", gen), Source: ResumeTokenSourceCDCCheckpoint},
-		))
-		if err != nil {
-			t.Fatalf("CommitCDCCheckpoints(pair 0, epoch 2, gen=%d) error = %v", gen, err)
-		}
+		committed := mustCommitSingleToken(t, store, 0, fmt.Sprintf("pair0-epoch2-gen%d", gen), ResumeTokenSourceCDCCheckpoint)
 		if committed.Generation != gen {
 			t.Fatalf("committed.Generation = %d, want %d", committed.Generation, gen)
 		}
 	}
 
 	// Prior epoch 1 file must remain byte-identical.
-	e1After, err := os.ReadFile(e1Path)
-	if err != nil {
-		t.Fatalf("os.ReadFile(%q) after epoch 2 commits error = %v", e1Path, err)
-	}
+	e1After := mustReadFile(t, e1Path)
 	if !bytes.Equal(e1Before, e1After) {
 		t.Errorf("epoch 1 checkpoint file modified during epoch 2 commits")
 	}
@@ -1261,80 +1014,33 @@ func TestCommitCDCCheckpoints_EnforcesPOSIXPermissions(t *testing.T) {
 	requirePOSIXPerms(t)
 
 	parentDir := filepath.Join(t.TempDir(), "parent")
-	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		t.Fatalf("os.MkdirAll(parent) error = %v", err)
-	}
-	if err := os.Chmod(parentDir, 0o755); err != nil {
-		t.Fatalf("os.Chmod(parent) error = %v", err)
-	}
+	mustMkdirAll(t, parentDir, 0o755)
+	mustChmod(t, 0o755, parentDir)
 	stateDir := filepath.Join(parentDir, "state")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatalf("os.MkdirAll(stateDir) error = %v", err)
-	}
-	if err := os.Chmod(stateDir, 0o755); err != nil {
-		t.Fatalf("os.Chmod(stateDir) error = %v", err)
-	}
+	mustMkdirAll(t, stateDir, 0o755)
+	mustChmod(t, 0o755, stateDir)
 
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
-	if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-		PartitionResumeToken{PartitionIndex: 0, Data: "tok-1", Source: ResumeTokenSourceInitialCapture},
-	)); err != nil {
-		t.Fatalf("CommitCDCCheckpoints(gen 1) error = %v", err)
-	}
+	mustCommitSingleToken(t, store, 0, "tok-1", ResumeTokenSourceInitialCapture)
 
-	epochDir, err := store.EpochDir(0, 1)
-	if err != nil {
-		t.Fatalf("EpochDir error = %v", err)
-	}
-	ownedDirs := []string{
-		stateDir,
-		filepath.Join(stateDir, "pairs"),
-		filepath.Join(stateDir, "pairs", "pair0"),
-		filepath.Join(stateDir, "pairs", "pair0", "epochs"),
-		epochDir,
-	}
-	assertPerm := func(path string, want os.FileMode) {
-		t.Helper()
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", path, err)
-		}
-		if got := info.Mode().Perm(); got != want {
-			t.Errorf("%q perm = %#o, want %#o", path, got, want)
-		}
-	}
-
-	assertPerm(parentDir, 0o755)
+	ownedDirs := epochHierarchyDirs(stateDir, 0, 1)
+	assertPOSIXPerm(t, parentDir, 0o755)
 	for _, d := range ownedDirs {
-		assertPerm(d, DirPerm)
+		assertPOSIXPerm(t, d, DirPerm)
 	}
-	g1Path, _ := store.CheckpointPath(0, 1, 1)
-	assertPerm(g1Path, FilePerm)
+	assertPOSIXPerm(t, mustCheckpointPath(t, store, 0, 1, 1), FilePerm)
 
 	// Re-loosen permissions across owned dirs before gen 2 and verify they are re-tightened.
-	for _, d := range ownedDirs {
-		if err := os.Chmod(d, 0o755); err != nil {
-			t.Fatalf("os.Chmod(%q, 0755) error = %v", d, err)
-		}
-	}
+	mustChmod(t, 0o755, ownedDirs...)
 
-	if _, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
-		PartitionResumeToken{PartitionIndex: 0, Data: "tok-2", Source: ResumeTokenSourceCDCCheckpoint},
-	)); err != nil {
-		t.Fatalf("CommitCDCCheckpoints(gen 2) error = %v", err)
-	}
+	mustCommitSingleToken(t, store, 0, "tok-2", ResumeTokenSourceCDCCheckpoint)
 
-	assertPerm(parentDir, 0o755)
+	assertPOSIXPerm(t, parentDir, 0o755)
 	for _, d := range ownedDirs {
-		assertPerm(d, DirPerm)
+		assertPOSIXPerm(t, d, DirPerm)
 	}
-	g2Path, _ := store.CheckpointPath(0, 1, 2)
-	assertPerm(g2Path, FilePerm)
+	assertPOSIXPerm(t, mustCheckpointPath(t, store, 0, 1, 2), FilePerm)
 }
 
 func TestCDCCheckpoints_StoreGuardsAndOverflow(t *testing.T) {
@@ -1364,10 +1070,7 @@ func TestCDCCheckpoints_StoreGuardsAndOverflow(t *testing.T) {
 	t.Run("closed_rw_and_ro_stores", func(t *testing.T) {
 		for _, ro := range []bool{false, true} {
 			stateDir := filepath.Join(t.TempDir(), fmt.Sprintf("closed-ro-%v", ro))
-			store, err := Open(stateDir, WithReadOnly(ro))
-			if err != nil {
-				t.Fatalf("Open(ro=%v) error = %v", ro, err)
-			}
+			store := openTestStore(t, stateDir, WithReadOnly(ro))
 			if err := store.Close(); err != nil {
 				t.Fatalf("Close error = %v", err)
 			}
@@ -1387,35 +1090,23 @@ func TestCDCCheckpoints_StoreGuardsAndOverflow(t *testing.T) {
 			if _, _, err := store.HasCDCAdvanced(-1); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("closed(ro=%v).HasCDCAdvanced error = %v, want ErrStoreClosed", ro, err)
 			}
-			if _, statErr := os.Stat(stateDir); !os.IsNotExist(statErr) {
-				t.Errorf("closed store wrote to %q", stateDir)
-			}
+			assertNotExist(t, stateDir)
 		}
 	})
 
 	t.Run("read_only_store_rejects_commit_before_arg_validation", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "ro")
-		store, err := Open(stateDir, WithReadOnly(true))
-		if err != nil {
-			t.Fatalf("Open(ro=true) error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir, WithReadOnly(true))
 
 		if _, err := store.CommitCDCCheckpoints(-1, CDCCheckpointSet{}); !errors.Is(err, ErrReadOnly) {
 			t.Errorf("ro.CommitCDCCheckpoints error = %v, want ErrReadOnly", err)
 		}
-		if _, statErr := os.Stat(stateDir); !os.IsNotExist(statErr) {
-			t.Errorf("read-only store wrote to %q", stateDir)
-		}
+		assertNotExist(t, stateDir)
 	})
 
 	t.Run("invalid_args", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "args")
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		if _, err := store.CheckpointPath(-1, 1, 1); err == nil {
 			t.Errorf("CheckpointPath(-1, 1, 1) error = nil, want error")
@@ -1438,54 +1129,33 @@ func TestCDCCheckpoints_StoreGuardsAndOverflow(t *testing.T) {
 		if _, _, err := store.HasCDCAdvanced(-1); err == nil {
 			t.Errorf("HasCDCAdvanced(-1) error = nil, want error")
 		}
-		if _, statErr := os.Stat(stateDir); !os.IsNotExist(statErr) {
-			t.Errorf("invalid args created %q on disk", stateDir)
-		}
+		assertNotExist(t, stateDir)
 	})
 
 	t.Run("active_checkpoint_gen_max_int_overflow_fails_closed", func(t *testing.T) {
 		const sentinelToken = "SECRET_OVERFLOW_TOKEN"
 		stateDir := t.TempDir()
-		manifestJSON := fmt.Sprintf(
-			`{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeCheckpointGen":%d,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`,
-			math.MaxInt,
-		)
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("write manifest.json error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.ActiveCheckpointGen = math.MaxInt
+		})
 
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		before := store.Manifest()
-		_, err = store.CommitCDCCheckpoints(0, newTestCheckpointSet(
+		_, err := store.CommitCDCCheckpoints(0, newTestCheckpointSet(
 			PartitionResumeToken{PartitionIndex: 0, Data: sentinelToken, Source: ResumeTokenSourceCDCCheckpoint},
 		))
-		if err == nil {
-			t.Fatalf("CommitCDCCheckpoints at math.MaxInt error = nil, want overflow error")
-		}
-		if strings.Contains(err.Error(), sentinelToken) {
-			t.Errorf("overflow error leaked sentinel token: %v", err)
-		}
+		assertNoSentinels(t, err, sentinelToken)
 		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
 			t.Errorf("Manifest() mutated on overflow (-want +got):\n%s", diff)
 		}
-		if _, statErr := os.Stat(filepath.Join(stateDir, "pairs")); !os.IsNotExist(statErr) {
-			t.Errorf("overflow created pairs/ directory (stat err = %v)", statErr)
-		}
+		assertNotExist(t, filepath.Join(stateDir, "pairs"))
 	})
 }
 
 func TestCDCCheckpoints_ConcurrentCommitsAndReads(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "concurrent-state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	const (
 		samePairWriters = 12
@@ -1581,10 +1251,7 @@ func TestCDCCheckpoints_ConcurrentCommitsAndReads(t *testing.T) {
 		}
 	}
 
-	epochDir0, err := store.EpochDir(0, 1)
-	if err != nil {
-		t.Fatalf("EpochDir error = %v", err)
-	}
+	epochDir0 := mustEpochDir(t, store, 0, 1)
 	entries, err := os.ReadDir(epochDir0)
 	if err != nil {
 		t.Fatalf("os.ReadDir(%q) error = %v", epochDir0, err)
@@ -1595,11 +1262,7 @@ func TestCDCCheckpoints_ConcurrentCommitsAndReads(t *testing.T) {
 	assertNoTempFiles(t, stateDir)
 	assertNoTempFiles(t, epochDir0)
 
-	roStore, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("reopen read-only error = %v", err)
-	}
-	defer func() { _ = roStore.Close() }()
+	roStore := openTestStore(t, stateDir, WithReadOnly(true))
 
 	loaded0, found, err := roStore.LoadCDCCheckpoints(0)
 	if err != nil || !found || loaded0.Generation != samePairWriters {

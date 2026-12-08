@@ -194,21 +194,11 @@ func Open(stateDir string, opts ...Option) (*StateStore, error) {
 	}
 	if exists {
 		manifestPath := filepath.Join(cleanDir, ManifestFileName)
-		mInfo, err := os.Lstat(manifestPath)
+		data, ok, err := readRegularFileOrNotExist(manifestPath, fmt.Sprintf("manifest path %q", manifestPath))
 		if err != nil {
-			if !os.IsNotExist(err) {
-				return nil, fmt.Errorf("lstat manifest file %q: %w", manifestPath, err)
-			}
-		} else {
-			if !mInfo.Mode().IsRegular() {
-				return nil, fmt.Errorf("manifest path %q is not a regular file", manifestPath)
-			}
-
-			data, err := os.ReadFile(manifestPath)
-			if err != nil {
-				return nil, fmt.Errorf("read manifest file %q: %w", manifestPath, err)
-			}
-
+			return nil, err
+		}
+		if ok {
 			var loaded RunManifest
 			if err := json.Unmarshal(data, &loaded); err != nil {
 				return nil, fmt.Errorf("parse manifest file %q: %w", manifestPath, err)
@@ -337,14 +327,8 @@ func (s *StateStore) EnsurePairEpoch(pairIndex int) (PairManifest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return PairManifest{}, ErrStoreClosed
-	}
-	if s.readOnly {
-		return PairManifest{}, ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return PairManifest{}, fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return PairManifest{}, err
 	}
 
 	key := PairKey(pairIndex)
@@ -356,17 +340,13 @@ func (s *StateStore) EnsurePairEpoch(pairIndex int) (PairManifest, error) {
 	}
 
 	now := time.Now().UTC().Round(0)
-	pair := newPairManifest(1, 0, now)
+	pair, _ := s.pairForUpdateLocked(key, now)
 	if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
 		return PairManifest{}, err
 	}
-
-	nextManifest := cloneRunManifest(s.manifest)
-	nextManifest.Pairs[key] = pair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, pair, now); err != nil {
 		return PairManifest{}, err
 	}
-	s.manifest = nextManifest
 	return clonePairManifest(pair), nil
 }
 
@@ -380,14 +360,8 @@ func (s *StateStore) RecordStep(pairIndex int, stepName string, rec StepRecord) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return ErrStoreClosed
-	}
-	if s.readOnly {
-		return ErrReadOnly
-	}
-	if pairIndex < 0 {
-		return fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return err
 	}
 	if strings.TrimSpace(stepName) == "" {
 		return errors.New("step name must not be empty")
@@ -412,24 +386,15 @@ func (s *StateStore) RecordStep(pairIndex int, stepName string, rec StepRecord) 
 	}
 
 	key := PairKey(pairIndex)
-	nextManifest := cloneRunManifest(s.manifest)
-	pair, ok := nextManifest.Pairs[key]
+	pair, ok := s.pairForUpdateLocked(key, now)
 	if !ok {
-		pair = newPairManifest(1, 0, now)
 		if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
 			return err
 		}
-	} else {
-		pair.UpdatedAt = now
 	}
 
 	pair.Steps[stepName] = rec
-	nextManifest.Pairs[key] = pair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
-		return err
-	}
-	s.manifest = nextManifest
-	return nil
+	return s.commitPairManifestLocked(key, pair, now)
 }
 
 // AdvanceEpoch creates a new immutable epoch directory for pairIndex above both the current
@@ -454,11 +419,8 @@ func (s *StateStore) AdvanceEpoch(pairIndex int) (PairManifest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
-		return PairManifest{}, ErrStoreClosed
-	}
-	if s.readOnly {
-		return PairManifest{}, ErrReadOnly
+	if err := s.checkPairLocked(pairIndex, true); err != nil {
+		return PairManifest{}, err
 	}
 	if closeErr != nil {
 		return PairManifest{}, closeErr
@@ -491,12 +453,9 @@ func (s *StateStore) AdvanceEpoch(pairIndex int) (PairManifest, error) {
 
 	now := time.Now().UTC().Round(0)
 	nextPair := newPairManifest(nextEpoch, resetCount, now)
-	nextManifest := cloneRunManifest(s.manifest)
-	nextManifest.Pairs[key] = nextPair
-	if err := s.persistManifestLocked(&nextManifest, now); err != nil {
+	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
 		return PairManifest{}, err
 	}
-	s.manifest = nextManifest
 	return clonePairManifest(nextPair), nil
 }
 
@@ -508,11 +467,8 @@ func (s *StateStore) EpochDir(pairIndex, epoch int) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return "", ErrStoreClosed
-	}
-	if pairIndex < 0 {
-		return "", fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, false); err != nil {
+		return "", err
 	}
 	if epoch < 1 {
 		return "", fmt.Errorf("invalid epoch %d: must be >= 1", epoch)
@@ -530,11 +486,8 @@ func (s *StateStore) DLQPath(pairIndex int, dlqPhase string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.closed {
-		return "", ErrStoreClosed
-	}
-	if pairIndex < 0 {
-		return "", fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	if err := s.checkPairLocked(pairIndex, false); err != nil {
+		return "", err
 	}
 	if dlqPhase != DLQPhaseBackfill && dlqPhase != DLQPhaseCDC {
 		return "", fmt.Errorf("invalid DLQ phase %q: must be %q or %q", dlqPhase, DLQPhaseBackfill, DLQPhaseCDC)
@@ -604,6 +557,41 @@ func stateDirExists(dir string) (bool, error) {
 	return true, nil
 }
 
+// checkPairLocked validates closed, optional read-only, and non-negative pairIndex invariants under s.mu.
+func (s *StateStore) checkPairLocked(pairIndex int, requireWritable bool) error {
+	if s.closed {
+		return ErrStoreClosed
+	}
+	if requireWritable && s.readOnly {
+		return ErrReadOnly
+	}
+	if pairIndex < 0 {
+		return fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
+	}
+	return nil
+}
+
+// pairForUpdateLocked clones the existing PairManifest (updating UpdatedAt) or returns a fresh epoch-1 PairManifest.
+func (s *StateStore) pairForUpdateLocked(key string, now time.Time) (PairManifest, bool) {
+	if existing, ok := s.manifest.Pairs[key]; ok {
+		pair := clonePairManifest(existing)
+		pair.UpdatedAt = now
+		return pair, true
+	}
+	return newPairManifest(1, 0, now), false
+}
+
+// commitPairManifestLocked persists a cloned RunManifest with key set to pair and swaps s.manifest only on success.
+func (s *StateStore) commitPairManifestLocked(key string, pair PairManifest, now time.Time) error {
+	next := cloneRunManifest(s.manifest)
+	next.Pairs[key] = pair
+	if err := s.persistManifestLocked(&next, now); err != nil {
+		return err
+	}
+	s.manifest = next
+	return nil
+}
+
 func (s *StateStore) persistManifestLocked(nextManifest *RunManifest, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC().Round(0)
@@ -668,7 +656,7 @@ func validateAndInitManifestMaps(m *RunManifest) error {
 		return nil
 	}
 	for key, pair := range m.Pairs {
-		if _, ok := parsePairKey(key); !ok {
+		if _, ok := parseCanonicalID(key, "pair", "", 1, 0); !ok {
 			return fmt.Errorf("invalid pair key %q: must match pair<N> with N >= 0", key)
 		}
 		if pair.ActiveEpoch < 1 {
@@ -711,31 +699,18 @@ func validateAndInitManifestMaps(m *RunManifest) error {
 	return nil
 }
 
-func parsePairKey(key string) (int, bool) {
-	if !strings.HasPrefix(key, "pair") {
+// parseCanonicalID parses a canonical <prefix><zero-padded-int><suffix> identifier of at least minDigits digits and value >= minVal.
+func parseCanonicalID(name, prefix, suffix string, minDigits, minVal int) (int, bool) {
+	rest, ok := strings.CutPrefix(name, prefix)
+	if !ok {
 		return 0, false
 	}
-	numStr := strings.TrimPrefix(key, "pair")
-	if numStr == "" {
-		return 0, false
-	}
-	n, err := strconv.Atoi(numStr)
-	if err != nil || n < 0 || key != PairKey(n) {
-		return 0, false
-	}
-	return n, true
-}
-
-func parseEpochDirName(name string) (int, bool) {
-	if !strings.HasPrefix(name, "e") {
-		return 0, false
-	}
-	numStr := strings.TrimPrefix(name, "e")
-	if len(numStr) < 4 {
+	numStr, ok := strings.CutSuffix(rest, suffix)
+	if !ok || len(numStr) < minDigits {
 		return 0, false
 	}
 	n, err := strconv.Atoi(numStr)
-	if err != nil || n < 1 || name != FormatEpoch(n) {
+	if err != nil || n < minVal || name != fmt.Sprintf("%s%0*d%s", prefix, minDigits, n, suffix) {
 		return 0, false
 	}
 	return n, true
@@ -754,7 +729,7 @@ func scanMaxEpochDir(epochsDir string) (int, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		if n, ok := parseEpochDirName(entry.Name()); ok && n > maxEpoch {
+		if n, ok := parseCanonicalID(entry.Name(), "e", "", 4, 1); ok && n > maxEpoch {
 			maxEpoch = n
 		}
 	}

@@ -299,7 +299,7 @@ func (s *StateStore) LoadBackfillPlan(pairIndex int) (BackfillPlan, bool, error)
 
 	gen := pair.ActiveBackfillPlanGen
 	path := backfillPlanFilePath(s.epochDirPath(pairIndex, pair.ActiveEpoch), gen)
-	data, err := readRegularFile(path, backfillPlanLabel, gen)
+	data, err := readRegularFile(path, artifactDesc(backfillPlanLabel, gen, path))
 	if err != nil {
 		return BackfillPlan{}, false, err
 	}
@@ -857,7 +857,7 @@ func replayProgressGeneration(epochDir string, gen int) (ProgressSnapshot, error
 }
 
 func seedProgressFromSnapshot(path string, expectedGen int, splits map[splitKey]*splitMergeState, latestUpdatedAt *time.Time) error {
-	data, found, err := readRegularFileOrNotExist(path, progressSnapshotLabel, expectedGen)
+	data, found, err := readRegularFileOrNotExist(path, artifactDesc(progressSnapshotLabel, expectedGen, path))
 	if err != nil {
 		return err
 	}
@@ -926,7 +926,7 @@ func seedProgressFromSnapshot(path string, expectedGen int, splits map[splitKey]
 }
 
 func applyProgressJournal(path string, gen int, splits map[splitKey]*splitMergeState, latestUpdatedAt *time.Time) error {
-	f, found, err := openRegularFileOrNotExist(path, progressJournalLabel, gen)
+	f, found, err := openRegularFileOrNotExist(path, artifactDesc(progressJournalLabel, gen, path))
 	if err != nil {
 		return err
 	}
@@ -1047,59 +1047,8 @@ func buildSortedSplitStates(splits map[splitKey]*splitMergeState) []SplitProgres
 	return out
 }
 
-func readRegularFile(path, label string, gen int) ([]byte, error) {
-	data, found, err := readRegularFileOrNotExist(path, label, gen)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, fmt.Errorf("read %s %s (%q): %w", label, FormatGen(gen), filepath.Base(path), os.ErrNotExist)
-	}
-	return data, nil
-}
-
-func readRegularFileOrNotExist(path, label string, gen int) ([]byte, bool, error) {
-	f, found, err := openRegularFileOrNotExist(path, label, gen)
-	if err != nil || !found {
-		return nil, found, err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, false, fmt.Errorf("read %s %s (%q): %w", label, FormatGen(gen), filepath.Base(path), err)
-	}
-	return data, true, nil
-}
-
-func openRegularFileOrNotExist(path, label string, gen int) (*os.File, bool, error) {
-	base := filepath.Base(path)
-	genLabel := FormatGen(gen)
-	lInfo, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("lstat %s %s (%q): %w", label, genLabel, base, err)
-	}
-	if !lInfo.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("%s %s (%q) is not a regular file", label, genLabel, base)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, false, fmt.Errorf("open %s %s (%q): %w", label, genLabel, base, err)
-	}
-	fInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("stat open %s %s (%q): %w", label, genLabel, base, err)
-	}
-	if !fInfo.Mode().IsRegular() || !os.SameFile(lInfo, fInfo) {
-		_ = f.Close()
-		return nil, false, fmt.Errorf("%s %s (%q) is not the same regular file after open", label, genLabel, base)
-	}
-	return f, true, nil
+func artifactDesc(label string, gen int, path string) string {
+	return fmt.Sprintf("%s %s (%q)", label, FormatGen(gen), filepath.Base(path))
 }
 
 func openAppendRegularOwnerOnly(path string, gen int) (*os.File, error) {

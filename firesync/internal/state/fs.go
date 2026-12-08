@@ -156,3 +156,70 @@ func writeFileAtomic(path string, data []byte) error {
 	_ = syncDir(dir)
 	return nil
 }
+
+func lstatOptionalRegular(path, desc string) (os.FileInfo, bool, error) {
+	lInfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lstat %s: %w", desc, err)
+	}
+	if !lInfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s is not a regular file", desc)
+	}
+	return lInfo, true, nil
+}
+
+func verifyOpenSameRegularFile(f *os.File, refInfo os.FileInfo, desc string) error {
+	fInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat open %s: %w", desc, err)
+	}
+	if !refInfo.Mode().IsRegular() || !fInfo.Mode().IsRegular() || !os.SameFile(refInfo, fInfo) {
+		_ = f.Close()
+		return fmt.Errorf("%s is not the same regular file after open", desc)
+	}
+	return nil
+}
+
+func openRegularFileOrNotExist(path, desc string) (*os.File, bool, error) {
+	lInfo, ok, err := lstatOptionalRegular(path, desc)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, fmt.Errorf("open %s: %w", desc, err)
+	}
+	if err := verifyOpenSameRegularFile(f, lInfo, desc); err != nil {
+		return nil, false, err
+	}
+	return f, true, nil
+}
+
+func readRegularFileOrNotExist(path, desc string) ([]byte, bool, error) {
+	f, ok, err := openRegularFileOrNotExist(path, desc)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s: %w", desc, err)
+	}
+	return data, true, nil
+}
+
+func readRegularFile(path, desc string) ([]byte, error) {
+	data, found, err := readRegularFileOrNotExist(path, desc)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("read %s: %w", desc, os.ErrNotExist)
+	}
+	return data, nil
+}

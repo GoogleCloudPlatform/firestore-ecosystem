@@ -54,15 +54,6 @@ func openBackfillTestStore(t *testing.T, stateDir string, opts ...Option) *State
 	return store
 }
 
-func mustEpochDir(t *testing.T, store *StateStore, pairIndex, epoch int) string {
-	t.Helper()
-	dir, err := store.EpochDir(pairIndex, epoch)
-	if err != nil {
-		t.Fatalf("EpochDir(%d, %d) error = %v", pairIndex, epoch, err)
-	}
-	return dir
-}
-
 func mustParseDecimal128(t *testing.T, s string) primitive.Decimal128 {
 	t.Helper()
 	d, err := primitive.ParseDecimal128(s)
@@ -97,16 +88,6 @@ func mustMarshalCanonicalLine(t *testing.T, val any) []byte {
 		t.Fatalf("bson.MarshalExtJSON() error = %v", err)
 	}
 	return append(raw, '\n')
-}
-
-func assertNoSentinels(t *testing.T, err error, sentinels ...string) {
-	t.Helper()
-	msg := err.Error()
-	for _, s := range sentinels {
-		if strings.Contains(msg, s) {
-			t.Errorf("error message leaked sentinel %q: %s", s, msg)
-		}
-	}
 }
 
 func TestBSONType_IsValid(t *testing.T) {
