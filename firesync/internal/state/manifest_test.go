@@ -16,28 +16,15 @@ package state
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
-
-func createTestSymlink(t *testing.T, target, linkPath string) {
-	t.Helper()
-	if err := os.Symlink(target, linkPath); err != nil {
-		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
-			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
-		}
-		t.Fatalf("os.Symlink(%q, %q) error = %v", target, linkPath, err)
-	}
-}
 
 func TestFormattersAndStepState(t *testing.T) {
 	if got := PairKey(0); got != "pair0" {
@@ -122,9 +109,7 @@ func TestOpen_LazyAndReadOnly_CreatesNothingOnDisk(t *testing.T) {
 		if diff := cmp.Diff(want, store.Manifest()); diff != "" {
 			t.Errorf("Manifest() mismatch (-want +got):\n%s", diff)
 		}
-		if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
-			t.Errorf("os.Stat(%q) error = %v, want not-exist (zero disk writes)", stateDir, err)
-		}
+		assertNotExist(t, stateDir)
 	})
 
 	t.Run("read_write_nonexistent_dir_is_lazy", func(t *testing.T) {
@@ -138,9 +123,7 @@ func TestOpen_LazyAndReadOnly_CreatesNothingOnDisk(t *testing.T) {
 		if store.IsReadOnly() {
 			t.Errorf("IsReadOnly() = true, want false")
 		}
-		if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
-			t.Errorf("os.Stat(%q) error = %v, want not-exist until first mutation", stateDir, err)
-		}
+		assertNotExist(t, stateDir)
 	})
 }
 
@@ -157,9 +140,7 @@ func TestOpen_BlankStateDirDefaultsToDefaultStateDir(t *testing.T) {
 			t.Errorf("Open(%q).StateDir() = %q, want %q", rawDir, got, DefaultStateDir)
 		}
 		_ = store.Close()
-		if _, err := os.Stat(filepath.Join(workDir, DefaultStateDir)); !os.IsNotExist(err) {
-			t.Fatalf("default state dir created during lazy Open(%q): err=%v", rawDir, err)
-		}
+		assertNotExist(t, filepath.Join(workDir, DefaultStateDir))
 	}
 
 	rwStore, err := Open("")
@@ -168,9 +149,7 @@ func TestOpen_BlankStateDirDefaultsToDefaultStateDir(t *testing.T) {
 	}
 	defer func() { _ = rwStore.Close() }()
 
-	if _, err := rwStore.EnsurePairEpoch(0); err != nil {
-		t.Fatalf("EnsurePairEpoch(0) error = %v, want nil", err)
-	}
+	mustEnsurePairEpoch(t, rwStore, 0)
 	if _, err := os.Stat(filepath.Join(workDir, DefaultStateDir, ManifestFileName)); err != nil {
 		t.Errorf("os.Stat default manifest.json error = %v, want nil", err)
 	}
@@ -179,9 +158,7 @@ func TestOpen_BlankStateDirDefaultsToDefaultStateDir(t *testing.T) {
 func TestOpen_InvalidPathsAndCorruptManifest_FailClosed(t *testing.T) {
 	t.Run("state_dir_is_regular_file", func(t *testing.T) {
 		filePath := filepath.Join(t.TempDir(), "state-file")
-		if err := os.WriteFile(filePath, []byte("not-a-dir"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, filePath, []byte("not-a-dir"), FilePerm)
 		for _, ro := range []bool{false, true} {
 			if _, err := Open(filePath, WithReadOnly(ro)); err == nil {
 				t.Errorf("Open(regularFile, readOnly=%v) error = nil, want error", ro)
@@ -192,9 +169,7 @@ func TestOpen_InvalidPathsAndCorruptManifest_FailClosed(t *testing.T) {
 	t.Run("manifest_path_is_directory", func(t *testing.T) {
 		stateDir := t.TempDir()
 		manifestDir := filepath.Join(stateDir, ManifestFileName)
-		if err := os.MkdirAll(manifestDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, manifestDir, DirPerm)
 		for _, ro := range []bool{false, true} {
 			if _, err := Open(stateDir, WithReadOnly(ro)); err == nil {
 				t.Errorf("Open(manifestIsDir, readOnly=%v) error = nil, want error", ro)
@@ -270,9 +245,7 @@ func TestOpen_InvalidPathsAndCorruptManifest_FailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
 			manifestPath := filepath.Join(stateDir, ManifestFileName)
-			if err := os.WriteFile(manifestPath, []byte(tc.content), FilePerm); err != nil {
-				t.Fatalf("os.WriteFile(%q) error = %v", manifestPath, err)
-			}
+			mustWriteFile(t, manifestPath, []byte(tc.content), FilePerm)
 			if _, err := Open(stateDir); err == nil {
 				t.Errorf("Open(%q) error = nil, want error for %s", stateDir, tc.name)
 			}
@@ -283,10 +256,7 @@ func TestOpen_InvalidPathsAndCorruptManifest_FailClosed(t *testing.T) {
 
 func TestEnsurePairEpoch_InitializesRoundTripAndIdempotency(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
+	store := openTestStore(t, stateDir)
 
 	pair, err := store.EnsurePairEpoch(0)
 	if err != nil {
@@ -341,11 +311,7 @@ func TestEnsurePairEpoch_InitializesRoundTripAndIdempotency(t *testing.T) {
 	}
 
 	// Reopen read-only and verify exact persisted round-trip.
-	reopened, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("reopen read-only error = %v", err)
-	}
-	defer func() { _ = reopened.Close() }()
+	reopened := openTestStore(t, stateDir, WithReadOnly(true))
 
 	if diff := cmp.Diff(firstManifest, reopened.Manifest()); diff != "" {
 		t.Errorf("reopened Manifest() mismatch (-want +got):\n%s", diff)
@@ -353,38 +319,16 @@ func TestEnsurePairEpoch_InitializesRoundTripAndIdempotency(t *testing.T) {
 
 	t.Run("posix_permissions", func(t *testing.T) {
 		requirePOSIXPerms(t)
-		for _, dir := range []string{
-			stateDir,
-			filepath.Join(stateDir, "pairs"),
-			filepath.Join(stateDir, "pairs", "pair0"),
-			filepath.Join(stateDir, "pairs", "pair0", "epochs"),
-			epochDir,
-		} {
-			info, err := os.Stat(dir)
-			if err != nil {
-				t.Fatalf("os.Stat(%q) error = %v", dir, err)
-			}
-			if got := info.Mode().Perm(); got != DirPerm {
-				t.Errorf("dir %q mode = %#o, want %#o", dir, got, DirPerm)
-			}
+		for _, dir := range epochHierarchyDirs(stateDir, 0, 1) {
+			assertPOSIXPerm(t, dir, DirPerm)
 		}
-		manifestInfo, err := os.Stat(filepath.Join(stateDir, ManifestFileName))
-		if err != nil {
-			t.Fatalf("os.Stat(manifest.json) error = %v", err)
-		}
-		if got := manifestInfo.Mode().Perm(); got != FilePerm {
-			t.Errorf("manifest.json mode = %#o, want %#o", got, FilePerm)
-		}
+		assertPOSIXPerm(t, filepath.Join(stateDir, ManifestFileName), FilePerm)
 	})
 }
 
 func TestRecordStep_LazyInitTimestampsAndValidation(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	if err := store.RecordStep(1, "backfill", StepRecord{State: StepInProgress}); err != nil {
 		t.Fatalf("RecordStep(in_progress) error = %v", err)
@@ -403,7 +347,7 @@ func TestRecordStep_LazyInitTimestampsAndValidation(t *testing.T) {
 	// Non-UTC timestamp is normalized to UTC, and CompletedAt defaults to UpdatedAt on terminal states.
 	est := time.FixedZone("EST", -5*3600)
 	customTime := time.Date(2026, 6, 15, 10, 30, 0, 0, est)
-	err = store.RecordStep(1, "backfill", StepRecord{
+	err := store.RecordStep(1, "backfill", StepRecord{
 		State:       StepCompletedWithFailures,
 		UpdatedAt:   customTime,
 		FailedCount: 3,
@@ -453,36 +397,24 @@ func TestRecordStep_LazyInitTimestampsAndValidation(t *testing.T) {
 
 func TestAdvanceEpoch_PreservesHistoryAndSkipsCrashOrphans(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
-	if _, err := store.EnsurePairEpoch(0); err != nil {
-		t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-	}
+	mustEnsurePairEpoch(t, store, 0)
 	if err := store.RecordStep(0, "backfill", StepRecord{State: StepCompleted}); err != nil {
 		t.Fatalf("RecordStep error = %v", err)
 	}
 
 	e1Sentinel := filepath.Join(stateDir, "pairs", "pair0", "epochs", "e0001", "dlq-backfill-g0001.jsonl")
 	sentinelPayload := []byte(`{"id":"doc1"}` + "\n")
-	if err := os.WriteFile(e1Sentinel, sentinelPayload, FilePerm); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", e1Sentinel, err)
-	}
+	mustWriteFile(t, e1Sentinel, sentinelPayload, FilePerm)
 
 	// Simulate crash-orphan epoch dirs and ignored non-epoch entries in epochs/.
 	epochsRoot := filepath.Join(stateDir, "pairs", "pair0", "epochs")
 	for _, orphanDir := range []string{"e0002", "e0004", "tmp", "e0000", "e2", "e0003.bak"} {
-		if err := os.MkdirAll(filepath.Join(epochsRoot, orphanDir), DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", orphanDir, err)
-		}
+		mustMkdirAll(t, filepath.Join(epochsRoot, orphanDir), DirPerm)
 	}
 	// Regular file named e0009 must be ignored when computing maxOnDiskEpochDir.
-	if err := os.WriteFile(filepath.Join(epochsRoot, "e0009"), []byte("not-a-dir"), FilePerm); err != nil {
-		t.Fatalf("os.WriteFile(e0009) error = %v", err)
-	}
+	mustWriteFile(t, filepath.Join(epochsRoot, "e0009"), []byte("not-a-dir"), FilePerm)
 
 	advanced, err := store.AdvanceEpoch(0)
 	if err != nil {
@@ -507,9 +439,9 @@ func TestAdvanceEpoch_PreservesHistoryAndSkipsCrashOrphans(t *testing.T) {
 		t.Fatalf("expected epoch dir %q to exist: err=%v", e5Dir, err)
 	}
 
-	gotSentinel, err := os.ReadFile(e1Sentinel)
-	if err != nil || string(gotSentinel) != string(sentinelPayload) {
-		t.Errorf("prior epoch artifact altered: content=%q err=%v", gotSentinel, err)
+	gotSentinel := mustReadFile(t, e1Sentinel)
+	if string(gotSentinel) != string(sentinelPayload) {
+		t.Errorf("prior epoch artifact altered: content=%q, want %q", gotSentinel, sentinelPayload)
 	}
 	for _, preserved := range []string{"e0002", "e0004", "e0009"} {
 		if _, err := os.Stat(filepath.Join(epochsRoot, preserved)); err != nil {
@@ -520,11 +452,7 @@ func TestAdvanceEpoch_PreservesHistoryAndSkipsCrashOrphans(t *testing.T) {
 
 func TestEpochDirAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	gotEpochDir, err := store.EpochDir(0, 1)
 	if err != nil {
@@ -554,14 +482,10 @@ func TestEpochDirAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 		t.Errorf("DLQPath(0, cdc) = %q, want %q", gotCDCDLQ, wantCDCDLQ)
 	}
 
-	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
-		t.Fatalf("EpochDir/DLQPath created %q on disk: err=%v", stateDir, err)
-	}
+	assertNotExist(t, stateDir)
 
 	// Initializing epoch 1 then advancing epoch updates DLQPath to e0002.
-	if _, err := store.EnsurePairEpoch(0); err != nil {
-		t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-	}
+	mustEnsurePairEpoch(t, store, 0)
 	if _, err := store.AdvanceEpoch(0); err != nil {
 		t.Fatalf("AdvanceEpoch(0) error = %v", err)
 	}
@@ -594,11 +518,7 @@ func TestEpochDirAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 	t.Run("read_only_store", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "ro-state")
-		store, err := Open(stateDir, WithReadOnly(true))
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir, WithReadOnly(true))
 
 		if _, err := store.EnsurePairEpoch(0); !errors.Is(err, ErrReadOnly) {
 			t.Errorf("EnsurePairEpoch error = %v, want ErrReadOnly", err)
@@ -619,9 +539,7 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 		if _, err := store.AdvanceEpoch(-1); !errors.Is(err, ErrReadOnly) {
 			t.Errorf("AdvanceEpoch(-1) on read-only store error = %v, want ErrReadOnly", err)
 		}
-		if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
-			t.Errorf("read-only store created %q on disk: err=%v", stateDir, err)
-		}
+		assertNotExist(t, stateDir)
 	})
 
 	t.Run("closed_store_and_precedence", func(t *testing.T) {
@@ -710,15 +628,9 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 	t.Run("ensure_pair_epoch_rollback", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		if err := os.MkdirAll(filepath.Join(stateDir, ManifestFileName), DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(manifest.json) error = %v", err)
-		}
+		mustMkdirAll(t, filepath.Join(stateDir, ManifestFileName), DirPerm)
 
 		if _, err := store.EnsurePairEpoch(0); err == nil {
 			t.Fatalf("EnsurePairEpoch(0) error = nil, want error when manifest.json is blocked by directory")
@@ -734,24 +646,16 @@ func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 
 	t.Run("record_step_rollback", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-		}
+		mustEnsurePairEpoch(t, store, 0)
 		before := store.Manifest()
 
 		manifestPath := filepath.Join(stateDir, ManifestFileName)
 		if err := os.Remove(manifestPath); err != nil {
 			t.Fatalf("os.Remove(manifest.json) error = %v", err)
 		}
-		if err := os.MkdirAll(manifestPath, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(manifest.json) error = %v", err)
-		}
+		mustMkdirAll(t, manifestPath, DirPerm)
 
 		if err := store.RecordStep(0, "backfill", StepRecord{State: StepInProgress}); err == nil {
 			t.Fatalf("RecordStep error = nil, want error when manifest.json is blocked by directory")
@@ -764,15 +668,9 @@ func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 
 	t.Run("advance_epoch_rollback", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-		}
+		mustEnsurePairEpoch(t, store, 0)
 		if err := store.RecordStep(0, "backfill", StepRecord{State: StepCompleted}); err != nil {
 			t.Fatalf("RecordStep error = %v", err)
 		}
@@ -782,9 +680,7 @@ func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 		if err := os.Remove(manifestPath); err != nil {
 			t.Fatalf("os.Remove(manifest.json) error = %v", err)
 		}
-		if err := os.MkdirAll(manifestPath, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(manifest.json) error = %v", err)
-		}
+		mustMkdirAll(t, manifestPath, DirPerm)
 
 		if _, err := store.AdvanceEpoch(0); err == nil {
 			t.Fatalf("AdvanceEpoch error = nil, want error when manifest.json is blocked by directory")
@@ -798,11 +694,7 @@ func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 
 func TestDeepCopyIsolation(t *testing.T) {
 	stateDir := t.TempDir()
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	if err := store.RecordStep(0, "backfill", StepRecord{State: StepCompleted}); err != nil {
 		t.Fatalf("RecordStep error = %v", err)
@@ -848,10 +740,7 @@ func TestDeepCopyIsolation(t *testing.T) {
 
 func TestStateStore_ConcurrentAccess(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "concurrent-state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open error = %v", err)
-	}
+	store := openTestStore(t, stateDir)
 
 	const pairCount = 4
 	start := make(chan struct{})
@@ -915,11 +804,7 @@ func TestStateStore_ConcurrentAccess(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	reopened, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("reopen read-only error = %v", err)
-	}
-	defer func() { _ = reopened.Close() }()
+	reopened := openTestStore(t, stateDir, WithReadOnly(true))
 
 	if diff := cmp.Diff(finalManifest, reopened.Manifest()); diff != "" {
 		t.Errorf("persisted manifest mismatch after concurrent writes (-memory +disk):\n%s", diff)
@@ -942,29 +827,17 @@ func TestStateStore_ConcurrentAccess(t *testing.T) {
 
 func TestDLQPath_UsesManifestActiveEpochAndDistinctGenerations(t *testing.T) {
 	stateDir := t.TempDir()
-	manifestJSON := `{
-  "schemaVersion": 1,
-  "pairs": {
-    "pair0": {
-      "activeEpoch": 3,
-      "activeCheckpointGen": 4,
-      "activeBackfillPlanGen": 1,
-      "activeBackfillProgressGen": 1,
-      "activeBackfillDLQGen": 2,
-      "activeCDCDLQGen": 5,
-      "epochResetCount": 2
-    }
-  }
-}`
-	if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-		t.Fatalf("os.WriteFile(manifest.json) error = %v", err)
-	}
+	seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+		pm.ActiveEpoch = 3
+		pm.ActiveCheckpointGen = 4
+		pm.ActiveBackfillPlanGen = 1
+		pm.ActiveBackfillProgressGen = 1
+		pm.ActiveBackfillDLQGen = 2
+		pm.ActiveCDCDLQGen = 5
+		pm.EpochResetCount = 2
+	})
 
-	store, err := Open(stateDir, WithReadOnly(true))
-	if err != nil {
-		t.Fatalf("Open(%q, WithReadOnly(true)) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir, WithReadOnly(true))
 
 	gotBackfill, err := store.DLQPath(0, DLQPhaseBackfill)
 	if err != nil {
@@ -984,28 +857,19 @@ func TestDLQPath_UsesManifestActiveEpochAndDistinctGenerations(t *testing.T) {
 		t.Errorf("DLQPath(0, cdc) = %q, want %q", gotCDC, wantCDC)
 	}
 
-	if _, err := os.Stat(filepath.Join(stateDir, "pairs")); !os.IsNotExist(err) {
-		t.Errorf("read-only DLQPath created pairs directory: err=%v", err)
-	}
+	assertNotExist(t, filepath.Join(stateDir, "pairs"))
 }
 
 func TestEnsurePairEpoch_RecreatesDeletedEpochDirWithoutRewritingManifest(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
-	store, err := Open(stateDir)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", stateDir, err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t, stateDir)
 
 	if _, err := store.EnsurePairEpoch(0); err != nil {
 		t.Fatalf("first EnsurePairEpoch(0) error = %v", err)
 	}
 
 	manifestPath := filepath.Join(stateDir, ManifestFileName)
-	beforeBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("os.ReadFile(manifest.json) error = %v", err)
-	}
+	beforeBytes := mustReadFile(t, manifestPath)
 	pastTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := os.Chtimes(manifestPath, pastTime, pastTime); err != nil {
 		t.Fatalf("os.Chtimes(manifest.json) error = %v", err)
@@ -1024,9 +888,7 @@ func TestEnsurePairEpoch_RecreatesDeletedEpochDirWithoutRewritingManifest(t *tes
 	if err != nil || !info.IsDir() {
 		t.Fatalf("expected recreated epoch dir %q: info=%v err=%v", epochDir, info, err)
 	}
-	if enforcePOSIXPerms && info.Mode().Perm() != DirPerm {
-		t.Errorf("recreated epoch dir mode = %#o, want %#o", info.Mode().Perm(), DirPerm)
-	}
+	assertPOSIXPerm(t, epochDir, DirPerm)
 
 	afterInfo, err := os.Stat(manifestPath)
 	if err != nil {
@@ -1035,10 +897,7 @@ func TestEnsurePairEpoch_RecreatesDeletedEpochDirWithoutRewritingManifest(t *tes
 	if !afterInfo.ModTime().Equal(pastTime) {
 		t.Errorf("manifest.json ModTime = %v, want %v (must not be rewritten)", afterInfo.ModTime(), pastTime)
 	}
-	afterBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("os.ReadFile(manifest.json) error = %v", err)
-	}
+	afterBytes := mustReadFile(t, manifestPath)
 	if string(afterBytes) != string(beforeBytes) {
 		t.Errorf("manifest.json content changed after idempotent EnsurePairEpoch")
 	}
@@ -1047,162 +906,96 @@ func TestEnsurePairEpoch_RecreatesDeletedEpochDirWithoutRewritingManifest(t *tes
 func TestDirHierarchyTightening_POSIX(t *testing.T) {
 	requirePOSIXPerms(t)
 
-	chmodAll := func(t *testing.T, mode os.FileMode, dirs ...string) {
-		t.Helper()
-		for _, dir := range dirs {
-			if err := os.Chmod(dir, mode); err != nil {
-				t.Fatalf("os.Chmod(%q, %#o) error = %v", dir, mode, err)
+	cases := []struct {
+		name      string
+		wantEpoch int
+		setup     func(t *testing.T, parent, stateDir string) *StateStore
+		act       func(t *testing.T, store *StateStore)
+	}{
+		{
+			name:      "ensure_pair_epoch_new_pair",
+			wantEpoch: 1,
+			setup: func(t *testing.T, parent, stateDir string) *StateStore {
+				dirs := epochHierarchyDirs(stateDir, 0, 1)
+				mustMkdirAll(t, dirs[len(dirs)-1], 0o755)
+				mustChmod(t, 0o755, append([]string{parent}, dirs...)...)
+				return openTestStore(t, stateDir)
+			},
+			act: func(t *testing.T, store *StateStore) {
+				mustEnsurePairEpoch(t, store, 0)
+			},
+		},
+		{
+			name:      "ensure_pair_epoch_existing_pair",
+			wantEpoch: 1,
+			setup: func(t *testing.T, parent, stateDir string) *StateStore {
+				mustMkdirAll(t, parent, 0o755)
+				store := openTestStore(t, stateDir)
+				mustEnsurePairEpoch(t, store, 0)
+				mustChmod(t, 0o755, append([]string{parent}, epochHierarchyDirs(stateDir, 0, 1)...)...)
+				return store
+			},
+			act: func(t *testing.T, store *StateStore) {
+				mustEnsurePairEpoch(t, store, 0)
+			},
+		},
+		{
+			name:      "record_step_new_pair",
+			wantEpoch: 1,
+			setup: func(t *testing.T, parent, stateDir string) *StateStore {
+				dirs := epochHierarchyDirs(stateDir, 0, 1)
+				mustMkdirAll(t, dirs[len(dirs)-1], 0o755)
+				mustChmod(t, 0o755, append([]string{parent}, dirs...)...)
+				return openTestStore(t, stateDir)
+			},
+			act: func(t *testing.T, store *StateStore) {
+				if err := store.RecordStep(0, "backfill", StepRecord{State: StepInProgress}); err != nil {
+					t.Fatalf("RecordStep(0) error = %v", err)
+				}
+			},
+		},
+		{
+			name:      "advance_epoch",
+			wantEpoch: 2,
+			setup: func(t *testing.T, parent, stateDir string) *StateStore {
+				mustMkdirAll(t, parent, 0o755)
+				store := openTestStore(t, stateDir)
+				mustEnsurePairEpoch(t, store, 0)
+				dirs := epochHierarchyDirs(stateDir, 0, 1)
+				mustChmod(t, 0o755, append([]string{parent}, dirs[:len(dirs)-1]...)...)
+				return store
+			},
+			act: func(t *testing.T, store *StateStore) {
+				if _, err := store.AdvanceEpoch(0); err != nil {
+					t.Fatalf("AdvanceEpoch(0) error = %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "parent")
+			stateDir := filepath.Join(parent, "state")
+
+			store := tc.setup(t, parent, stateDir)
+			tc.act(t, store)
+
+			assertPOSIXPerm(t, parent, 0o755)
+			for _, dir := range epochHierarchyDirs(stateDir, 0, tc.wantEpoch) {
+				assertPOSIXPerm(t, dir, DirPerm)
 			}
-		}
+		})
 	}
-
-	assertPerm := func(t *testing.T, dir string, want os.FileMode) {
-		t.Helper()
-		info, err := os.Stat(dir)
-		if err != nil {
-			t.Fatalf("os.Stat(%q) error = %v", dir, err)
-		}
-		if got := info.Mode().Perm(); got != want {
-			t.Errorf("dir %q mode = %#o, want %#o", dir, got, want)
-		}
-	}
-
-	t.Run("ensure_pair_epoch_new_pair", func(t *testing.T) {
-		parent := filepath.Join(t.TempDir(), "parent")
-		stateDir := filepath.Join(parent, "state")
-		pairsDir := filepath.Join(stateDir, "pairs")
-		pairDir := filepath.Join(pairsDir, "pair0")
-		epochsDir := filepath.Join(pairDir, "epochs")
-		epochDir := filepath.Join(epochsDir, "e0001")
-
-		if err := os.MkdirAll(epochDir, 0o755); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", epochDir, err)
-		}
-		chmodAll(t, 0o755, parent, stateDir, pairsDir, pairDir, epochsDir, epochDir)
-
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
-
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-		}
-
-		assertPerm(t, parent, 0o755)
-		for _, dir := range []string{stateDir, pairsDir, pairDir, epochsDir, epochDir} {
-			assertPerm(t, dir, DirPerm)
-		}
-	})
-
-	t.Run("ensure_pair_epoch_existing_pair", func(t *testing.T) {
-		parent := filepath.Join(t.TempDir(), "parent")
-		stateDir := filepath.Join(parent, "state")
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", parent, err)
-		}
-
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
-
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("first EnsurePairEpoch(0) error = %v", err)
-		}
-
-		pairsDir := filepath.Join(stateDir, "pairs")
-		pairDir := filepath.Join(pairsDir, "pair0")
-		epochsDir := filepath.Join(pairDir, "epochs")
-		epochDir := filepath.Join(epochsDir, "e0001")
-		chmodAll(t, 0o755, parent, stateDir, pairsDir, pairDir, epochsDir, epochDir)
-
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("second EnsurePairEpoch(0) error = %v", err)
-		}
-
-		assertPerm(t, parent, 0o755)
-		for _, dir := range []string{stateDir, pairsDir, pairDir, epochsDir, epochDir} {
-			assertPerm(t, dir, DirPerm)
-		}
-	})
-
-	t.Run("record_step_new_pair", func(t *testing.T) {
-		parent := filepath.Join(t.TempDir(), "parent")
-		stateDir := filepath.Join(parent, "state")
-		pairsDir := filepath.Join(stateDir, "pairs")
-		pairDir := filepath.Join(pairsDir, "pair0")
-		epochsDir := filepath.Join(pairDir, "epochs")
-		epochDir := filepath.Join(epochsDir, "e0001")
-
-		if err := os.MkdirAll(epochDir, 0o755); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", epochDir, err)
-		}
-		chmodAll(t, 0o755, parent, stateDir, pairsDir, pairDir, epochsDir, epochDir)
-
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
-
-		if err := store.RecordStep(0, "backfill", StepRecord{State: StepInProgress}); err != nil {
-			t.Fatalf("RecordStep(0) error = %v", err)
-		}
-
-		assertPerm(t, parent, 0o755)
-		for _, dir := range []string{stateDir, pairsDir, pairDir, epochsDir, epochDir} {
-			assertPerm(t, dir, DirPerm)
-		}
-	})
-
-	t.Run("advance_epoch", func(t *testing.T) {
-		parent := filepath.Join(t.TempDir(), "parent")
-		stateDir := filepath.Join(parent, "state")
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", parent, err)
-		}
-
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
-
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-		}
-
-		pairsDir := filepath.Join(stateDir, "pairs")
-		pairDir := filepath.Join(pairsDir, "pair0")
-		epochsDir := filepath.Join(pairDir, "epochs")
-		e2Dir := filepath.Join(epochsDir, "e0002")
-		chmodAll(t, 0o755, parent, stateDir, pairsDir, pairDir, epochsDir)
-
-		if _, err := store.AdvanceEpoch(0); err != nil {
-			t.Fatalf("AdvanceEpoch(0) error = %v", err)
-		}
-
-		assertPerm(t, parent, 0o755)
-		for _, dir := range []string{stateDir, pairsDir, pairDir, epochsDir, e2Dir} {
-			assertPerm(t, dir, DirPerm)
-		}
-	})
 }
 
 func TestOpen_SymlinkHandling(t *testing.T) {
 	t.Run("manifest_valid_symlink_fails_closed", func(t *testing.T) {
 		root := t.TempDir()
 		realManifest := filepath.Join(root, "outside-manifest.json")
-		if err := os.WriteFile(realManifest, []byte(`{"schemaVersion":1}`), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile error = %v", err)
-		}
+		mustWriteFile(t, realManifest, []byte(`{"schemaVersion":1}`), FilePerm)
 		stateDir := filepath.Join(root, "state")
-		if err := os.MkdirAll(stateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, stateDir, DirPerm)
 		createTestSymlink(t, realManifest, filepath.Join(stateDir, ManifestFileName))
 
 		for _, ro := range []bool{false, true} {
@@ -1252,9 +1045,7 @@ func TestOpen_SymlinkHandling(t *testing.T) {
 	t.Run("state_dir_valid_symlink_to_dir_succeeds", func(t *testing.T) {
 		root := t.TempDir()
 		realStateDir := filepath.Join(root, "real-state")
-		if err := os.MkdirAll(realStateDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll error = %v", err)
-		}
+		mustMkdirAll(t, realStateDir, DirPerm)
 		stateLink := filepath.Join(root, "state-link")
 		createTestSymlink(t, realStateDir, stateLink)
 
@@ -1286,15 +1077,9 @@ func TestOpen_SymlinkHandling(t *testing.T) {
 func TestAdvanceEpoch_EdgeCases(t *testing.T) {
 	t.Run("consecutive_advances_increment_reset_count", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
-		if _, err := store.EnsurePairEpoch(0); err != nil {
-			t.Fatalf("EnsurePairEpoch(0) error = %v", err)
-		}
+		mustEnsurePairEpoch(t, store, 0)
 
 		first, err := store.AdvanceEpoch(0)
 		if err != nil {
@@ -1315,19 +1100,11 @@ func TestAdvanceEpoch_EdgeCases(t *testing.T) {
 
 	t.Run("epochs_path_is_regular_file_fails_closed", func(t *testing.T) {
 		stateDir := t.TempDir()
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		pairDir := filepath.Join(stateDir, "pairs", "pair0")
-		if err := os.MkdirAll(pairDir, DirPerm); err != nil {
-			t.Fatalf("os.MkdirAll(%q) error = %v", pairDir, err)
-		}
-		if err := os.WriteFile(filepath.Join(pairDir, "epochs"), []byte("not-a-dir"), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(epochs) error = %v", err)
-		}
+		mustMkdirAll(t, pairDir, DirPerm)
+		mustWriteFile(t, filepath.Join(pairDir, "epochs"), []byte("not-a-dir"), FilePerm)
 
 		before := store.Manifest()
 		if _, err := store.AdvanceEpoch(0); err == nil {
@@ -1340,19 +1117,11 @@ func TestAdvanceEpoch_EdgeCases(t *testing.T) {
 
 	t.Run("max_int_epoch_overflow_fails_closed", func(t *testing.T) {
 		stateDir := t.TempDir()
-		manifestJSON := fmt.Sprintf(
-			`{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":%d,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1}}}`,
-			math.MaxInt,
-		)
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(manifest.json) error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.ActiveEpoch = math.MaxInt
+		})
 
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		before := store.Manifest()
 		if _, err := store.AdvanceEpoch(0); err == nil {
@@ -1365,19 +1134,11 @@ func TestAdvanceEpoch_EdgeCases(t *testing.T) {
 
 	t.Run("max_int_reset_count_overflow_fails_closed", func(t *testing.T) {
 		stateDir := t.TempDir()
-		manifestJSON := fmt.Sprintf(
-			`{"schemaVersion":1,"pairs":{"pair0":{"activeEpoch":1,"activeBackfillProgressGen":1,"activeBackfillDLQGen":1,"activeCDCDLQGen":1,"epochResetCount":%d}}}`,
-			math.MaxInt,
-		)
-		if err := os.WriteFile(filepath.Join(stateDir, ManifestFileName), []byte(manifestJSON), FilePerm); err != nil {
-			t.Fatalf("os.WriteFile(manifest.json) error = %v", err)
-		}
+		seedPairManifest(t, stateDir, 0, func(pm *PairManifest) {
+			pm.EpochResetCount = math.MaxInt
+		})
 
-		store, err := Open(stateDir)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", stateDir, err)
-		}
-		defer func() { _ = store.Close() }()
+		store := openTestStore(t, stateDir)
 
 		before := store.Manifest()
 		if _, err := store.AdvanceEpoch(0); err == nil {
