@@ -30,6 +30,246 @@ steps:
       (cd /workspace/firesync && go build -v -o /workspace/.bin/firesync ./cmd/firesync)
       (cd /workspace/firesync/e2e && go test -c -o /workspace/.bin/firesync-e2e.test .)
 
+  # Best-effort cleanup of orphaned ephemeral DBs from canceled/timed-out runs.
+  # Fails closed on invalid env config, but fails open (exit 0 + WARNING) on
+  # transient GCP errors so unrelated PR builds do not flake.
+  - id: "sweep-stale-e2e-dbs"
+    name: "gcr.io/google.com/cloudsdktool/cloud-sdk:latest"
+    timeout: "120s"
+    env:
+      - "E2E_GCP_PROJECT=${PROJECT_ID}"
+      # 2h = 3x the 2400s build timeout so active concurrent PR runs are untouched.
+      - "STALE_DB_MAX_AGE_SECONDS=7200"
+    script: |
+      #!/usr/bin/env python3
+      from datetime import datetime, timezone
+      import json
+      import os
+      import re
+      import subprocess
+      import sys
+      import time
+
+      # Coupled to e2e-<unix_ts>-<4-hex> in test-infra/firestore/firestore.go;
+      # intentionally excludes (default) and any non-E2E databases.
+      E2E_DB_NAME_RE = re.compile(
+          r"projects/[^/]+/databases/(e2e-[0-9]{10,}-[0-9a-f]{4})"
+      )
+      RFC3339_RE = re.compile(
+          r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|z|[+-]\d{2}:\d{2})"
+      )
+      # Keep list + delete wall time strictly under the 120s Cloud Build step timeout.
+      GCLOUD_TIMEOUT_SECONDS = 30
+      SWEEP_DEADLINE_SECONDS = 90
+      MIN_DELETE_BUDGET_SECONDS = 5
+
+
+      # Normalize Z and 7-9 digit nanoseconds to 6-digit microseconds for Python < 3.11 fromisoformat.
+      def parse_rfc3339(value):
+        if not isinstance(value, str):
+          return None
+        match = RFC3339_RE.fullmatch(value.strip())
+        if not match:
+          return None
+        date_part, time_part, frac, tz_part = match.groups()
+        frac6 = ((frac or "") + "000000")[:6]
+        tz = "+00:00" if tz_part in ("Z", "z") else tz_part
+        try:
+          return datetime.fromisoformat(f"{date_part}T{time_part}.{frac6}{tz}")
+        except ValueError:
+          return None
+
+
+      def run_gcloud(args, env, timeout):
+        return subprocess.run(
+            ["gcloud", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+
+      def main():
+        deadline = time.monotonic() + SWEEP_DEADLINE_SECONDS
+
+        project = os.environ.get("E2E_GCP_PROJECT", "").strip()
+        if not project:
+          print("ERROR: E2E_GCP_PROJECT must be set and non-empty.", file=sys.stderr)
+          return 1
+
+        raw_max_age = os.environ.get("STALE_DB_MAX_AGE_SECONDS", "").strip()
+        try:
+          max_age_seconds = int(raw_max_age)
+        except ValueError:
+          max_age_seconds = 0
+        if max_age_seconds <= 0:
+          print(
+              f"ERROR: STALE_DB_MAX_AGE_SECONDS must be a positive integer, got {raw_max_age!r}.",
+              file=sys.stderr,
+          )
+          return 1
+
+        gcloud_env = {**os.environ, "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "1"}
+        try:
+          list_res = run_gcloud(
+              [
+                  "firestore",
+                  "databases",
+                  "list",
+                  f"--project={project}",
+                  "--format=json",
+                  "--quiet",
+              ],
+              gcloud_env,
+              min(GCLOUD_TIMEOUT_SECONDS, max(1, deadline - time.monotonic())),
+          )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+          print(
+              f"WARNING: Failed to list Firestore databases ({exc}); skipping stale DB sweep.",
+              file=sys.stderr,
+          )
+          return 0
+
+        if list_res.returncode != 0:
+          err_detail = (list_res.stderr or "").strip()
+          print(
+              f"WARNING: gcloud firestore databases list exited with {list_res.returncode} "
+              f"({err_detail}); skipping stale DB sweep.",
+              file=sys.stderr,
+          )
+          return 0
+
+        raw_stdout = list_res.stdout.strip()
+        if not raw_stdout:
+          databases = []
+        else:
+          try:
+            databases = json.loads(raw_stdout)
+          except json.JSONDecodeError as exc:
+            print(
+                f"WARNING: Failed to parse Firestore database list JSON ({exc}); skipping stale DB sweep.",
+                file=sys.stderr,
+            )
+            return 0
+
+        if not isinstance(databases, list):
+          print(
+              "WARNING: Unexpected JSON response (expected list) from gcloud firestore databases list; "
+              "skipping stale DB sweep.",
+              file=sys.stderr,
+          )
+          return 0
+
+        now_utc = datetime.now(timezone.utc)
+        swept = 0
+        already_deleted = 0
+        failed = 0
+        deferred = 0
+        skipped = 0
+        deadline_warned = False
+
+        for entry in databases:
+          if not isinstance(entry, dict):
+            skipped += 1
+            continue
+
+          name = entry.get("name")
+          if not isinstance(name, str):
+            skipped += 1
+            continue
+
+          name_match = E2E_DB_NAME_RE.fullmatch(name)
+          if not name_match:
+            skipped += 1
+            continue
+
+          if entry.get("deleteTime"):
+            skipped += 1
+            continue
+
+          db_id = name_match.group(1)
+          raw_create_time = entry.get("createTime")
+          create_time = parse_rfc3339(raw_create_time)
+          if create_time is None:
+            print(
+                f"WARNING: Skipping database {db_id}: missing or unparseable createTime ({raw_create_time!r}).",
+                file=sys.stderr,
+            )
+            skipped += 1
+            continue
+
+          age_seconds = (now_utc - create_time).total_seconds()
+          if age_seconds < max_age_seconds:
+            skipped += 1
+            continue
+
+          remaining = deadline - time.monotonic()
+          if remaining < MIN_DELETE_BUDGET_SECONDS:
+            if not deadline_warned:
+              print(
+                  f"WARNING: Sweep deadline ({SWEEP_DEADLINE_SECONDS}s) reached; "
+                  "deferring remaining stale databases to next run.",
+                  file=sys.stderr,
+              )
+              deadline_warned = True
+            deferred += 1
+            continue
+
+          try:
+            del_res = run_gcloud(
+                [
+                    "firestore",
+                    "databases",
+                    "delete",
+                    f"--database={db_id}",
+                    f"--project={project}",
+                    "--quiet",
+                ],
+                gcloud_env,
+                min(GCLOUD_TIMEOUT_SECONDS, remaining),
+            )
+          except (subprocess.TimeoutExpired, OSError) as exc:
+            print(
+                f"WARNING: Failed to delete stale database {db_id}: {exc}",
+                file=sys.stderr,
+            )
+            failed += 1
+            continue
+
+          if del_res.returncode == 0:
+            print(f"Deleted stale database {db_id} (age={int(age_seconds)}s).")
+            swept += 1
+            continue
+
+          err_detail = (del_res.stderr or "").strip()
+          err_upper = err_detail.upper()
+          if "NOT_FOUND" in err_upper or "NOT FOUND" in err_upper:
+            print(f"Database {db_id} already deleted concurrently; continuing.")
+            already_deleted += 1
+            continue
+
+          print(
+              f"WARNING: Failed to delete stale database {db_id} "
+              f"(exit={del_res.returncode}): {err_detail}",
+              file=sys.stderr,
+          )
+          failed += 1
+
+        if swept + already_deleted + failed + deferred == 0:
+          print("No stale e2e-* Firestore databases found.")
+        else:
+          print(
+              f"Swept {swept} stale e2e-* Firestore database(s) "
+              f"(already_deleted={already_deleted}, failed={failed}, "
+              f"deferred={deferred}, skipped={skipped})."
+          )
+        return 0
+
+
+      if __name__ == "__main__":
+        sys.exit(main())
+
   # Phase 2: Validate single-node replica set migration -> Cloud Firestore.
   - id: "start-mongo-replicaset"
     name: "mirror.gcr.io/library/docker:27-cli"
