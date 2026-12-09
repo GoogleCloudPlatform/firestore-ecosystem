@@ -90,7 +90,9 @@ All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0
 
 ## Security, Licensing & Open-Source Hygiene
 
-- **License Headers**: Include the standard Apache-2.0 copyright header (`Copyright <YYYY> Google LLC`, using the appropriate comment syntax for the file type) on **every** file. Verify that all new or modified files include this header before opening a PR:
+- **License Headers**: Include the standard Apache-2.0 copyright header (`Copyright <YYYY> Google LLC`, using the appropriate comment syntax for the file type) on **every** new or modified file whose format supports comments, excluding Markdown documentation, `LICENSE`, `.github/CODEOWNERS`, dependency manifests/lockfiles (`go.mod`, `go.sum`), generated files, and formats without comment syntax (such as JSON). Verify compliance before opening a PR:
+  - Keep any shebang (for example, `#!/usr/bin/env bash`) on line 1 above the license header in scripts.
+  - In Go files, leave a blank line between the license header and `//go:build` or `package` so `go doc` does not attach the license block as a package comment.
 
   ```text
   Copyright <YYYY> Google LLC
