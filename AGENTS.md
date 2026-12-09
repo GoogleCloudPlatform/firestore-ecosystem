@@ -90,7 +90,7 @@ All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0
 
 ## Security, Licensing & Open-Source Hygiene
 
-- **License Headers**: Include the standard Apache-2.0 copyright header (`Copyright <YYYY> Google LLC`, using `//` for Go or `#` for shell/YAML) on **every** new source, script, and YAML/configuration file—including `.go`, `.sh`, `.yml`, and `.yaml` files under `.github/workflows/`, `.github/ISSUE_TEMPLATE/`, `cloudbuild.yaml`, and Docker Compose files. Verify that all new or modified files include this header before opening a PR:
+- **License Headers**: Include the standard Apache-2.0 copyright header (`Copyright <YYYY> Google LLC`, using the appropriate comment syntax for the file type) on **every** file. Verify that all new or modified files include this header before opening a PR:
 
   ```text
   Copyright <YYYY> Google LLC
