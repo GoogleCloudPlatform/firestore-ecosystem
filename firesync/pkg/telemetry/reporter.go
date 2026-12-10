@@ -23,12 +23,25 @@ import (
 // PairCounters holds point-in-time raw metrics contributed by a single
 // (pairIndex, phase) counter source.
 type PairCounters struct {
-	Backfill      BackfillCounters
-	CDC           CDCCounters
-	DLQCount      int64
+	// Backfill holds cumulative backfill counters from this (pairIndex, phase) source.
+	Backfill BackfillCounters
+
+	// CDC holds cumulative change-stream CDC counters from this (pairIndex, phase) source.
+	CDC CDCCounters
+
+	// DLQCount is the active unresolved DLQ document count from this (pairIndex, phase) source.
+	DLQCount int64
+
+	// DLQByCategory holds active unresolved DLQ document counts by error category
+	// from this (pairIndex, phase) source.
 	DLQByCategory DLQCategoryCounts
-	DLQRetry      *DLQRetryCounters
-	Lag           LagAccumulators
+
+	// DLQRetry holds DLQ retry pass counters from this (pairIndex, phase) source,
+	// or nil when the source does not report a retry pass.
+	DLQRetry *DLQRetryCounters
+
+	// Lag holds cumulative CDC stage latency duration sums from this (pairIndex, phase) source.
+	Lag LagAccumulators
 }
 
 // PairCounterSource produces point-in-time PairCounters on demand.
@@ -444,7 +457,8 @@ func (t *RunTracker) MarkRunning() {
 	t.runState.markRunning()
 }
 
-// SetPhase records the active run-scoped execution phase (or "" to clear it).
+// SetPhase records the active global (run-scoped) execution phase, such as
+// PhasePreflight (or "" to clear it once pair-scoped phases take over).
 // Non-empty valid execution phases also promote ProcessStateInitializing to
 // ProcessStateRunning. Legacy schema_version 1 lifecycle Phase constants are
 // ignored. Calls after FinalizeProcessState are no-ops.
@@ -513,7 +527,8 @@ func (t *RunTracker) ProcessState() ProcessState {
 	return t.runState.effectiveProcessState(false)
 }
 
-// Phase returns the active run-scoped execution phase, or "" when none is active.
+// Phase returns the active global (run-scoped) execution phase, or "" when none
+// is active (including once pair-scoped phases take over).
 func (t *RunTracker) Phase() Phase {
 	if t == nil {
 		return ""
