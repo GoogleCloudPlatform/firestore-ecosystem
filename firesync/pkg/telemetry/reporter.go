@@ -49,12 +49,10 @@ func (f PairCounterFunc) CollectPairCounters() PairCounters {
 	return f()
 }
 
-// Reporter tracks run- and pair-level lifecycle phases and aggregates raw
-// counters across database pairs for Sampler consumption.
+// Reporter tracks the run-level lifecycle phase and aggregates raw counters
+// across database pairs for Sampler consumption.
 type Reporter interface {
-	SetRunPhase(phase Phase)
-	SetPairPhase(pairIndex int, phase Phase)
-	ResetPairPhase(pairIndex int, phase Phase)
+	SetPhase(phase Phase)
 	RegisterPairSource(pairIndex int, phase Phase, source PairCounterSource)
 	ClearPairSources(pairIndex int)
 	MarkDraining()
@@ -68,9 +66,7 @@ type Reporter interface {
 // Value-receiver methods ensure both NoopReporter{} and &NoopReporter{} satisfy Reporter.
 type NoopReporter struct{}
 
-func (NoopReporter) SetRunPhase(Phase)                                {}
-func (NoopReporter) SetPairPhase(int, Phase)                          {}
-func (NoopReporter) ResetPairPhase(int, Phase)                        {}
+func (NoopReporter) SetPhase(Phase)                                   {}
 func (NoopReporter) RegisterPairSource(int, Phase, PairCounterSource) {}
 func (NoopReporter) ClearPairSources(int)                             {}
 func (NoopReporter) MarkDraining()                                    {}
@@ -96,14 +92,13 @@ type pairSourceEntry struct {
 // Both *RunTracker returned by NewRunTracker and zero-value &RunTracker{} are ready to use.
 // Calling methods on a nil *RunTracker is safe.
 type RunTracker struct {
-	mu         sync.Mutex
-	phase      Phase
-	draining   bool
-	hadError   bool
-	finalized  bool
-	pairCount  int
-	pairPhases map[int]Phase
-	sources    map[pairSourceKey]PairCounterSource
+	mu        sync.Mutex
+	phase     Phase
+	draining  bool
+	hadError  bool
+	finalized bool
+	pairCount int
+	sources   map[pairSourceKey]PairCounterSource
 }
 
 var (
@@ -112,21 +107,16 @@ var (
 	_ Reporter          = (*RunTracker)(nil)
 )
 
-// NewRunTracker initializes a RunTracker seeded with pairCount pairs in PhaseStarting.
+// NewRunTracker initializes a RunTracker configured for pairCount pairs in PhaseStarting.
 // Negative pairCount values are clamped to 0.
 func NewRunTracker(pairCount int) *RunTracker {
 	if pairCount < 0 {
 		pairCount = 0
 	}
-	pairPhases := make(map[int]Phase, pairCount)
-	for i := range pairCount {
-		pairPhases[i] = PhaseStarting
-	}
 	return &RunTracker{
-		phase:      PhaseStarting,
-		pairCount:  pairCount,
-		pairPhases: pairPhases,
-		sources:    make(map[pairSourceKey]PairCounterSource),
+		phase:     PhaseStarting,
+		pairCount: pairCount,
+		sources:   make(map[pairSourceKey]PairCounterSource),
 	}
 }
 
@@ -134,41 +124,9 @@ func (t *RunTracker) ensureInitLocked() {
 	if t.phase == "" {
 		t.phase = PhaseStarting
 	}
-	if t.pairPhases == nil {
-		t.pairPhases = make(map[int]Phase)
-	}
 	if t.sources == nil {
 		t.sources = make(map[pairSourceKey]PairCounterSource)
 	}
-}
-
-func livePhaseRank(phase Phase) (int, bool) {
-	switch phase {
-	case PhaseStarting:
-		return 0, true
-	case PhasePreflight:
-		return 1, true
-	case PhaseCaptureResumeToken:
-		return 2, true
-	case PhaseBackfill:
-		return 3, true
-	case PhaseRetryDLQ:
-		return 4, true
-	case PhaseStreamingCDC:
-		return 5, true
-	default:
-		return 0, false
-	}
-}
-
-func pairPhaseRank(phase Phase) (int, bool) {
-	if rank, ok := livePhaseRank(phase); ok {
-		return rank, true
-	}
-	if phase == PhaseDone {
-		return 6, true
-	}
-	return 0, false
 }
 
 func resolveTerminalPhase(hadError bool, candidate Phase) Phase {
@@ -181,36 +139,17 @@ func resolveTerminalPhase(hadError bool, candidate Phase) Phase {
 	return PhaseDone
 }
 
-// SetRunPhase advances the run-level live phase monotonically forward.
-// Overlay, terminal, empty, and unknown phases are ignored.
-func (t *RunTracker) SetRunPhase(phase Phase) {
-	if t == nil {
+// SetPhase records the current live operational phase of the run, allowing both
+// forward progression and backward transitions (such as recovery epoch rollovers).
+// Empty, overlay (DRAINING), and terminal (DONE, INTERRUPTED, FAILED) phases are
+// ignored so draining, failure, and terminal locking remain owned exclusively by
+// MarkDraining, RecordFailure, and FinalizePhase. Calls after FinalizePhase are no-ops.
+func (t *RunTracker) SetPhase(phase Phase) {
+	if t == nil || phase == "" {
 		return
 	}
-	nextRank, ok := livePhaseRank(phase)
-	if !ok {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	curRank, curOK := livePhaseRank(t.phase)
-	if !curOK || nextRank > curRank {
-		t.phase = phase
-	}
-}
-
-// SetPairPhase advances pairIndex's phase monotonically forward and derives
-// the updated run-level live phase without backward flapping.
-func (t *RunTracker) SetPairPhase(pairIndex int, phase Phase) {
-	if t == nil || pairIndex < 0 {
-		return
-	}
-	nextRank, ok := pairPhaseRank(phase)
-	if !ok {
+	switch phase {
+	case PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed:
 		return
 	}
 	t.mu.Lock()
@@ -219,96 +158,7 @@ func (t *RunTracker) SetPairPhase(pairIndex int, phase Phase) {
 	if t.finalized {
 		return
 	}
-	if cur, exists := t.pairPhases[pairIndex]; exists {
-		if curRank, curOK := pairPhaseRank(cur); curOK && nextRank <= curRank {
-			return
-		}
-	}
-	t.pairPhases[pairIndex] = phase
-	t.updateLivePhaseLocked(false, "")
-}
-
-// ResetPairPhase atomically clears all counter sources for pairIndex, sets its
-// phase (allowing regression for recovery epochs), and recomputes the run phase.
-func (t *RunTracker) ResetPairPhase(pairIndex int, phase Phase) {
-	if t == nil || pairIndex < 0 {
-		return
-	}
-	if _, ok := pairPhaseRank(phase); !ok {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	t.clearPairSourcesLocked(pairIndex)
-	t.pairPhases[pairIndex] = phase
-	t.updateLivePhaseLocked(true, phase)
-}
-
-// updateLivePhaseLocked derives t.phase from t.pairPhases: it selects the earliest
-// active work phase among CAPTURE_RESUME_TOKEN, BACKFILL, and RETRY_DLQ, advances
-// to STREAMING_CDC only when no pair remains in pre-work, and updates t.phase
-// monotonically forward unless allowRegress is true for recovery rollovers.
-func (t *RunTracker) updateLivePhaseLocked(allowRegress bool, resetTarget Phase) {
-	if t.finalized {
-		return
-	}
-	if t.phase == "" {
-		t.phase = PhaseStarting
-	}
-
-	var (
-		earliestWork     Phase
-		earliestWorkRank int
-		hasPreWork       bool
-		hasPreflight     bool
-		hasStreaming     bool
-	)
-
-	for _, p := range t.pairPhases {
-		switch p {
-		case PhaseStarting:
-			hasPreWork = true
-		case PhasePreflight:
-			hasPreWork = true
-			hasPreflight = true
-		case PhaseCaptureResumeToken, PhaseBackfill, PhaseRetryDLQ:
-			rank, _ := livePhaseRank(p)
-			if earliestWork == "" || rank < earliestWorkRank {
-				earliestWork = p
-				earliestWorkRank = rank
-			}
-		case PhaseStreamingCDC:
-			hasStreaming = true
-		}
-	}
-
-	var derived Phase
-	switch {
-	case earliestWork != "":
-		derived = earliestWork
-	case hasStreaming && !hasPreWork:
-		derived = PhaseStreamingCDC
-	case allowRegress && (resetTarget == PhaseStarting || resetTarget == PhasePreflight):
-		derived = resetTarget
-	case !allowRegress && hasPreflight:
-		derived = PhasePreflight
-	default:
-		return
-	}
-
-	if allowRegress {
-		t.phase = derived
-		return
-	}
-	curRank, curOK := livePhaseRank(t.phase)
-	derivedRank, derivedOK := livePhaseRank(derived)
-	if derivedOK && (!curOK || derivedRank > curRank) {
-		t.phase = derived
-	}
+	t.phase = phase
 }
 
 // RegisterPairSource registers or replaces the counter source for (pairIndex, phase).
@@ -342,10 +192,6 @@ func (t *RunTracker) ClearPairSources(pairIndex int) {
 	if t.finalized {
 		return
 	}
-	t.clearPairSourcesLocked(pairIndex)
-}
-
-func (t *RunTracker) clearPairSourcesLocked(pairIndex int) {
 	for key := range t.sources {
 		if key.pairIndex == pairIndex {
 			delete(t.sources, key)
@@ -426,10 +272,7 @@ func (t *RunTracker) Phase() Phase {
 }
 
 func (t *RunTracker) distinctPairCountLocked() int {
-	seen := make(map[int]struct{}, len(t.pairPhases)+len(t.sources))
-	for idx := range t.pairPhases {
-		seen[idx] = struct{}{}
-	}
+	seen := make(map[int]struct{}, len(t.sources))
 	for key := range t.sources {
 		seen[key.pairIndex] = struct{}{}
 	}
