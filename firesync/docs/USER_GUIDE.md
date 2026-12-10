@@ -8,7 +8,7 @@ This runbook covers Firestore setup, Compute Engine provisioning, pre-flight che
 | :--- | :--- | :--- | :--- |
 | [1. Prepare Firestore and SCRAM Credentials](#1-prepare-firestore-and-scram-credentials) | Workstation | Create Enterprise MongoDB-compatible DB, create SCRAM user, bind IAM role, copy URI | Ping succeeds in mongosh after IAM propagation |
 | [2. Provision the Migration VM](#2-provision-the-migration-vm) | Workstation | Create Compute Engine VM, allowlist VM IP on source MongoDB, SSH in | SSH connected and source reachable on port 27017 |
-| [3. Build FireSync and Create Configuration](#3-build-firesync-and-create-configuration) | Migration VM | Install Go 1.25+ and tools, build `./firesync`, save `mongodb_replication_config.json` with 0600 permissions | Binary built, config valid and owner-readable only |
+| [3. Build FireSync and Create Configuration](#3-build-firesync-and-create-configuration) | Migration VM | Install Go 1.26+ and tools, build `./firesync`, save `mongodb_replication_config.json` with 0600 permissions | Binary built, config valid and owner-readable only |
 | [4. Run Pre-Flight Checks](#4-run-pre-flight-checks) | Migration VM + Workstation | Dry-run backfill and CDC sizing, check source oplog window | Connectivity OK, read rate >= 4x change rate, oplog exceeds backfill time |
 | [5.1 Capture the CDC Resume Token](#51-capture-the-cdc-resume-token) | Migration VM | Clear stale state files for a new migration, run `-mode=capture-resume-token` | Exit code 0 and resume token saved |
 | [5.2 Run the Backfill](#52-run-the-backfill) | Migration VM | Run `-mode=backfill-only` inside tmux | Exit code 0 and zero DLQ failures (otherwise run Step 5.3) |
@@ -116,7 +116,7 @@ gcloud compute ssh "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE"
 
 ## 3. Build FireSync and Create Configuration
 
-Run these commands on the **Migration VM** to install git, tmux, jq, and Go 1.27.4. FireSync requires Go 1.25+, which is newer than Ubuntu's package. After building `./firesync` and starting tmux, detach with Ctrl+B then D or reattach with `tmux attach -t firesync`:
+Run these commands on the **Migration VM** to install git, tmux, jq, and Go 1.27.4. FireSync requires Go 1.26+, which is newer than Ubuntu's package. After building `./firesync` and starting tmux, detach with Ctrl+B then D or reattach with `tmux attach -t firesync`:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git tmux jq
