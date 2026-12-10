@@ -1,6 +1,6 @@
 # FireSync End-to-End Migration Runbook
 
-This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firestore-ecosystem/firesync` so state files stay in one place.
+This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firesync-${FIRESYNC_VERSION}/firesync` (set in Step 3) so state files stay in one place.
 
 ## Order of Execution
 
@@ -116,22 +116,27 @@ gcloud compute ssh "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE"
 
 ## 3. Build FireSync and Create Configuration
 
-Run these commands on the **Migration VM** to install git, tmux, jq, and Go 1.27.4. FireSync requires Go 1.26+, which is newer than Ubuntu's package. After building `./firesync` and starting tmux, detach with Ctrl+B then D or reattach with `tmux attach -t firesync`:
+Run these commands on the **Migration VM** to install curl, tmux, jq, and Go 1.27.4, then download, verify, and build the pinned FireSync source release. FireSync requires Go 1.26+, which is newer than Ubuntu's package. After building `./firesync` and starting tmux, detach with Ctrl+B then D or reattach with `tmux attach -t firesync`:
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git tmux jq
+sudo apt-get update && sudo apt-get install -y curl tmux jq
 GO_VERSION=1.27.4
 curl -LO "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
 sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf "go${GO_VERSION}.linux-amd64.tar.gz"
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.profile && source ~/.profile
-git clone https://github.com/GoogleCloudPlatform/firestore-ecosystem.git
-cd firestore-ecosystem/firesync && go build -o firesync ./cmd/firesync
+# Check https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases for newer releases.
+export FIRESYNC_VERSION="2026.12.10.00"
+curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-src.tar.gz"
+curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt"
+sha256sum --ignore-missing -c "firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt" && \
+  tar -xzf "firesync-${FIRESYNC_VERSION}-src.tar.gz"
+cd "firesync-${FIRESYNC_VERSION}/firesync" && go build -o firesync ./cmd/firesync
 tmux new -s firesync
 ```
 
 ### Production Configuration Template
 
-Inside `~/firestore-ecosystem/firesync`, restrict permissions on `mongodb_replication_config.json` before adding credentials so the checked-out template is owner-readable only:
+Inside `~/firesync-${FIRESYNC_VERSION}/firesync`, restrict permissions on `mongodb_replication_config.json` before adding credentials so the extracted template is owner-readable only:
 
 ```bash
 chmod 600 mongodb_replication_config.json
@@ -213,7 +218,7 @@ Then populate `mongodb_replication_config.json` using this template. Replace onl
 
 ## 4. Run Pre-Flight Checks
 
-Dry runs connect to both source and target, read only from source, and write no documents or local state files. Dry-run mode is not supported for `-mode=retry-dlq`. On the **Migration VM** inside tmux, run both checks from `~/firestore-ecosystem/firesync`:
+Dry runs connect to both source and target, read only from source, and write no documents or local state files. Dry-run mode is not supported for `-mode=retry-dlq`. On the **Migration VM** inside tmux, run both checks from `~/firesync-${FIRESYNC_VERSION}/firesync`:
 
 ```bash
 # 1. Verify connectivity, compatibility checklist, and backfill partition plan
@@ -235,7 +240,7 @@ mongosh "$SOURCE_URI" --quiet --eval 'const e = db.getSiblingDB("<SOURCE_DATABAS
 
 ## 5. Run the Migration
 
-Run every command in this section on the **Migration VM** from `~/firestore-ecosystem/firesync`. See [State Files](ARCHITECTURE.md#state-files) for details. Before a brand-new migration only, remove leftover state files, and never run this command once a migration starts:
+Run every command in this section on the **Migration VM** from `~/firesync-${FIRESYNC_VERSION}/firesync`. See [State Files](ARCHITECTURE.md#state-files) for details. Before a brand-new migration only, remove leftover state files, and never run this command once a migration starts:
 
 ```bash
 rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
@@ -375,7 +380,7 @@ Inspect the failure reason in the DLQ file on the **Migration VM**. Because `-mo
 
 ## Recovery and Tuning
 
-- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firestore-ecosystem/firesync` without deleting state files (including `firesync.lock`; the OS releases the lock automatically on exit or crash). Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position.
+- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position.
 - **Expired oplog**: On `ChangeStreamHistoryLost`, CDC stops immediately with exit code 1 rather than skipping changes. Because backfill skips existing documents and does not remove deleted ones, empty the target Firestore collections or switch to a fresh database. Then clear local state files with `rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*` and restart from Step 5.1 through Step 5.4.
 - **Backfill tuning between restarts**: You can adjust backfill parallelism settings between backfill runs. See [Parallel Backfill](CONFIGURATION.md#parallel-backfill-for-large-collections) for options.
 - **CDC partition tuning**: Settle `incrementalStreamPartitions` during Step 4. Changing it between CDC restarts forces replay from the oldest saved partition position, which must still be inside the source oplog window. See [Configuration Reference](CONFIGURATION.md) and [Telemetry & Statistics Guide](README_STATS.md).
