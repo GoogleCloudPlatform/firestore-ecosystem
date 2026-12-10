@@ -58,9 +58,10 @@ func (rt *RateTracker) Record(now time.Time, raw RawCounters) {
 	if rt == nil {
 		return
 	}
-	// Rate windows only read Backfill, CDC, and Lag; dropping DLQRetry prevents
-	// the 65-sample ring from pinning caller-allocated retry counter structs.
+	// Rate windows only read Backfill, CDC, and Lag; dropping DLQRetry and Pairs
+	// prevents the 65-sample ring from pinning caller-allocated structs and slices.
 	raw.DLQRetry = nil
+	raw.Pairs = nil
 	if rt.startedAt.IsZero() {
 		rt.startedAt = now
 	}
