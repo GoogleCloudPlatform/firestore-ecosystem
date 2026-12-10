@@ -455,7 +455,7 @@ func TestIncrementalStatsManagerDLQAndFailureBreakdownNormalization(t *testing.T
 	log := logger.New()
 	sm := NewIncrementalStatsManager(log, 5*time.Minute)
 
-	err1 := fmt.Errorf("connection(5bc95d74-1eb9-46fa-9445-39e5b4514544.us-east4.firestore.goog:443[-27608]) socket was unexpectedly closed: EOF")
+	err1 := fmt.Errorf("connection(00000000-0000-4000-8000-000000000000.us-east4.firestore.goog:443[-27608]) socket was unexpectedly closed: EOF")
 	err2 := fmt.Errorf("connection(other-conn.us-east4.firestore.goog:443[-28000]) socket was unexpectedly closed: EOF")
 	err3 := fmt.Errorf("Document already exists")
 
@@ -491,7 +491,7 @@ func TestIncrementalStatsManagerDLQAndFailureBreakdownReportStatsReset(t *testin
 	log := logger.New()
 	sm := NewIncrementalStatsManager(log, 5*time.Minute)
 
-	err1 := fmt.Errorf("connection(5bc95d74-1eb9-46fa-9445-39e5b4514544.us-east4.firestore.goog:443[-27608]) socket was unexpectedly closed: EOF")
+	err1 := fmt.Errorf("connection(00000000-0000-4000-8000-000000000000.us-east4.firestore.goog:443[-27608]) socket was unexpectedly closed: EOF")
 	sm.IncrementEventsFailed("insert", true, err1)
 
 	// Act: run telemetry report reset

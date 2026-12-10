@@ -45,7 +45,7 @@ A minimal configuration that migrates every collection in one database looks lik
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -58,6 +58,8 @@ A minimal configuration that migrates every collection in one database looks lik
 ```
 
 Everything else is optional. Unknown keys are rejected at startup, so check spelling against the reference.
+
+TLS 1.2+ is required on database connection strings by default (`tls=true`, `ssl=true`, or `mongodb+srv://`). For unencrypted local test instances, set `"allowInsecureTransport": true` in the configuration file or pass `-allow-insecure-transport`.
 
 - **[Configuration Reference](docs/CONFIGURATION.md)**: every option with its default, plus examples for collection mapping, upserts, and index sync.
 - **[Production Configuration Template](docs/USER_GUIDE.md#production-configuration-template)**: a tuned starting point for large migrations.
@@ -85,9 +87,11 @@ A migration is three commands, run in order from the same working directory. Fir
 | `-cdc-start-timestamp=<time>` | With `cdc-only` and no saved starting point: starts from a point in time. Unix seconds or RFC 3339, for example `2026-05-20T21:00:00Z`. |
 | `-dry-run` | With `backfill-only` or `cdc-only`: connects and reads from the source, but writes nothing to the target. See [Dry run](docs/ARCHITECTURE.md#dry-run). |
 | `-config=<path>` | Reads another configuration file. |
+| `-log-level=<level>` | Sets the log verbosity: `debug`, `info` (default), `warn`, or `error`. |
 | `-log-file=<path>` | Also writes the log to a file. |
 | `-telemetry-addr=<host:port>` | Starts the opt-in telemetry HTTP server (`/status` JSON). Loopback-only by default (for example `127.0.0.1:9090` or `127.0.0.1:0`). See [Telemetry](docs/README_STATS.md#3-real-time-queryable-telemetry) and [Configuration](docs/CONFIGURATION.md#telemetry). |
 | `-telemetry-allow-non-loopback` | Allows `-telemetry-addr` to bind non-loopback hosts (such as `0.0.0.0:9090` or `:9090`). See [Configuration](docs/CONFIGURATION.md#telemetry). |
+| `-allow-insecure-transport` | Allows plaintext or weakened-TLS database connection strings (for local/debug use only; never use in production). See [Transport security](docs/CONFIGURATION.md#transport-security-allowinsecuretransport). |
 | `-metrics-file=<path>` | Writes atomic `1s` JSON telemetry status snapshots (plus startup `STARTING` and terminal snapshots) to a file. See [Telemetry](docs/README_STATS.md#3-real-time-queryable-telemetry). |
 
 Run `./firesync -help` for every option.

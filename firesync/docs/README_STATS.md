@@ -103,7 +103,7 @@ This document covers both of FireSync's observability surfaces: periodic structu
 *   **What it measures**: Cumulative sequential retries, duplicate key errors, and structured breakdowns of database execution errors.
 *   **When it is measured**: Recorded upon database commit failures.
 *   **What it implies**: High sequential retries indicate persistent lock contention, deadlocks, or network drops.
-*   **How to solve**: Increase Spanner/Firestore transaction retry timeout limits, optimize write batches to decrease row locking overlap, or review the Dead Letter Queue (DLQ) to examine persistently unprocessable payloads.
+*   **How to solve**: Tune retry backoff settings (`retryConfig.maxRetries`, `retryConfig.baseDelayMs`, `retryConfig.maxDelayMs`), enable batch splitting (`retryConfig.enableBatchSplitting`) or reduce write batch sizes (`incrementalWriteBatchSize`) to lower write contention, or review the Dead Letter Queue (DLQ) to examine persistently unprocessable payloads.
 
 ---
 
@@ -118,7 +118,7 @@ This document covers both of FireSync's observability surfaces: periodic structu
 *   **What it measures**: The cumulative duration that reader threads (or cursor partition loops) spent blocked waiting to push read document batches into worker channel buffers.
 *   **When it is measured**: Stopwatch-timed when writing to the worker channel blocks.
 *   **What it implies**: Severe write-path bottlenecks. Downstream workers are saturated writing to the target database, causing the document read cursor to stall.
-*   **How to solve**: Increase target database write capacity, adjust worker parallelism, or inspect Spanner/Firestore commit queue locks.
+*   **How to solve**: Check target Firestore write throughput and key hotspotting, adjust worker parallelism (`workersPerPartition`, `initialMigrationWorkers`) or write batch sizes (`initialWriteBatchSize`), or enable backfill write ramp-up (`backfillRampUp`).
 
 ### 3. Read Performance
 *   **What it measures**: Performance of document retrieval from the source database:
@@ -128,7 +128,7 @@ This document covers both of FireSync's observability surfaces: periodic structu
 
 ### 4. BulkWrite Latency & Worker QPS
 *   **What it measures**: Target database bulk write commit times (p50, p90, p99, p100) and active worker write QPS distributions.
-*   **What it implies**: Identifies write latency bottlenecks on Spanner/Firestore and worker load distribution/contention.
+*   **What it implies**: Identifies write latency bottlenecks on Firestore and worker load distribution or write contention.
 
 ### 5. Error & DLQ Tracking
 *   **What it measures**: Cumulative duplicate key errors and DLQ'ed document counts.

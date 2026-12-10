@@ -193,28 +193,28 @@ func TestDLQClassify_ErrorClasses(t *testing.T) {
 			err:          errors.New("rpc error: code = Unavailable desc = upstream reset"),
 			wantCategory: DLQCategoryTransient,
 			wantType:     DLQErrorTypeConnection,
-			wantHintSub:  "-dlq-error-category=transient",
+			wantHintSub:  "re-run -mode=retry-dlq.",
 		},
 		{
 			name:         "connection deadline exceeded",
 			err:          fmt.Errorf("bulk insert: %w", context.DeadlineExceeded),
 			wantCategory: DLQCategoryTransient,
 			wantType:     DLQErrorTypeConnection,
-			wantHintSub:  "-dlq-error-category=transient",
+			wantHintSub:  "re-run -mode=retry-dlq.",
 		},
 		{
 			name:         "contention write conflict",
 			err:          errors.New("Too much contention on these documents. Please try again."),
 			wantCategory: DLQCategoryTransient,
 			wantType:     DLQErrorTypeContention,
-			wantHintSub:  "-dlq-error-category=transient",
+			wantHintSub:  "re-run -mode=retry-dlq.",
 		},
 		{
 			name:         "throttling RESOURCE_EXHAUSTED",
 			err:          errors.New("rpc error: code = RESOURCE_EXHAUSTED desc = write quota exceeded"),
 			wantCategory: DLQCategoryTransient,
 			wantType:     DLQErrorTypeContention,
-			wantHintSub:  "RESOURCE_EXHAUSTED",
+			wantHintSub:  "(RESOURCE_EXHAUSTED); re-run -mode=retry-dlq.",
 		},
 		{
 			name:         "unknown unclassified",
@@ -236,6 +236,9 @@ func TestDLQClassify_ErrorClasses(t *testing.T) {
 			}
 			if !strings.Contains(got.Message, tc.wantHintSub) {
 				t.Errorf("Message = %q, want substring %q", got.Message, tc.wantHintSub)
+			}
+			if strings.Contains(got.Message, "-dlq-error-category") {
+				t.Errorf("Message = %q, must not reference nonexistent -dlq-error-category flag", got.Message)
 			}
 		})
 	}
