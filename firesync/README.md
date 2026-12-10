@@ -17,17 +17,22 @@ For a production migration, follow the **[User Guide](docs/USER_GUIDE.md)**.
 
 ## Installation
 
-1. Clone this repository:
+1. Download, verify, and extract the pinned source release archive (check the [Releases](https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases) page for newer `firesync/*` versions):
 
    ```bash
-   git clone https://github.com/GoogleCloudPlatform/firestore-ecosystem.git
-   cd firestore-ecosystem/firesync
+   FIRESYNC_VERSION="2026.12.10.00"
+   curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-src.tar.gz"
+   curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt"
+   sha256sum --ignore-missing -c "firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt" && \
+     tar -xzf "firesync-${FIRESYNC_VERSION}-src.tar.gz"
+   cd "firesync-${FIRESYNC_VERSION}/firesync"
    ```
+
+   On macOS, replace `sha256sum` with `shasum -a 256`.
 
 2. Build the application:
 
    ```bash
-   go mod tidy
    go build -o firesync ./cmd/firesync
    ```
 
