@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	gathercli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/cli"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
@@ -37,21 +38,25 @@ const (
 
 type runDeps struct {
 	shutdownTimeout time.Duration
+	stderr          io.Writer
 	maximizeFDLimit func(*logger.Logger)
 	openLogFile     func(*logger.Logger, string) (*os.File, error)
 	acquireDirLock  func(string) (*migration.DirLock, error)
 	runMigrator     func(ctx context.Context, m *migration.Migrator, cfg *config.Config, opts cliOptions, log *logger.Logger) error
+	runGather       func(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) error
 }
 
 func defaultRunDeps() runDeps {
 	return runDeps{
 		shutdownTimeout: defaultShutdownTimeout,
+		stderr:          os.Stderr,
 		maximizeFDLimit: maximizeOpenFileLimit,
 		openLogFile:     (*logger.Logger).SetOutputFile,
 		acquireDirLock:  migration.AcquireDirLock,
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
 		},
+		runGather: gathercli.Run,
 	}
 }
 
@@ -66,7 +71,7 @@ func main() {
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", programName, err)
-		os.Exit(1)
+		os.Exit(gathercli.ExitCode(err))
 	}
 }
 
@@ -96,6 +101,16 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 	}
 	if deps.runMigrator == nil {
 		deps.runMigrator = defaults.runMigrator
+	}
+	if deps.stderr == nil {
+		deps.stderr = defaults.stderr
+	}
+	if deps.runGather == nil {
+		deps.runGather = defaults.runGather
+	}
+
+	if len(args) > 0 && args[0] == subcommandGather {
+		return deps.runGather(ctx, args[1:], stdout, deps.stderr, getenv)
 	}
 
 	opts, helpRequested, err := parseCLI(args, getenv)

@@ -106,13 +106,16 @@ What to know:
 
 ```text
 firesync/
-├── cmd/firesync/        # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
+├── cmd/firesync/        # CLI entry point (main.go lifecycle & subcommand dispatch, cli.go flags/validation, rlimit*.go)
+├── internal/gather/     # Read-only MongoDB workload collector (anonymize, cli, collector, inspector, mongoclient, scanner, simulate)
+├── legacy/              # Optional legacy gather wrapper modules for MongoDB 3.6-8.0 (mongo36) and 2.6-6.0 (mongo26)
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
+├── pkg/gather/          # Public mongo-capture/1.0 schema and inspection/log-parsing API
 ├── pkg/logger/          # Logging
 ├── pkg/migration/       # Backfill and replication engine (see below)
 ├── pkg/telemetry/       # Opt-in HTTP telemetry (/status) and atomic JSON status file
-├── docs/                # User documentation
+├── docs/                # User documentation (including GATHER.md)
 ├── e2e/                 # End-to-end tests (separate Go module)
 └── sample_config.json   # Example with every top-level option
 ```

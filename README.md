@@ -11,7 +11,7 @@ This repository serves as a central hub for resources related to Google Cloud Fi
 
 ## Migration Tools
 
-* **[FireSync](./firesync)** - A high-throughput data migration suite designed for moving large-scale datasets from MongoDB to Firestore (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Features multi-threaded parallel bulk migration with near-zero downtime, persistent checkpointing, fault-tolerant resumption, and comprehensive error handling.
+* **[FireSync](./firesync)** - A high-throughput data migration suite designed for moving large-scale datasets from MongoDB to Firestore (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Features multi-threaded parallel bulk migration with near-zero downtime, persistent checkpointing, fault-tolerant resumption, comprehensive error handling, and a built-in read-only, zero-PII MongoDB workload telemetry collector (`firesync gather`) supporting MongoDB 2.6 through 9.0+.
 
 ## Contributing
 
