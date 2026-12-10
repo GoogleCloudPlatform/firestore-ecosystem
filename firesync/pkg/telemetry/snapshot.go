@@ -201,24 +201,67 @@ type DLQRetryCounters struct {
 // PairRawCounters holds the point-in-time lifecycle process state, active execution
 // phase, and aggregated raw counters for a single database pair.
 type PairRawCounters struct {
-	PairIndex    int
+	// PairIndex is the zero-based index identifying the database pair within the run.
+	PairIndex int
+
+	// ProcessState is the effective lifecycle state for this pair. While the run
+	// is live and draining, non-finalized, non-failed pairs inherit ProcessStateDraining.
 	ProcessState ProcessState
-	Phase        Phase
-	Counters     PairCounters
+
+	// Phase is the active pair-scoped execution phase. It is preserved on
+	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
+	// diagnostics, and is "" when idle or ProcessStateDone.
+	Phase Phase
+
+	// Counters holds point-in-time raw counters summed across all registered
+	// phase sources for this pair (DLQRetry is nil unless a source reports one).
+	Counters PairCounters
 }
 
 // RawCounters is the point-in-time counter input sampled by RateTracker and Sampler.
 type RawCounters struct {
-	ProcessState  ProcessState
-	Phase         Phase
+	// ProcessState is the effective run-level lifecycle state
+	// (ProcessStateInitializing by default, or "" in zero-value structs and
+	// legacy schema_version 1 pkg/migration snapshots).
+	ProcessState ProcessState
+
+	// Phase is the active global (run-scoped) execution phase, such as
+	// PhasePreflight. Some execution phases can be global (run-scoped) and are
+	// tracked here; Phase is "" once pair-scoped phases (such as
+	// PhaseCaptureResumeToken, PhaseBackfill, PhaseRetryDLQ, and
+	// PhaseStreamingCDC) take over in Pairs[i].Phase, preserved on run-level
+	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
+	// diagnostics, cleared on ProcessStateDone, and still populated by legacy
+	// schema_version 1 pkg/migration snapshots until retired.
+	Phase Phase
+
+	// DatabasePairs is the total number of database pairs tracked in the run.
 	DatabasePairs int
-	DLQCount      int64
+
+	// DLQCount is the active unresolved DLQ document count summed across all pairs.
+	DLQCount int64
+
+	// DLQByCategory holds active unresolved DLQ document counts summed across
+	// all pairs and grouped by error category.
 	DLQByCategory DLQCategoryCounts
-	Backfill      BackfillCounters
-	CDC           CDCCounters
-	DLQRetry      *DLQRetryCounters
-	Lag           LagAccumulators
-	Pairs         []PairRawCounters
+
+	// Backfill holds cumulative backfill counters summed across all pairs.
+	Backfill BackfillCounters
+
+	// CDC holds cumulative change-stream CDC counters summed across all pairs.
+	CDC CDCCounters
+
+	// DLQRetry holds aggregated DLQ retry pass counters across all pairs, or
+	// nil when no pair reports a retry pass.
+	DLQRetry *DLQRetryCounters
+
+	// Lag holds cumulative CDC stage latency duration sums aggregated across all pairs.
+	Lag LagAccumulators
+
+	// Pairs holds per-pair state and aggregated raw counters sorted by PairIndex
+	// ascending, or nil when untracked (zero-pair RunTracker) or produced by
+	// legacy pkg/migration.
+	Pairs []PairRawCounters
 }
 
 // Metadata holds static run-level attributes attached to every Snapshot.
