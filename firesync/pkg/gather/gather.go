@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package gather exposes the neutral, value-free MongoDB inspection,
+// Package gather exposes the neutral, value-free MongoDB inspection, log-parsing,
 // anonymization, and synthetic capture helpers of firesync gather.
 package gather
 
 import (
+	"io"
+
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/anonymize"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/collector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/inspector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/simulate"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/gather/schema"
@@ -124,6 +127,28 @@ func InspectRawDocument(raw bson.Raw) DocInspectionReport {
 // InspectIndexOnDocument extracts neutral per-index entry shape metrics for one document.
 func InspectIndexOnDocument(raw bson.Raw, indexName string, keyFields, keyTypes []string, sparse bool) IndexEntrySample {
 	return inspector.InspectIndexOnDocument(raw, indexName, keyFields, keyTypes, sparse)
+}
+
+// ParseMongoDBLogReader parses MongoDB JSON (4.4+) or plain-text (2.6-4.2) slow-query logs.
+func ParseMongoDBLogReader(r io.Reader, redactor *Redactor) (QueryProfileCapture, error) {
+	return collector.ParseMongoDBLogReader(r, redactor.unwrap())
+}
+
+// ParseMongoDBLogReaderWithCS parses MongoDB logs and returns both query profile metrics and
+// any detected customer Change Stream usage summary.
+func ParseMongoDBLogReaderWithCS(r io.Reader, redactor *Redactor) (QueryProfileCapture, *ChangeStreamUsageCapture, error) {
+	return collector.ParseMongoDBLogReaderWithCS(r, redactor.unwrap())
+}
+
+// ParseMongoDBLogFile parses an offline MongoDB .log or .gz slow-query log file.
+func ParseMongoDBLogFile(path string, redactor *Redactor) (QueryProfileCapture, error) {
+	return collector.ParseMongoDBLogFile(path, redactor.unwrap())
+}
+
+// ParseMongoDBLogFileWithCS parses an offline MongoDB .log or .gz file and returns both
+// query profile metrics and any detected customer Change Stream usage summary.
+func ParseMongoDBLogFileWithCS(path string, redactor *Redactor) (QueryProfileCapture, *ChangeStreamUsageCapture, error) {
+	return collector.ParseMongoDBLogFileWithCS(path, redactor.unwrap())
 }
 
 // BuildSyntheticCapture creates a deterministic synthetic WorkloadCapture for dry-run validation.

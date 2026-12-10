@@ -15,6 +15,8 @@
 package gather_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -82,8 +84,51 @@ func TestPublicFacade_RedactorScrubURIAndInspection(t *testing.T) {
 	}
 }
 
-func TestPublicFacade_SyntheticCapture(t *testing.T) {
+func TestPublicFacade_LogParsingAndSyntheticCapture(t *testing.T) {
 	t.Parallel()
+
+	logLine := `{"t":{"$date":"2026-11-26T12:00:00.000Z"},"c":"COMMAND","msg":"Slow query","attr":{"type":"command","ns":"shop.orders","command":{"find":"orders","filter":{"status":"open"}},"planSummary":"IXSCAN { status: 1 }","keysExamined":5,"docsExamined":5,"nreturned":5,"durationMillis":4}}` + "\n"
+	red := gather.NewRedactor(true, "log-salt")
+
+	qp, err := gather.ParseMongoDBLogReader(strings.NewReader(logLine), red)
+	if err != nil {
+		t.Fatalf("ParseMongoDBLogReader: %v", err)
+	}
+	if qp.TotalSampledOps != 1 || qp.IXScanCount != 1 {
+		t.Errorf("ParseMongoDBLogReader = %+v, want 1 indexed op", qp)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "mongod.log")
+	if err := os.WriteFile(logPath, []byte(logLine), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fileQP, err := gather.ParseMongoDBLogFile(logPath, nil)
+	if err != nil {
+		t.Fatalf("ParseMongoDBLogFile: %v", err)
+	}
+	if fileQP.TotalSampledOps != 1 || fileQP.ReadOpsByColl["shop.orders"] != 1 {
+		t.Errorf("ParseMongoDBLogFile = %+v, want 1 read on shop.orders", fileQP)
+	}
+
+	csLog := logLine + `{"t":{"$date":"2026-11-26T12:00:01.000Z"},"c":"COMMAND","msg":"Slow query","attr":{"ns":"shop.orders","appName":"cdc-worker","command":{"aggregate":"orders","pipeline":[{"$changeStream":{"fullDocument":"updateLookup"}}]}}}` + "\n"
+	_, csUsage, err := gather.ParseMongoDBLogReaderWithCS(strings.NewReader(csLog), red)
+	if err != nil {
+		t.Fatalf("ParseMongoDBLogReaderWithCS: %v", err)
+	}
+	if csUsage == nil || !csUsage.Detected || !csUsage.UsesUpdateLookup {
+		t.Errorf("ParseMongoDBLogReaderWithCS csUsage = %+v, want Detected=true UsesUpdateLookup=true", csUsage)
+	}
+	csLogPath := filepath.Join(t.TempDir(), "cs.log")
+	if err := os.WriteFile(csLogPath, []byte(csLog), 0o600); err != nil {
+		t.Fatalf("WriteFile cs.log: %v", err)
+	}
+	_, fileCS, err := gather.ParseMongoDBLogFileWithCS(csLogPath, nil)
+	if err != nil {
+		t.Fatalf("ParseMongoDBLogFileWithCS: %v", err)
+	}
+	if fileCS == nil || !fileCS.Detected || !fileCS.UsesUpdateLookup {
+		t.Errorf("ParseMongoDBLogFileWithCS csUsage = %+v, want Detected=true UsesUpdateLookup=true", fileCS)
+	}
 
 	sim := gather.BuildSyntheticCapture("1.0.0", 24)
 	if sim.SchemaVersion != schema.CurrentSchemaVersion || len(sim.Collections) == 0 || len(sim.Snapshots) < 2 {
