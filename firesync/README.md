@@ -45,7 +45,7 @@ A minimal configuration that migrates every collection in one database looks lik
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {

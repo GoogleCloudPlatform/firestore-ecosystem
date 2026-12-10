@@ -18,7 +18,7 @@ When `collections` is omitted, FireSync detects every collection in the source d
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -47,7 +47,7 @@ Set `upsertMode` on the target to use upserts for all collections in that databa
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -70,7 +70,7 @@ Set `upsertMode` on the target to use upserts for all collections in that databa
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -99,7 +99,7 @@ Set `upsertMode` on the target to use upserts for all collections in that databa
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -133,7 +133,7 @@ Use this to pre-create indexes before a migration, or to check which indexes the
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
@@ -352,7 +352,7 @@ FireSync validates telemetry settings fail-fast before opening any MongoDB or Fi
   "databasePairs": [
     {
       "source": {
-        "connectionString": "mongodb://localhost:27017/?replicaSet=rs0&tls=true",
+        "connectionString": "mongodb://<mongo-host>:27017/?replicaSet=rs0&tls=true",
         "database": "source_db"
       },
       "target": {
