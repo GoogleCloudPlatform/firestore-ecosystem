@@ -20,7 +20,7 @@ options:
 steps:
   # Phase 1: Run shared test-infra unit tests and pre-compile binaries once.
   - id: "compile-firesync-and-e2e-tests"
-    name: "mirror.gcr.io/library/golang:1.25"
+    name: "mirror.gcr.io/library/golang:1.26"
     timeout: "300s"
     script: |
       #!/usr/bin/env bash
