@@ -39,6 +39,12 @@ const (
 
 	// DefaultShutdownTimeout is substituted whenever RunRequest.ShutdownTimeout is <= 0.
 	DefaultShutdownTimeout = 15 * time.Second
+
+	// pairStepNotStarted marks pairs that have not yet entered their first
+	// non-skipped step. Keeping this sentinel below 0 holds the prior run-scoped
+	// phase until every pair begins active work, preventing backward phase
+	// flapping on staggered starts.
+	pairStepNotStarted = -1
 )
 
 var (
@@ -138,6 +144,15 @@ type runCoordinator struct {
 	runCtx        context.Context
 	cancelRun     context.CancelFunc
 	siblingFailed atomic.Bool
+
+	// phaseMu guards pairStepIdx and lastPhase and is intentionally held across
+	// reporter.SetPhase and reporter.ClearPairSources so concurrent transitions
+	// stay linearized and cannot overwrite each other out of order. Lock order is
+	// strictly phaseMu -> reporter lock, which is deadlock-free because
+	// pkg/telemetry never calls back into internal/pipeline.
+	phaseMu     sync.Mutex
+	pairStepIdx []int           // length == len(pairs); pairStepNotStarted (-1) .. len(plan.pairSteps) (done)
+	lastPhase   telemetry.Phase // last non-empty phase published via reporter.SetPhase
 }
 
 // NewRunner constructs a Runner holding a shallow defensive copy of registry so
@@ -212,23 +227,32 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	defer stopDrainWait()
 
-	if interrupted, err := r.executeRunSteps(ctx, plan.runSteps, baseEnv, reporter); err != nil {
+	lastPhase, runInterrupted, err := r.executeRunSteps(ctx, plan.runSteps, baseEnv, reporter)
+	if err != nil {
 		return failRun(nil, err)
-	} else if interrupted {
+	}
+	if runInterrupted {
 		return interruptRun(nil)
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
+	pairStepIdx := make([]int, len(pairs))
+	for i := range pairStepIdx {
+		pairStepIdx[i] = pairStepNotStarted
+	}
+
 	coord := &runCoordinator{
-		registry:  r.registry,
-		plan:      plan,
-		baseEnv:   baseEnv,
-		reporter:  reporter,
-		parentCtx: ctx,
-		runCtx:    runCtx,
-		cancelRun: cancelRun,
+		registry:    r.registry,
+		plan:        plan,
+		baseEnv:     baseEnv,
+		reporter:    reporter,
+		parentCtx:   ctx,
+		runCtx:      runCtx,
+		cancelRun:   cancelRun,
+		pairStepIdx: pairStepIdx,
+		lastPhase:   lastPhase,
 	}
 
 	pairResults := make([]PairResult, len(pairs))
@@ -426,46 +450,96 @@ func (r *Runner) executeRunSteps(
 	steps []Step,
 	baseEnv *phase.ExecutionEnv,
 	reporter telemetry.Reporter,
-) (bool, error) {
+) (telemetry.Phase, bool, error) {
+	var lastPhase telemetry.Phase
 	for _, step := range steps {
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return true, nil
+			return lastPhase, true, nil
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return false, fmt.Errorf("step %q: %w", step.Name, ctx.Err())
+			return lastPhase, false, fmt.Errorf("step %q: %w", step.Name, ctx.Err())
 		}
-		if step.TelemetryPhase != "" {
-			reporter.SetRunPhase(step.TelemetryPhase)
+		if step.TelemetryPhase != "" && step.TelemetryPhase != lastPhase {
+			lastPhase = step.TelemetryPhase
+			reporter.SetPhase(step.TelemetryPhase)
 		}
 		stepEnv := newStepExecutionEnv(baseEnv, -1, config.DatabasePair{}, 0, false, step.Retry)
 		phaseRes, err := r.registry[step.PhaseID].Run(ctx, stepEnv)
 		if err != nil {
 			if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
-				return true, nil
+				return lastPhase, true, nil
 			}
-			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, err)
+			return lastPhase, false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, err)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ctx.Err())
+			return lastPhase, false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ctx.Err())
 		}
 		if phaseRes.FailedCount < 0 {
-			return false, fmt.Errorf("step %q (%s): invalid failed count %d: must be >= 0", step.Name, step.PhaseID, phaseRes.FailedCount)
+			return lastPhase, false, fmt.Errorf("step %q (%s): invalid failed count %d: must be >= 0", step.Name, step.PhaseID, phaseRes.FailedCount)
 		}
 		if phaseRes.Signal == phase.SignalResetRecoveryEpoch {
-			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ErrEpochResetNotAllowed)
+			return lastPhase, false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ErrEpochResetNotAllowed)
 		}
 		if phaseRes.Signal != phase.SignalNone {
-			return false, fmt.Errorf("step %q (%s): unrecognized control signal %q", step.Name, step.PhaseID, phaseRes.Signal)
+			return lastPhase, false, fmt.Errorf("step %q (%s): unrecognized control signal %q", step.Name, step.PhaseID, phaseRes.Signal)
 		}
 		switch phaseRes.Status {
 		case phase.Completed, phase.Skipped:
 		case phase.Interrupted:
-			return true, nil
+			return lastPhase, true, nil
 		default:
-			return false, fmt.Errorf("step %q (%s): invalid phase status %q", step.Name, step.PhaseID, phaseRes.Status)
+			return lastPhase, false, fmt.Errorf("step %q (%s): invalid phase status %q", step.Name, step.PhaseID, phaseRes.Status)
 		}
 	}
-	return false, nil
+	return lastPhase, false, nil
+}
+
+// deriveAndPublishPhaseLocked computes the minimum active step index across all
+// non-finished pairs and publishes its TelemetryPhase when it changes.
+// Caller must hold c.phaseMu.
+func (c *runCoordinator) deriveAndPublishPhaseLocked() {
+	doneIdx := len(c.plan.pairSteps)
+	minIdx := doneIdx
+	for _, idx := range c.pairStepIdx {
+		if idx < minIdx {
+			minIdx = idx
+		}
+	}
+	if minIdx < 0 || minIdx >= doneIdx {
+		return
+	}
+	target := c.plan.pairSteps[minIdx].TelemetryPhase
+	if target == "" || target == c.lastPhase {
+		return
+	}
+	c.lastPhase = target
+	c.reporter.SetPhase(target)
+}
+
+func (c *runCoordinator) setPairStep(pairIndex, stepIdx int) {
+	c.phaseMu.Lock()
+	defer c.phaseMu.Unlock()
+	c.pairStepIdx[pairIndex] = stepIdx
+	c.deriveAndPublishPhaseLocked()
+}
+
+func (c *runCoordinator) resetPairStep(pairIndex int) {
+	c.phaseMu.Lock()
+	defer c.phaseMu.Unlock()
+	c.reporter.ClearPairSources(pairIndex)
+	c.pairStepIdx[pairIndex] = c.plan.restartIndex
+	c.deriveAndPublishPhaseLocked()
+}
+
+// markPairDone retires pairIndex from active minIdx derivation once its step
+// loop finishes normally. It must only be called on normal pair completion,
+// never on fail() or interrupt(), so a failing or interrupted slower pair never
+// drops out of minIdx and emits a faster sibling's later phase.
+func (c *runCoordinator) markPairDone(pairIndex int) {
+	c.phaseMu.Lock()
+	defer c.phaseMu.Unlock()
+	c.pairStepIdx[pairIndex] = len(c.plan.pairSteps)
+	c.deriveAndPublishPhaseLocked()
 }
 
 func (c *runCoordinator) isExpectedCancel(err error) (markDraining, expected bool) {
@@ -604,9 +678,7 @@ func (p *pairExecution) run(pair config.DatabasePair) PairResult {
 		stepEnv := newStepExecutionEnv(p.coord.baseEnv, p.pairIndex, pair, p.manifest.ActiveEpoch, allowEpochReset, step.Retry)
 
 		if step.Gate != nil {
-			if step.TelemetryPhase != "" {
-				p.coord.reporter.SetPairPhase(p.pairIndex, step.TelemetryPhase)
-			}
+			p.coord.setPairStep(p.pairIndex, stepIdx)
 			if err := step.Gate.Check(p.coord.runCtx, stepEnv); err != nil {
 				return p.classifyError(fmt.Errorf("pair %d step %q: %w", p.pairIndex, step.Name, err))
 			}
@@ -626,9 +698,7 @@ func (p *pairExecution) run(pair config.DatabasePair) PairResult {
 			continue
 		}
 
-		if step.TelemetryPhase != "" {
-			p.coord.reporter.SetPairPhase(p.pairIndex, step.TelemetryPhase)
-		}
+		p.coord.setPairStep(p.pairIndex, stepIdx)
 		if err := p.recordStep(step.Name, state.StepRecord{State: state.StepInProgress}); err != nil {
 			return p.fail(err)
 		}
@@ -664,7 +734,7 @@ func (p *pairExecution) run(pair config.DatabasePair) PairResult {
 		stepIdx++
 	}
 
-	p.coord.reporter.SetPairPhase(p.pairIndex, telemetry.PhaseDone)
+	p.coord.markPairDone(p.pairIndex)
 	p.res.Status = phase.Completed
 	return p.res
 }
@@ -696,11 +766,7 @@ func (p *pairExecution) advanceRecoveryEpoch(step Step) bool {
 	p.res.EpochResets++
 	p.manifest = nextManifest
 	p.res.Epoch = p.manifest.ActiveEpoch
-	if target := p.coord.plan.pairSteps[p.coord.plan.restartIndex].TelemetryPhase; target != "" {
-		p.coord.reporter.ResetPairPhase(p.pairIndex, target)
-	} else {
-		p.coord.reporter.ClearPairSources(p.pairIndex)
-	}
+	p.coord.resetPairStep(p.pairIndex)
 	return true
 }
 

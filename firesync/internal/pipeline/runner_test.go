@@ -37,12 +37,6 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-type pairPhaseEvent struct {
-	kind      string
-	pairIndex int
-	phase     telemetry.Phase
-}
-
 type recordingReporter struct {
 	*telemetry.RunTracker
 
@@ -51,7 +45,8 @@ type recordingReporter struct {
 	markDrainingAfterFinalize int
 	failureCalls              int
 	finalizeStarted           bool
-	pairEvents                []pairPhaseEvent
+	phases                    []telemetry.Phase
+	clearedPairs              []int
 	onMarkDraining            func()
 	onRecordFailure           func(count int)
 }
@@ -62,18 +57,18 @@ func newRecordingReporter(pairCount int) *recordingReporter {
 	return &recordingReporter{RunTracker: telemetry.NewRunTracker(pairCount)}
 }
 
-func (r *recordingReporter) SetPairPhase(pairIndex int, p telemetry.Phase) {
+func (r *recordingReporter) SetPhase(p telemetry.Phase) {
 	r.mu.Lock()
-	r.pairEvents = append(r.pairEvents, pairPhaseEvent{kind: "set", pairIndex: pairIndex, phase: p})
+	r.phases = append(r.phases, p)
 	r.mu.Unlock()
-	r.RunTracker.SetPairPhase(pairIndex, p)
+	r.RunTracker.SetPhase(p)
 }
 
-func (r *recordingReporter) ResetPairPhase(pairIndex int, p telemetry.Phase) {
+func (r *recordingReporter) ClearPairSources(pairIndex int) {
 	r.mu.Lock()
-	r.pairEvents = append(r.pairEvents, pairPhaseEvent{kind: "reset", pairIndex: pairIndex, phase: p})
+	r.clearedPairs = append(r.clearedPairs, pairIndex)
 	r.mu.Unlock()
-	r.RunTracker.ResetPairPhase(pairIndex, p)
+	r.RunTracker.ClearPairSources(pairIndex)
 }
 
 func (r *recordingReporter) MarkDraining() {
@@ -115,11 +110,19 @@ func (r *recordingReporter) drainStats() (calls, afterFinalize int) {
 	return r.markDrainingCalls, r.markDrainingAfterFinalize
 }
 
-func (r *recordingReporter) recordedPairEvents() []pairPhaseEvent {
+func (r *recordingReporter) recordedPhases() []telemetry.Phase {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]pairPhaseEvent, len(r.pairEvents))
-	copy(out, r.pairEvents)
+	out := make([]telemetry.Phase, len(r.phases))
+	copy(out, r.phases)
+	return out
+}
+
+func (r *recordingReporter) recordedClearedPairs() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]int, len(r.clearedPairs))
+	copy(out, r.clearedPairs)
 	return out
 }
 
@@ -764,7 +767,7 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 				phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
 					hasTelemetry = env.Telemetry != nil
 					hasLogger = env.Log != nil && env.Log.Logger != nil
-					env.Telemetry.SetPairPhase(env.PairIndex, telemetry.PhaseBackfill)
+					env.Telemetry.SetPhase(telemetry.PhaseBackfill)
 					env.Log.Info("discarded test message")
 					return phase.PhaseResult{Status: phase.Completed}, nil
 				}),
@@ -1438,18 +1441,21 @@ func TestRunner_Run_BackfillGateBehavior(t *testing.T) {
 	t.Parallel()
 
 	modes := []struct {
-		mode           config.Mode
-		wantPairEvents []pairPhaseEvent
+		mode       config.Mode
+		wantPhases []telemetry.Phase
 	}{
 		{
-			mode:           config.ModeCDCOnly,
-			wantPairEvents: []pairPhaseEvent{},
+			mode: config.ModeCDCOnly,
+			wantPhases: []telemetry.Phase{
+				telemetry.PhasePreflight,
+			},
 		},
 		{
 			mode: config.ModeBackfillAndCDC,
-			wantPairEvents: []pairPhaseEvent{
-				{kind: "set", pairIndex: 0, phase: telemetry.PhaseCaptureResumeToken},
-				{kind: "set", pairIndex: 0, phase: telemetry.PhaseBackfill},
+			wantPhases: []telemetry.Phase{
+				telemetry.PhasePreflight,
+				telemetry.PhaseCaptureResumeToken,
+				telemetry.PhaseBackfill,
 			},
 		},
 	}
@@ -1508,8 +1514,8 @@ func TestRunner_Run_BackfillGateBehavior(t *testing.T) {
 				if _, exists := pm.Steps["backfill-gate"]; exists {
 					t.Fatalf("backfill-gate must not be persisted in manifest steps: %+v", pm.Steps)
 				}
-				if diff := cmp.Diff(mc.wantPairEvents, reporter.recordedPairEvents(), cmp.AllowUnexported(pairPhaseEvent{})); diff != "" {
-					t.Fatalf("pair telemetry events mismatch (-want +got):\n%s", diff)
+				if diff := cmp.Diff(mc.wantPhases, reporter.recordedPhases()); diff != "" {
+					t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
 				}
 			})
 		}
@@ -1620,17 +1626,19 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 	if pm.ActiveEpoch != 2 || pm.EpochResetCount != 1 {
 		t.Fatalf("PairManifest(0) = (epoch=%d, resetCount=%d), want (2, 1)", pm.ActiveEpoch, pm.EpochResetCount)
 	}
-	wantEvents := []pairPhaseEvent{
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseBackfill},
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseStreamingCDC},
-		{kind: "reset", pairIndex: 0, phase: telemetry.PhaseCaptureResumeToken},
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseCaptureResumeToken},
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseBackfill},
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseStreamingCDC},
-		{kind: "set", pairIndex: 0, phase: telemetry.PhaseDone},
+	wantPhases := []telemetry.Phase{
+		telemetry.PhasePreflight,
+		telemetry.PhaseBackfill,
+		telemetry.PhaseStreamingCDC,
+		telemetry.PhaseCaptureResumeToken,
+		telemetry.PhaseBackfill,
+		telemetry.PhaseStreamingCDC,
 	}
-	if diff := cmp.Diff(wantEvents, reporter.recordedPairEvents(), cmp.AllowUnexported(pairPhaseEvent{})); diff != "" {
-		t.Fatalf("pair telemetry events mismatch (-want +got):\n%s", diff)
+	if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+		t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]int{0}, reporter.recordedClearedPairs()); diff != "" {
+		t.Fatalf("cleared pairs mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -1742,7 +1750,12 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		cdcBarrier := newPairBarrier(2)
 		pair0InEpoch2 := make(chan struct{})
 		pair1Checked := make(chan struct{})
-		var pair1ObservedDocs atomic.Int64
+		var (
+			pair1ObservedDocs        atomic.Int64
+			pair1ObservedPhase       telemetry.Phase
+			pair0Epoch2BackfillPhase telemetry.Phase
+			pair0Epoch2CDCPhase      telemetry.Phase
+		)
 
 		runner := newStubRunner(pipeline.PhaseRegistry{
 			phase.IDCaptureToken: newFuncPhase("capture-token", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
@@ -1753,6 +1766,12 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 					case <-ctx.Done():
 						return phase.PhaseResult{}, ctx.Err()
 					}
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 && env.Epoch == 2 {
+					pair0Epoch2BackfillPhase = env.Telemetry.Phase()
 				}
 				return phase.PhaseResult{Status: phase.Completed}, nil
 			}),
@@ -1776,8 +1795,11 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 					case <-ctx.Done():
 						return phase.PhaseResult{}, ctx.Err()
 					}
+					pair1ObservedPhase = env.Telemetry.Phase()
 					pair1ObservedDocs.Store(env.Telemetry.CollectRawCounters().Backfill.DocsApplied)
 					close(pair1Checked)
+				} else if env.PairIndex == 0 && env.Epoch == 2 {
+					pair0Epoch2CDCPhase = env.Telemetry.Phase()
 				}
 				return phase.PhaseResult{Status: phase.Completed}, nil
 			}),
@@ -1802,6 +1824,30 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		}
 		if got := pair1ObservedDocs.Load(); got != 55 {
 			t.Fatalf("DocsApplied after pair 0 reset = %d, want 55", got)
+		}
+		if pair1ObservedPhase != telemetry.PhaseCaptureResumeToken {
+			t.Fatalf("live Phase() while pair 0 in epoch-2 capture = %q, want %q", pair1ObservedPhase, telemetry.PhaseCaptureResumeToken)
+		}
+		if pair0Epoch2BackfillPhase != telemetry.PhaseBackfill {
+			t.Fatalf("live Phase() during pair 0 epoch-2 backfill = %q, want %q", pair0Epoch2BackfillPhase, telemetry.PhaseBackfill)
+		}
+		if pair0Epoch2CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("live Phase() during pair 0 epoch-2 streaming-cdc = %q, want %q", pair0Epoch2CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		if diff := cmp.Diff([]int{0}, reporter.recordedClearedPairs()); diff != "" {
+			t.Fatalf("cleared pairs mismatch (-want +got):\n%s", diff)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseCaptureResumeToken,
+			telemetry.PhaseBackfill,
+			telemetry.PhaseStreamingCDC,
+			telemetry.PhaseCaptureResumeToken,
+			telemetry.PhaseBackfill,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
 		}
 	})
 
@@ -2476,4 +2522,558 @@ func TestRunner_Run_SharedRunnerConcurrentInvocations(t *testing.T) {
 			t.Fatalf("run %d result mismatch (-want +got):\n%s", i, diff)
 		}
 	}
+}
+
+func TestRunner_Run_MultiPairPhaseDerivation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("staggered progression with auto-retry DLQ", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		reporter := newRecordingReporter(2)
+		pair0InCDC := make(chan struct{})
+		pair1InCDC := make(chan struct{})
+		var (
+			pair1DLQCalls      atomic.Int32
+			pair1BackfillPhase telemetry.Phase
+			pair1RetryPhase    telemetry.Phase
+			pair1GatePhase     telemetry.Phase
+			pair1CDCPhase      telemetry.Phase
+		)
+
+		dlq := &fakeDLQInspector{
+			fn: func(_ context.Context, pairIndex int, _ string) (int64, error) {
+				if pairIndex == 0 {
+					return 0, nil
+				}
+				if pair1DLQCalls.Add(1) == 1 {
+					return 2, nil
+				}
+				pair1GatePhase = reporter.Phase()
+				return 0, nil
+			},
+		}
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: newFuncPhase("capture-token", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					select {
+					case <-pair0InCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					pair1BackfillPhase = env.Telemetry.Phase()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDRetryDLQ: newFuncPhase("retry-dlq", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					pair1RetryPhase = env.Telemetry.Phase()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					close(pair0InCDC)
+					select {
+					case <-pair1InCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+				pair1CDCPhase = env.Telemetry.Phase()
+				close(pair1InCDC)
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = makeTestConfig(2)
+		req.DLQ = dlq
+		req.Telemetry = reporter
+		req.AutoRetryBackfillDLQ = true
+		res, err := runner.Run(ctx, req)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if res.Status != phase.Completed || res.FinalPhase != telemetry.PhaseDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Completed, telemetry.PhaseDone)
+		}
+		if pair1BackfillPhase != telemetry.PhaseBackfill {
+			t.Fatalf("pair 1 backfill Phase() = %q, want %q", pair1BackfillPhase, telemetry.PhaseBackfill)
+		}
+		if pair1RetryPhase != telemetry.PhaseRetryDLQ {
+			t.Fatalf("pair 1 retry-dlq Phase() = %q, want %q", pair1RetryPhase, telemetry.PhaseRetryDLQ)
+		}
+		if pair1GatePhase != telemetry.PhaseRetryDLQ {
+			t.Fatalf("pair 1 backfill-gate Phase() = %q, want %q", pair1GatePhase, telemetry.PhaseRetryDLQ)
+		}
+		if pair1CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("pair 1 streaming-cdc Phase() = %q, want %q", pair1CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseCaptureResumeToken,
+			telemetry.PhaseBackfill,
+			telemetry.PhaseRetryDLQ,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("non-flapping staggered start holds preflight while sibling has not entered a step", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		seedValidResumeToken(t, store, 0, "pair-0-token")
+		if err := store.RecordStep(0, "backfill", state.StepRecord{State: state.StepCompleted}); err != nil {
+			t.Fatalf("RecordStep(pair=0, backfill) error = %v", err)
+		}
+		seedValidResumeToken(t, store, 1, "pair-1-token")
+		if err := store.RecordStep(1, "backfill", state.StepRecord{State: state.StepCompleted}); err != nil {
+			t.Fatalf("RecordStep(pair=1, backfill) error = %v", err)
+		}
+
+		reporter := newRecordingReporter(2)
+		pair1AtSkipCheck := make(chan struct{})
+		pair0ObservedPreflight := make(chan struct{})
+		pair1InCDC := make(chan struct{})
+		var (
+			pair1DLQCalls       atomic.Int32
+			pair0PhaseWhileHeld telemetry.Phase
+			pair1RetryPhase     telemetry.Phase
+			pair1CDCPhase       telemetry.Phase
+		)
+
+		dlq := &fakeDLQInspector{
+			fn: func(ctx context.Context, pairIndex int, _ string) (int64, error) {
+				if pairIndex == 0 {
+					return 0, nil
+				}
+				if pair1DLQCalls.Add(1) == 1 {
+					// Block inside auto-retry-dlq skip evaluation before pair 1 has
+					// ever called setPairStep (still pairStepNotStarted == -1).
+					close(pair1AtSkipCheck)
+					select {
+					case <-pair0ObservedPreflight:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+					return 2, nil
+				}
+				return 0, nil
+			},
+		}
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDRetryDLQ: newFuncPhase("retry-dlq", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					pair1RetryPhase = env.Telemetry.Phase()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					select {
+					case <-pair1AtSkipCheck:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					pair0PhaseWhileHeld = env.Telemetry.Phase()
+					close(pair0ObservedPreflight)
+					select {
+					case <-pair1InCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+				pair1CDCPhase = env.Telemetry.Phase()
+				close(pair1InCDC)
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = makeTestConfig(2)
+		req.DLQ = dlq
+		req.Telemetry = reporter
+		req.AutoRetryBackfillDLQ = true
+		res, err := runner.Run(ctx, req)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if res.Status != phase.Completed || res.FinalPhase != telemetry.PhaseDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Completed, telemetry.PhaseDone)
+		}
+		if pair0PhaseWhileHeld != telemetry.PhasePreflight {
+			t.Fatalf("pair 0 streaming-cdc Phase() while pair 1 not started = %q, want %q", pair0PhaseWhileHeld, telemetry.PhasePreflight)
+		}
+		if pair1RetryPhase != telemetry.PhaseRetryDLQ {
+			t.Fatalf("pair 1 retry-dlq Phase() = %q, want %q", pair1RetryPhase, telemetry.PhaseRetryDLQ)
+		}
+		if pair1CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("pair 1 streaming-cdc Phase() = %q, want %q", pair1CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseRetryDLQ,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("gate pins run phase until all pairs pass backfill-gate", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		reporter := newRecordingReporter(2)
+		pair1InGate := make(chan struct{})
+		pair0InCDC := make(chan struct{})
+		pair1InCDC := make(chan struct{})
+		var (
+			pair0PhaseWhilePair1Gated telemetry.Phase
+			pair1CDCPhase             telemetry.Phase
+		)
+
+		dlq := &fakeDLQInspector{
+			fn: func(ctx context.Context, pairIndex int, _ string) (int64, error) {
+				if pairIndex == 1 {
+					close(pair1InGate)
+					select {
+					case <-pair0InCDC:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				}
+				return 0, nil
+			},
+		}
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					select {
+					case <-pair1InGate:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					pair0PhaseWhilePair1Gated = env.Telemetry.Phase()
+					close(pair0InCDC)
+					select {
+					case <-pair1InCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+				pair1CDCPhase = env.Telemetry.Phase()
+				close(pair1InCDC)
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeCDCOnly, store)
+		req.Config = makeTestConfig(2)
+		req.DLQ = dlq
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if res.Status != phase.Completed || res.FinalPhase != telemetry.PhaseDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Completed, telemetry.PhaseDone)
+		}
+		if pair0PhaseWhilePair1Gated != telemetry.PhasePreflight {
+			t.Fatalf("pair 0 Phase() while pair 1 blocked in gate = %q, want %q", pair0PhaseWhilePair1Gated, telemetry.PhasePreflight)
+		}
+		if pair1CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("pair 1 streaming-cdc Phase() = %q, want %q", pair1CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("backfill-gate releases earlier phase while pinning streaming-cdc", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		reporter := newRecordingReporter(2)
+		pair0InGate := make(chan struct{})
+		pair1ObservedRetry := make(chan struct{})
+		pair1InGate := make(chan struct{})
+		pair0ObservedRetryInCDC := make(chan struct{})
+		pair1InCDC := make(chan struct{})
+		var (
+			pair0DLQCalls                  atomic.Int32
+			pair1DLQCalls                  atomic.Int32
+			pair1RetryPhaseWhilePair0Gated telemetry.Phase
+			pair0CDCPhaseWhilePair1Gated   telemetry.Phase
+			pair1CDCPhase                  telemetry.Phase
+		)
+
+		dlq := &fakeDLQInspector{
+			fn: func(ctx context.Context, pairIndex int, _ string) (int64, error) {
+				if pairIndex == 0 {
+					if pair0DLQCalls.Add(1) == 1 {
+						// Skip auto-retry-dlq so pair 0's previous setPairStep is backfill (step 1).
+						return 0, nil
+					}
+					// Block inside backfill-gate (step 3) until pair 1 observes RETRY_DLQ,
+					// proving backfill-gate's setPairStep(0, 3) released BACKFILL.
+					close(pair0InGate)
+					select {
+					case <-pair1ObservedRetry:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+					return 0, nil
+				}
+				if pair1DLQCalls.Add(1) == 1 {
+					return 2, nil
+				}
+				// Block inside backfill-gate (step 3) while pair 0 enters streaming-cdc.
+				close(pair1InGate)
+				select {
+				case <-pair0ObservedRetryInCDC:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+				return 0, nil
+			},
+		}
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDRetryDLQ: newFuncPhase("retry-dlq", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					select {
+					case <-pair0InGate:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					pair1RetryPhaseWhilePair0Gated = env.Telemetry.Phase()
+					close(pair1ObservedRetry)
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					select {
+					case <-pair1InGate:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					pair0CDCPhaseWhilePair1Gated = env.Telemetry.Phase()
+					close(pair0ObservedRetryInCDC)
+					select {
+					case <-pair1InCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+				pair1CDCPhase = env.Telemetry.Phase()
+				close(pair1InCDC)
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = makeTestConfig(2)
+		req.DLQ = dlq
+		req.Telemetry = reporter
+		req.AutoRetryBackfillDLQ = true
+		res, err := runner.Run(ctx, req)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if res.Status != phase.Completed || res.FinalPhase != telemetry.PhaseDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Completed, telemetry.PhaseDone)
+		}
+		if pair1RetryPhaseWhilePair0Gated != telemetry.PhaseRetryDLQ {
+			t.Fatalf("pair 1 retry-dlq Phase() while pair 0 blocked in backfill-gate = %q, want %q", pair1RetryPhaseWhilePair0Gated, telemetry.PhaseRetryDLQ)
+		}
+		if pair0CDCPhaseWhilePair1Gated != telemetry.PhaseRetryDLQ {
+			t.Fatalf("pair 0 streaming-cdc Phase() while pair 1 blocked in backfill-gate = %q, want %q", pair0CDCPhaseWhilePair1Gated, telemetry.PhaseRetryDLQ)
+		}
+		if pair1CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("pair 1 streaming-cdc Phase() = %q, want %q", pair1CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseCaptureResumeToken,
+			telemetry.PhaseBackfill,
+			telemetry.PhaseRetryDLQ,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("early pair completion does not advance or finalize phase while sibling runs", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		reporter := newRecordingReporter(2)
+		pair0FinishedCDC := make(chan struct{})
+		var (
+			pair1CapturePhase  telemetry.Phase
+			pair1BackfillPhase telemetry.Phase
+			pair1CDCPhase      telemetry.Phase
+		)
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDCaptureToken: newFuncPhase("capture-token", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					select {
+					case <-pair0FinishedCDC:
+					case <-ctx.Done():
+						return phase.PhaseResult{}, ctx.Err()
+					}
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if pm, ok := store.PairManifest(0); ok && pm.Steps["streaming-cdc"].State == state.StepCompleted {
+							break
+						}
+						select {
+						case <-ticker.C:
+						case <-ctx.Done():
+							return phase.PhaseResult{}, ctx.Err()
+						}
+					}
+					pair1CapturePhase = env.Telemetry.Phase()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 1 {
+					pair1BackfillPhase = env.Telemetry.Phase()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					close(pair0FinishedCDC)
+					return phase.PhaseResult{Status: phase.Completed}, nil
+				}
+				pair1CDCPhase = env.Telemetry.Phase()
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeBackfillAndCDC, store)
+		req.Config = makeTestConfig(2)
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if res.Status != phase.Completed || res.FinalPhase != telemetry.PhaseDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalPhase, phase.Completed, telemetry.PhaseDone)
+		}
+		if pair1CapturePhase != telemetry.PhaseCaptureResumeToken {
+			t.Fatalf("pair 1 capture-token Phase() = %q, want %q", pair1CapturePhase, telemetry.PhaseCaptureResumeToken)
+		}
+		if pair1BackfillPhase != telemetry.PhaseBackfill {
+			t.Fatalf("pair 1 backfill Phase() = %q, want %q", pair1BackfillPhase, telemetry.PhaseBackfill)
+		}
+		if pair1CDCPhase != telemetry.PhaseStreamingCDC {
+			t.Fatalf("pair 1 streaming-cdc Phase() = %q, want %q", pair1CDCPhase, telemetry.PhaseStreamingCDC)
+		}
+		wantPhases := []telemetry.Phase{
+			telemetry.PhasePreflight,
+			telemetry.PhaseCaptureResumeToken,
+			telemetry.PhaseBackfill,
+			telemetry.PhaseStreamingCDC,
+		}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("failed slower pair does not emit streaming-cdc", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := openTestStore(t, false)
+		reporter := newRecordingReporter(2)
+		pair0InCDC := make(chan struct{})
+
+		dlq := &fakeDLQInspector{
+			fn: func(ctx context.Context, pairIndex int, _ string) (int64, error) {
+				if pairIndex == 1 {
+					select {
+					case <-pair0InCDC:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+					return 3, nil
+				}
+				return 0, nil
+			},
+		}
+
+		runner := newStubRunner(pipeline.PhaseRegistry{
+			phase.IDStreamingCDC: newFuncPhase("streaming-cdc", func(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+				if env.PairIndex == 0 {
+					close(pair0InCDC)
+					<-ctx.Done()
+					return phase.PhaseResult{}, ctx.Err()
+				}
+				return phase.PhaseResult{Status: phase.Completed}, nil
+			}),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		req := baseRunRequest(config.ModeCDCOnly, store)
+		req.Config = makeTestConfig(2)
+		req.DLQ = dlq
+		req.Telemetry = reporter
+		res, err := runner.Run(ctx, req)
+		if !errors.Is(err, pipeline.ErrGateBlocked) {
+			t.Fatalf("Run() error = %v, want errors.Is(ErrGateBlocked)", err)
+		}
+		if res.FinalPhase != telemetry.PhaseFailed || reporter.Phase() != telemetry.PhaseFailed {
+			t.Fatalf("phases = (final=%q, live=%q), want (%q, %q)", res.FinalPhase, reporter.Phase(), telemetry.PhaseFailed, telemetry.PhaseFailed)
+		}
+		wantPhases := []telemetry.Phase{telemetry.PhasePreflight}
+		if diff := cmp.Diff(wantPhases, reporter.recordedPhases()); diff != "" {
+			t.Fatalf("recorded phases mismatch (-want +got):\n%s", diff)
+		}
+		assertDrained(t, reporter, false)
+	})
 }
