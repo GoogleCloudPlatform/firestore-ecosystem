@@ -87,10 +87,30 @@ All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0
     - `ci: post Cloud Build run link on PR when /gcbrun is commented`
 - **Breaking changes**: Append `!` after the type/scope (e.g., `feat(firesync)!: remove deprecated flag`) and/or include a `BREAKING CHANGE: <details>` footer.
 - **Descriptions**: Use imperative, lowercase-starting descriptions after `: ` with no trailing period. Because PRs squash-merge into `main`, the PR title becomes the permanent commit subject on `main`.
+- **Draft PRs & Reviewers**: Always open newly created pull requests in **draft mode** (for example, `gh pr create --draft`) and do not automatically add reviewers. Let the author review the diff, mark the PR ready for review, and assign reviewers manually (`.github/CODEOWNERS` automatically requests code-owner reviews once a PR is marked ready for review).
+- **PR Description Structure**: Structure pull request descriptions with `## Summary`, `## Changes`, and `## Verification` sections so reviewers can quickly see why the change is needed, what changed, and how it was tested.
 
 ## Security, Licensing & Open-Source Hygiene
 
-- **License Headers**: Include the standard Apache-2.0 copyright header on new source and configuration files (`.go`, `.sh`, `cloudbuild.yaml`, Docker Compose files).
+- **License Headers**: Include the standard Apache-2.0 copyright header (`Copyright <YYYY> Google LLC`, using the appropriate comment syntax for the file type) on **every** new or modified file whose format supports comments, excluding Markdown documentation, `LICENSE`, `.github/CODEOWNERS`, dependency manifests/lockfiles (`go.mod`, `go.sum`), generated files, and formats without comment syntax (such as JSON). Verify compliance before opening a PR:
+  - Keep any shebang (for example, `#!/usr/bin/env bash`) on line 1 above the license header in scripts.
+  - In Go files, leave a blank line between the license header and `//go:build` or `package` so `go doc` does not attach the license block as a package comment.
+
+  ```text
+  Copyright <YYYY> Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+  ```
 - **Zero Credential / Payload Leakage**: Tools run in customer environments against sensitive workloads. Never log, cache, or expose raw connection strings containing passwords/tokens, OAuth2 access tokens, or customer document payloads. Always mask credentials before logging URIs.
 - **Keyless CI & Transport Security**: Never commit or use static GCP service account keys or long-lived tokens. External service connections must default to TLS 1.2+.
 - **Public Repository Scrubbing**: Never include internal corporate shortlinks, internal issue/changelist references, private hostnames, or non-public URLs in code, comments, tests, commit messages, or PR descriptions.
