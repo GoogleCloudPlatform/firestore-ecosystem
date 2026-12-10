@@ -19,20 +19,38 @@ import "time"
 // SchemaVersion is the version of the JSON telemetry Snapshot schema.
 const SchemaVersion = 1
 
-// Phase represents the lifecycle phase of a FireSync migration run.
+// ProcessState represents the process or pair lifecycle state of a FireSync migration.
+type ProcessState string
+
+const (
+	ProcessStateInitializing ProcessState = "INITIALIZING"
+	ProcessStateRunning      ProcessState = "RUNNING"
+	ProcessStateDraining     ProcessState = "DRAINING"
+	ProcessStateDone         ProcessState = "DONE"
+	ProcessStateInterrupted  ProcessState = "INTERRUPTED"
+	ProcessStateFailed       ProcessState = "FAILED"
+)
+
+// Phase identifies an active execution phase corresponding to a pipeline phase
+// implementation, or "" when no execution phase is active.
 type Phase string
 
 const (
-	PhaseStarting           Phase = "STARTING"
+	// Active pipeline execution phases.
 	PhasePreflight          Phase = "PREFLIGHT"
 	PhaseCaptureResumeToken Phase = "CAPTURE_RESUME_TOKEN"
 	PhaseBackfill           Phase = "BACKFILL"
 	PhaseRetryDLQ           Phase = "RETRY_DLQ"
 	PhaseStreamingCDC       Phase = "STREAMING_CDC"
-	PhaseDraining           Phase = "DRAINING"
-	PhaseDone               Phase = "DONE"
-	PhaseInterrupted        Phase = "INTERRUPTED"
-	PhaseFailed             Phase = "FAILED"
+
+	// TODO: Delete these legacy schema_version 1 lifecycle Phase constants once the
+	// migration from legacy pkg/migration and schema_version 1 status/metrics to
+	// the new pipeline and ProcessState-based telemetry schema is complete.
+	PhaseStarting    Phase = "STARTING"
+	PhaseDraining    Phase = "DRAINING"
+	PhaseDone        Phase = "DONE"
+	PhaseInterrupted Phase = "INTERRUPTED"
+	PhaseFailed      Phase = "FAILED"
 )
 
 // Snapshotter produces point-in-time telemetry snapshots.
@@ -180,8 +198,18 @@ type DLQRetryCounters struct {
 	RecordsSkipped      int64
 }
 
+// PairRawCounters holds the point-in-time lifecycle process state, active execution
+// phase, and aggregated raw counters for a single database pair.
+type PairRawCounters struct {
+	PairIndex    int
+	ProcessState ProcessState
+	Phase        Phase
+	Counters     PairCounters
+}
+
 // RawCounters is the point-in-time counter input sampled by RateTracker and Sampler.
 type RawCounters struct {
+	ProcessState  ProcessState
 	Phase         Phase
 	DatabasePairs int
 	DLQCount      int64
@@ -190,6 +218,7 @@ type RawCounters struct {
 	CDC           CDCCounters
 	DLQRetry      *DLQRetryCounters
 	Lag           LagAccumulators
+	Pairs         []PairRawCounters
 }
 
 // Metadata holds static run-level attributes attached to every Snapshot.

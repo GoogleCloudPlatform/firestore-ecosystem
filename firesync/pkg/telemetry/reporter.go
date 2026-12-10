@@ -49,37 +49,171 @@ func (f PairCounterFunc) CollectPairCounters() PairCounters {
 	return f()
 }
 
-// Reporter tracks the run-level lifecycle phase and aggregates raw counters
-// across database pairs for Sampler consumption.
-type Reporter interface {
+// PairReporter tracks the independent lifecycle process state, active execution
+// phase, and counter sources for a single database pair.
+type PairReporter interface {
+	MarkRunning()
 	SetPhase(phase Phase)
-	RegisterPairSource(pairIndex int, phase Phase, source PairCounterSource)
-	ClearPairSources(pairIndex int)
+	RegisterSource(phase Phase, source PairCounterSource)
+	ClearSources()
 	MarkDraining()
 	RecordFailure()
-	FinalizePhase(candidate Phase) Phase
+	FinalizeProcessState(candidate ProcessState) ProcessState
+	ProcessState() ProcessState
+	Phase() Phase
+}
+
+// Reporter tracks the run-level lifecycle process state and active run-scoped
+// execution phase, provides per-pair reporters, and aggregates raw counters
+// across database pairs for Sampler consumption.
+type Reporter interface {
+	MarkRunning()
+	SetPhase(phase Phase)
+	Pair(pairIndex int) PairReporter
+	MarkDraining()
+	RecordFailure()
+	FinalizeProcessState(candidate ProcessState) ProcessState
+	ProcessState() ProcessState
 	Phase() Phase
 	CollectRawCounters() RawCounters
 }
+
+// NoopPairReporter is a stateless PairReporter implementation that ignores all mutators.
+// Value-receiver methods ensure both NoopPairReporter{} and &NoopPairReporter{} satisfy PairReporter.
+type NoopPairReporter struct{}
+
+func (NoopPairReporter) MarkRunning()                            {}
+func (NoopPairReporter) SetPhase(Phase)                          {}
+func (NoopPairReporter) RegisterSource(Phase, PairCounterSource) {}
+func (NoopPairReporter) ClearSources()                           {}
+func (NoopPairReporter) MarkDraining()                           {}
+func (NoopPairReporter) RecordFailure()                          {}
+func (NoopPairReporter) FinalizeProcessState(candidate ProcessState) ProcessState {
+	return resolveTerminalProcessState(false, candidate)
+}
+func (NoopPairReporter) ProcessState() ProcessState { return ProcessStateInitializing }
+func (NoopPairReporter) Phase() Phase               { return "" }
 
 // NoopReporter is a stateless Reporter implementation that ignores all mutators.
 // Value-receiver methods ensure both NoopReporter{} and &NoopReporter{} satisfy Reporter.
 type NoopReporter struct{}
 
-func (NoopReporter) SetPhase(Phase)                                   {}
-func (NoopReporter) RegisterPairSource(int, Phase, PairCounterSource) {}
-func (NoopReporter) ClearPairSources(int)                             {}
-func (NoopReporter) MarkDraining()                                    {}
-func (NoopReporter) RecordFailure()                                   {}
-func (NoopReporter) FinalizePhase(candidate Phase) Phase {
-	return resolveTerminalPhase(false, candidate)
+func (NoopReporter) MarkRunning()          {}
+func (NoopReporter) SetPhase(Phase)        {}
+func (NoopReporter) Pair(int) PairReporter { return NoopPairReporter{} }
+func (NoopReporter) MarkDraining()         {}
+func (NoopReporter) RecordFailure()        {}
+func (NoopReporter) FinalizeProcessState(candidate ProcessState) ProcessState {
+	return resolveTerminalProcessState(false, candidate)
 }
-func (NoopReporter) Phase() Phase                    { return PhaseStarting }
-func (NoopReporter) CollectRawCounters() RawCounters { return RawCounters{Phase: PhaseStarting} }
+func (NoopReporter) ProcessState() ProcessState { return ProcessStateInitializing }
+func (NoopReporter) Phase() Phase               { return "" }
+func (NoopReporter) CollectRawCounters() RawCounters {
+	return RawCounters{ProcessState: ProcessStateInitializing}
+}
 
-type pairSourceKey struct {
-	pairIndex int
+func isLegacyLifecyclePhase(phase Phase) bool {
+	switch phase {
+	case PhaseStarting, PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveTerminalProcessState(hadError bool, candidate ProcessState) ProcessState {
+	if hadError || candidate == ProcessStateFailed {
+		return ProcessStateFailed
+	}
+	if candidate == ProcessStateInterrupted {
+		return ProcessStateInterrupted
+	}
+	return ProcessStateDone
+}
+
+// lifecycleState tracks lifecycle process state and active execution phase.
+// Its zero value (state == "") canonically represents ProcessStateInitializing
+// with no active phase. Newly allocated pairState entries MUST keep zero
+// lifecycleState{} until a lifecycle mutator runs so pairState.isDefault()
+// accurately distinguishes source-only dynamic pairs for pruning on ClearSources().
+type lifecycleState struct {
+	state     ProcessState
 	phase     Phase
+	draining  bool
+	hadError  bool
+	finalized bool
+}
+
+func (s *lifecycleState) markRunning() {
+	if s.finalized {
+		return
+	}
+	s.state = ProcessStateRunning
+}
+
+func (s *lifecycleState) setPhase(phase Phase) {
+	if s.finalized {
+		return
+	}
+	s.phase = phase
+	if phase != "" {
+		s.state = ProcessStateRunning
+	}
+}
+
+func (s *lifecycleState) markDraining() {
+	if s.finalized {
+		return
+	}
+	s.draining = true
+}
+
+func (s *lifecycleState) recordFailure() {
+	if s.finalized {
+		return
+	}
+	s.hadError = true
+}
+
+func (s *lifecycleState) finalize(candidate ProcessState) ProcessState {
+	if s.finalized {
+		return s.effectiveProcessState(false)
+	}
+	terminal := resolveTerminalProcessState(s.hadError, candidate)
+	s.state = terminal
+	if terminal == ProcessStateDone {
+		s.phase = ""
+	}
+	s.finalized = true
+	return terminal
+}
+
+func (s lifecycleState) effectiveProcessState(inheritDraining bool) ProcessState {
+	if s.finalized {
+		if s.state == "" {
+			return ProcessStateInitializing
+		}
+		return s.state
+	}
+	if s.hadError {
+		return ProcessStateFailed
+	}
+	if s.draining || inheritDraining {
+		return ProcessStateDraining
+	}
+	if s.state == "" {
+		return ProcessStateInitializing
+	}
+	return s.state
+}
+
+type pairState struct {
+	lifecycle lifecycleState
+	sources   map[Phase]PairCounterSource
+}
+
+func (p *pairState) isDefault() bool {
+	return p.lifecycle == (lifecycleState{}) && len(p.sources) == 0
 }
 
 type pairSourceEntry struct {
@@ -88,217 +222,358 @@ type pairSourceEntry struct {
 	source    PairCounterSource
 }
 
+// pairTracker is a lightweight value handle bound to a single (RunTracker, pairIndex).
+// Value receivers keep handles comparable (tracker.Pair(0) == tracker.Pair(0)).
+type pairTracker struct {
+	run       *RunTracker
+	pairIndex int
+}
+
+func (p pairTracker) MarkRunning() {
+	if p.run == nil || p.pairIndex < 0 {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	p.run.ensurePairLocked(p.pairIndex).lifecycle.markRunning()
+}
+
+func (p pairTracker) SetPhase(phase Phase) {
+	if p.run == nil || p.pairIndex < 0 || isLegacyLifecyclePhase(phase) {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	if phase == "" {
+		ps := p.run.pairs[p.pairIndex]
+		if ps == nil {
+			return
+		}
+		ps.lifecycle.setPhase("")
+		return
+	}
+	p.run.ensurePairLocked(p.pairIndex).lifecycle.setPhase(phase)
+}
+
+func (p pairTracker) RegisterSource(phase Phase, source PairCounterSource) {
+	if p.run == nil || p.pairIndex < 0 || phase == "" || isLegacyLifecyclePhase(phase) {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	ps := p.run.pairs[p.pairIndex]
+	if source == nil {
+		if ps == nil || ps.lifecycle.finalized {
+			return
+		}
+		delete(ps.sources, phase)
+		p.run.prunePairLocked(p.pairIndex)
+		return
+	}
+	if ps != nil && ps.lifecycle.finalized {
+		return
+	}
+	ps = p.run.ensurePairLocked(p.pairIndex)
+	if ps.sources == nil {
+		ps.sources = make(map[Phase]PairCounterSource)
+	}
+	ps.sources[phase] = source
+}
+
+func (p pairTracker) ClearSources() {
+	if p.run == nil || p.pairIndex < 0 {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	ps := p.run.pairs[p.pairIndex]
+	if ps == nil || ps.lifecycle.finalized {
+		return
+	}
+	ps.sources = nil
+	p.run.prunePairLocked(p.pairIndex)
+}
+
+func (p pairTracker) MarkDraining() {
+	if p.run == nil || p.pairIndex < 0 {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	p.run.ensurePairLocked(p.pairIndex).lifecycle.markDraining()
+}
+
+func (p pairTracker) RecordFailure() {
+	if p.run == nil || p.pairIndex < 0 {
+		return
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	if p.run.runState.finalized {
+		return
+	}
+	p.run.ensurePairLocked(p.pairIndex).lifecycle.recordFailure()
+}
+
+func (p pairTracker) FinalizeProcessState(candidate ProcessState) ProcessState {
+	if p.run == nil || p.pairIndex < 0 {
+		return resolveTerminalProcessState(false, candidate)
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	ps := p.run.pairs[p.pairIndex]
+	if p.run.runState.finalized {
+		if ps == nil {
+			return ProcessStateInitializing
+		}
+		return ps.lifecycle.effectiveProcessState(false)
+	}
+	if ps != nil && ps.lifecycle.finalized {
+		return ps.lifecycle.effectiveProcessState(false)
+	}
+	return p.run.ensurePairLocked(p.pairIndex).lifecycle.finalize(candidate)
+}
+
+func (p pairTracker) ProcessState() ProcessState {
+	if p.run == nil || p.pairIndex < 0 {
+		return ProcessStateInitializing
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	inheritDraining := p.run.inheritDrainingLocked()
+	ps := p.run.pairs[p.pairIndex]
+	if ps == nil {
+		return (lifecycleState{}).effectiveProcessState(inheritDraining)
+	}
+	return ps.lifecycle.effectiveProcessState(inheritDraining)
+}
+
+func (p pairTracker) Phase() Phase {
+	if p.run == nil || p.pairIndex < 0 {
+		return ""
+	}
+	p.run.mu.Lock()
+	defer p.run.mu.Unlock()
+	ps := p.run.pairs[p.pairIndex]
+	if ps == nil {
+		return ""
+	}
+	return ps.lifecycle.phase
+}
+
 // RunTracker is a thread-safe Reporter implementation for multi-pair pipelines.
 // Both *RunTracker returned by NewRunTracker and zero-value &RunTracker{} are ready to use.
 // Calling methods on a nil *RunTracker is safe.
 type RunTracker struct {
 	mu        sync.Mutex
-	phase     Phase
-	draining  bool
-	hadError  bool
-	finalized bool
+	runState  lifecycleState
 	pairCount int
-	sources   map[pairSourceKey]PairCounterSource
+	pairs     map[int]*pairState
 }
 
 var (
 	_ PairCounterSource = PairCounterFunc(nil)
+	_ PairReporter      = NoopPairReporter{}
+	_ PairReporter      = pairTracker{}
 	_ Reporter          = NoopReporter{}
 	_ Reporter          = (*RunTracker)(nil)
 )
 
-// NewRunTracker initializes a RunTracker configured for pairCount pairs in PhaseStarting.
+// NewRunTracker initializes a RunTracker configured for pairCount pairs in
+// ProcessStateInitializing with no active execution phase.
 // Negative pairCount values are clamped to 0.
 func NewRunTracker(pairCount int) *RunTracker {
 	if pairCount < 0 {
 		pairCount = 0
 	}
 	return &RunTracker{
-		phase:     PhaseStarting,
 		pairCount: pairCount,
-		sources:   make(map[pairSourceKey]PairCounterSource),
+		pairs:     make(map[int]*pairState),
 	}
 }
 
-func (t *RunTracker) ensureInitLocked() {
-	if t.phase == "" {
-		t.phase = PhaseStarting
+func (t *RunTracker) inheritDrainingLocked() bool {
+	return !t.runState.finalized && t.runState.draining
+}
+
+func (t *RunTracker) ensurePairLocked(pairIndex int) *pairState {
+	if t.pairs == nil {
+		t.pairs = make(map[int]*pairState)
 	}
-	if t.sources == nil {
-		t.sources = make(map[pairSourceKey]PairCounterSource)
+	ps := t.pairs[pairIndex]
+	if ps == nil {
+		ps = &pairState{}
+		t.pairs[pairIndex] = ps
+	}
+	return ps
+}
+
+func (t *RunTracker) prunePairLocked(pairIndex int) {
+	if pairIndex < t.pairCount {
+		return
+	}
+	ps := t.pairs[pairIndex]
+	if ps != nil && ps.isDefault() {
+		delete(t.pairs, pairIndex)
 	}
 }
 
-func resolveTerminalPhase(hadError bool, candidate Phase) Phase {
-	if hadError || candidate == PhaseFailed {
-		return PhaseFailed
+// MarkRunning transitions the run lifecycle state to ProcessStateRunning unless
+// the run has already been finalized.
+func (t *RunTracker) MarkRunning() {
+	if t == nil {
+		return
 	}
-	if candidate == PhaseInterrupted {
-		return PhaseInterrupted
-	}
-	return PhaseDone
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.runState.markRunning()
 }
 
-// SetPhase records the current live operational phase of the run, allowing both
-// forward progression and backward transitions (such as recovery epoch rollovers).
-// Empty, overlay (DRAINING), and terminal (DONE, INTERRUPTED, FAILED) phases are
-// ignored so draining, failure, and terminal locking remain owned exclusively by
-// MarkDraining, RecordFailure, and FinalizePhase. Calls after FinalizePhase are no-ops.
+// SetPhase records the active run-scoped execution phase (or "" to clear it).
+// Non-empty valid execution phases also promote ProcessStateInitializing to
+// ProcessStateRunning. Legacy schema_version 1 lifecycle Phase constants are
+// ignored. Calls after FinalizeProcessState are no-ops.
 func (t *RunTracker) SetPhase(phase Phase) {
-	if t == nil || phase == "" {
-		return
-	}
-	switch phase {
-	case PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed:
+	if t == nil || isLegacyLifecyclePhase(phase) {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	t.phase = phase
+	t.runState.setPhase(phase)
 }
 
-// RegisterPairSource registers or replaces the counter source for (pairIndex, phase).
-// Passing a nil source unregisters the slot.
-func (t *RunTracker) RegisterPairSource(pairIndex int, phase Phase, source PairCounterSource) {
-	if t == nil || pairIndex < 0 || phase == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	key := pairSourceKey{pairIndex: pairIndex, phase: phase}
-	if source == nil {
-		delete(t.sources, key)
-		return
-	}
-	t.sources[key] = source
-}
-
-// ClearPairSources removes all registered counter sources for pairIndex.
-func (t *RunTracker) ClearPairSources(pairIndex int) {
+// Pair returns a PairReporter handle scoped to pairIndex without mutating state.
+// If t is nil or pairIndex < 0, NoopPairReporter{} is returned.
+func (t *RunTracker) Pair(pairIndex int) PairReporter {
 	if t == nil || pairIndex < 0 {
-		return
+		return NoopPairReporter{}
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	for key := range t.sources {
-		if key.pairIndex == pairIndex {
-			delete(t.sources, key)
-		}
-	}
+	return pairTracker{run: t, pairIndex: pairIndex}
 }
 
-// MarkDraining transitions live phase reporting to PhaseDraining unless a failure
-// was already recorded or the tracker has been finalized.
+// MarkDraining transitions live process state reporting to ProcessStateDraining
+// unless a failure was already recorded or the tracker has been finalized.
+// While the run is live and draining, non-finalized, non-failed pairs inherit
+// ProcessStateDraining while preserving their active execution Phase.
 func (t *RunTracker) MarkDraining() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	t.draining = true
+	t.runState.markDraining()
 }
 
-// RecordFailure marks the run as failed so live phase reporting returns PhaseFailed
-// and FinalizePhase preserves PhaseFailed precedence.
+// RecordFailure marks the run as failed so live process state reporting returns
+// ProcessStateFailed and FinalizeProcessState preserves ProcessStateFailed precedence.
 func (t *RunTracker) RecordFailure() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return
-	}
-	t.hadError = true
+	t.runState.recordFailure()
 }
 
-// FinalizePhase locks and returns the absorbing terminal phase using
-// FAILED > INTERRUPTED > DONE precedence. Subsequent calls and mutators are no-ops.
-func (t *RunTracker) FinalizePhase(candidate Phase) Phase {
+// FinalizeProcessState locks and returns the absorbing terminal process state
+// using FAILED > INTERRUPTED > DONE precedence. Finalizing to ProcessStateDone
+// clears the active Phase, whereas ProcessStateFailed and ProcessStateInterrupted
+// preserve the last active Phase. Subsequent mutators on the run and pairs are no-ops.
+func (t *RunTracker) FinalizeProcessState(candidate ProcessState) ProcessState {
 	if t == nil {
-		return resolveTerminalPhase(false, candidate)
+		return resolveTerminalProcessState(false, candidate)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ensureInitLocked()
-	if t.finalized {
-		return t.phase
-	}
-	t.phase = resolveTerminalPhase(t.hadError, candidate)
-	t.finalized = true
-	return t.phase
+	return t.runState.finalize(candidate)
 }
 
-func (t *RunTracker) effectivePhaseLocked() Phase {
-	if !t.finalized {
-		if t.hadError {
-			return PhaseFailed
-		}
-		if t.draining {
-			return PhaseDraining
-		}
+// ProcessState returns the effective lifecycle process state of the run.
+func (t *RunTracker) ProcessState() ProcessState {
+	if t == nil {
+		return ProcessStateInitializing
 	}
-	if t.phase == "" {
-		return PhaseStarting
-	}
-	return t.phase
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.runState.effectiveProcessState(false)
 }
 
-// Phase returns the effective lifecycle phase of the run.
+// Phase returns the active run-scoped execution phase, or "" when none is active.
 func (t *RunTracker) Phase() Phase {
 	if t == nil {
-		return PhaseStarting
+		return ""
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.effectivePhaseLocked()
+	return t.runState.phase
 }
 
-func (t *RunTracker) distinctPairCountLocked() int {
-	seen := make(map[int]struct{}, len(t.sources))
-	for key := range t.sources {
-		seen[key.pairIndex] = struct{}{}
-	}
-	return max(t.pairCount, len(seen))
-}
-
-// CollectRawCounters snapshots registered sources under lock, then invokes each
-// source outside the lock in deterministic (pairIndex, phase) order and sums counters.
+// CollectRawCounters snapshots run and per-pair state and registered sources under
+// lock, then invokes each source outside the lock in deterministic (pairIndex, phase)
+// order and populates per-pair and aggregated run-level counters.
 func (t *RunTracker) CollectRawCounters() RawCounters {
 	if t == nil {
-		return RawCounters{Phase: PhaseStarting}
+		return RawCounters{ProcessState: ProcessStateInitializing}
 	}
 
 	t.mu.Lock()
-	phase := t.effectivePhaseLocked()
-	pairCount := t.distinctPairCountLocked()
-	entries := make([]pairSourceEntry, 0, len(t.sources))
-	for key, source := range t.sources {
-		entries = append(entries, pairSourceEntry{
-			pairIndex: key.pairIndex,
-			phase:     key.phase,
-			source:    source,
+	runProcessState := t.runState.effectiveProcessState(false)
+	runPhase := t.runState.phase
+	inheritDraining := t.inheritDrainingLocked()
+
+	pairCap := max(t.pairCount, len(t.pairs))
+	var pairs []PairRawCounters
+	if pairCap > 0 {
+		pairs = make([]PairRawCounters, 0, pairCap)
+	}
+	for idx := range t.pairCount {
+		var ls lifecycleState
+		if ps := t.pairs[idx]; ps != nil {
+			ls = ps.lifecycle
+		}
+		pairs = append(pairs, PairRawCounters{
+			PairIndex:    idx,
+			ProcessState: ls.effectiveProcessState(inheritDraining),
+			Phase:        ls.phase,
 		})
+	}
+	var entries []pairSourceEntry
+	for idx, ps := range t.pairs {
+		if idx >= t.pairCount {
+			pairs = append(pairs, PairRawCounters{
+				PairIndex:    idx,
+				ProcessState: ps.lifecycle.effectiveProcessState(inheritDraining),
+				Phase:        ps.lifecycle.phase,
+			})
+		}
+		for phase, source := range ps.sources {
+			entries = append(entries, pairSourceEntry{
+				pairIndex: idx,
+				phase:     phase,
+				source:    source,
+			})
+		}
 	}
 	t.mu.Unlock()
 
+	slices.SortFunc(pairs, func(a, b PairRawCounters) int {
+		return cmp.Compare(a.PairIndex, b.PairIndex)
+	})
 	slices.SortFunc(entries, func(a, b pairSourceEntry) int {
 		if c := cmp.Compare(a.pairIndex, b.pairIndex); c != 0 {
 			return c
@@ -306,54 +581,77 @@ func (t *RunTracker) CollectRawCounters() RawCounters {
 		return cmp.Compare(a.phase, b.phase)
 	})
 
-	raw := RawCounters{
-		Phase:         phase,
-		DatabasePairs: pairCount,
-	}
+	pairPos := 0
 	for _, entry := range entries {
 		pc := entry.source.CollectPairCounters()
-		raw.Backfill.TargetDocs += pc.Backfill.TargetDocs
-		raw.Backfill.DocsRead += pc.Backfill.DocsRead
-		raw.Backfill.DocsApplied += pc.Backfill.DocsApplied
-		raw.Backfill.DocsFailed += pc.Backfill.DocsFailed
-		raw.Backfill.DuplicatesSkipped += pc.Backfill.DuplicatesSkipped
-		raw.Backfill.DocsDiscarded += pc.Backfill.DocsDiscarded
-		raw.Backfill.BytesRead += pc.Backfill.BytesRead
-		raw.Backfill.BatchesFlushed += pc.Backfill.BatchesFlushed
-		raw.Backfill.SequentialRetries += pc.Backfill.SequentialRetries
-
-		raw.CDC.EventsRead += pc.CDC.EventsRead
-		raw.CDC.EventsReceived += pc.CDC.EventsReceived
-		raw.CDC.EventsApplied += pc.CDC.EventsApplied
-		raw.CDC.EventsFailed += pc.CDC.EventsFailed
-		raw.CDC.DuplicatesSkipped += pc.CDC.DuplicatesSkipped
-		raw.CDC.UpdatedThenDeleted += pc.CDC.UpdatedThenDeleted
-		raw.CDC.BytesRead += pc.CDC.BytesRead
-		raw.CDC.BatchesFlushed += pc.CDC.BatchesFlushed
-		raw.CDC.SequentialRetries += pc.CDC.SequentialRetries
-		raw.CDC.InFlightEvents += pc.CDC.InFlightEvents
-
-		raw.DLQCount += pc.DLQCount
-		raw.DLQByCategory.Transient += pc.DLQByCategory.Transient
-		raw.DLQByCategory.Permanent += pc.DLQByCategory.Permanent
-		raw.DLQByCategory.Unknown += pc.DLQByCategory.Unknown
-		raw.Lag = raw.Lag.Add(pc.Lag)
-
-		if pc.DLQRetry != nil {
-			if raw.DLQRetry == nil {
-				raw.DLQRetry = &DLQRetryCounters{}
-			}
-			raw.DLQRetry.RecordsTotal += pc.DLQRetry.RecordsTotal
-			raw.DLQRetry.RecordsAttempted += pc.DLQRetry.RecordsAttempted
-			raw.DLQRetry.RecordsSucceeded += pc.DLQRetry.RecordsSucceeded
-			raw.DLQRetry.RecordsFailed += pc.DLQRetry.RecordsFailed
-			raw.DLQRetry.RecordsRemaining += pc.DLQRetry.RecordsRemaining
-			raw.DLQRetry.RecordsSkipped += pc.DLQRetry.RecordsSkipped
-			raw.DLQRetry.TargetPhase = mergeRetryMetadata(raw.DLQRetry.TargetPhase, pc.DLQRetry.TargetPhase)
-			raw.DLQRetry.ErrorCategoryFilter = mergeRetryMetadata(raw.DLQRetry.ErrorCategoryFilter, pc.DLQRetry.ErrorCategoryFilter)
+		for pairPos < len(pairs) && pairs[pairPos].PairIndex < entry.pairIndex {
+			pairPos++
+		}
+		if pairPos < len(pairs) && pairs[pairPos].PairIndex == entry.pairIndex {
+			addPairCounters(&pairs[pairPos].Counters, pc)
 		}
 	}
-	return raw
+
+	var total PairCounters
+	for i := range pairs {
+		addPairCounters(&total, pairs[i].Counters)
+	}
+
+	return RawCounters{
+		ProcessState:  runProcessState,
+		Phase:         runPhase,
+		DatabasePairs: len(pairs),
+		DLQCount:      total.DLQCount,
+		DLQByCategory: total.DLQByCategory,
+		Backfill:      total.Backfill,
+		CDC:           total.CDC,
+		DLQRetry:      total.DLQRetry,
+		Lag:           total.Lag,
+		Pairs:         pairs,
+	}
+}
+
+func addPairCounters(dst *PairCounters, src PairCounters) {
+	dst.Backfill.TargetDocs += src.Backfill.TargetDocs
+	dst.Backfill.DocsRead += src.Backfill.DocsRead
+	dst.Backfill.DocsApplied += src.Backfill.DocsApplied
+	dst.Backfill.DocsFailed += src.Backfill.DocsFailed
+	dst.Backfill.DuplicatesSkipped += src.Backfill.DuplicatesSkipped
+	dst.Backfill.DocsDiscarded += src.Backfill.DocsDiscarded
+	dst.Backfill.BytesRead += src.Backfill.BytesRead
+	dst.Backfill.BatchesFlushed += src.Backfill.BatchesFlushed
+	dst.Backfill.SequentialRetries += src.Backfill.SequentialRetries
+
+	dst.CDC.EventsRead += src.CDC.EventsRead
+	dst.CDC.EventsReceived += src.CDC.EventsReceived
+	dst.CDC.EventsApplied += src.CDC.EventsApplied
+	dst.CDC.EventsFailed += src.CDC.EventsFailed
+	dst.CDC.DuplicatesSkipped += src.CDC.DuplicatesSkipped
+	dst.CDC.UpdatedThenDeleted += src.CDC.UpdatedThenDeleted
+	dst.CDC.BytesRead += src.CDC.BytesRead
+	dst.CDC.BatchesFlushed += src.CDC.BatchesFlushed
+	dst.CDC.SequentialRetries += src.CDC.SequentialRetries
+	dst.CDC.InFlightEvents += src.CDC.InFlightEvents
+
+	dst.DLQCount += src.DLQCount
+	dst.DLQByCategory.Transient += src.DLQByCategory.Transient
+	dst.DLQByCategory.Permanent += src.DLQByCategory.Permanent
+	dst.DLQByCategory.Unknown += src.DLQByCategory.Unknown
+	dst.Lag = dst.Lag.Add(src.Lag)
+
+	if src.DLQRetry != nil {
+		if dst.DLQRetry == nil {
+			dst.DLQRetry = &DLQRetryCounters{}
+		}
+		dst.DLQRetry.RecordsTotal += src.DLQRetry.RecordsTotal
+		dst.DLQRetry.RecordsAttempted += src.DLQRetry.RecordsAttempted
+		dst.DLQRetry.RecordsSucceeded += src.DLQRetry.RecordsSucceeded
+		dst.DLQRetry.RecordsFailed += src.DLQRetry.RecordsFailed
+		dst.DLQRetry.RecordsRemaining += src.DLQRetry.RecordsRemaining
+		dst.DLQRetry.RecordsSkipped += src.DLQRetry.RecordsSkipped
+		dst.DLQRetry.TargetPhase = mergeRetryMetadata(dst.DLQRetry.TargetPhase, src.DLQRetry.TargetPhase)
+		dst.DLQRetry.ErrorCategoryFilter = mergeRetryMetadata(dst.DLQRetry.ErrorCategoryFilter, src.DLQRetry.ErrorCategoryFilter)
+	}
 }
 
 func mergeRetryMetadata(cur, next string) string {
