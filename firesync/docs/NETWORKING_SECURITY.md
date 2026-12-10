@@ -59,7 +59,7 @@ gcloud compute instances create "$VM_NAME" \
 ```
 
 > [!NOTE]
-> If the VM also needs to clone GitHub or download Go without an external IP, temporarily attach Cloud NAT during installation or build the FireSync binary on an isolated build machine and copy the binary to the private VM over IAP (`gcloud compute scp --tunnel-through-iap`).
+> If the VM also needs to download the release archive from GitHub or download Go without an external IP, temporarily attach Cloud NAT during installation or build the FireSync binary on an isolated build machine and copy the binary to the private VM over IAP (`gcloud compute scp --tunnel-through-iap`).
 
 ### VPC Service Controls and Restricted VIPs
 
