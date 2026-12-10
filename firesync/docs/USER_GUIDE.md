@@ -1,6 +1,6 @@
 # FireSync End-to-End Migration Runbook
 
-This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firesync-${FIRESYNC_VERSION}/firesync` so state files stay in one place.
+This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firesync-${FIRESYNC_VERSION}/firesync` (set in Step 3) so state files stay in one place.
 
 ## Order of Execution
 
@@ -125,7 +125,7 @@ curl -LO "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
 sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf "go${GO_VERSION}.linux-amd64.tar.gz"
 echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.profile && source ~/.profile
 # Check https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases for newer releases.
-FIRESYNC_VERSION="2026.12.10.00"
+export FIRESYNC_VERSION="2026.12.10.00"
 curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-src.tar.gz"
 curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt"
 sha256sum --ignore-missing -c "firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt" && \
@@ -380,7 +380,7 @@ Inspect the failure reason in the DLQ file on the **Migration VM**. Because `-mo
 
 ## Recovery and Tuning
 
-- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `firesync.lock`; the OS releases the lock automatically on exit or crash). Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position.
+- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position.
 - **Expired oplog**: On `ChangeStreamHistoryLost`, CDC stops immediately with exit code 1 rather than skipping changes. Because backfill skips existing documents and does not remove deleted ones, empty the target Firestore collections or switch to a fresh database. Then clear local state files with `rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*` and restart from Step 5.1 through Step 5.4.
 - **Backfill tuning between restarts**: You can adjust backfill parallelism settings between backfill runs. See [Parallel Backfill](CONFIGURATION.md#parallel-backfill-for-large-collections) for options.
 - **CDC partition tuning**: Settle `incrementalStreamPartitions` during Step 4. Changing it between CDC restarts forces replay from the oldest saved partition position, which must still be inside the source oplog window. See [Configuration Reference](CONFIGURATION.md) and [Telemetry & Statistics Guide](README_STATS.md).

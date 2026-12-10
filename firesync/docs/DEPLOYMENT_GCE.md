@@ -164,7 +164,7 @@ go version
 Then download, verify, extract, and build the pinned FireSync source release (check the [Releases](https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases) page for newer `firesync/*` versions):
 
 ```bash
-FIRESYNC_VERSION="2026.12.10.00"
+export FIRESYNC_VERSION="2026.12.10.00"
 curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-src.tar.gz"
 curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt"
 sha256sum --ignore-missing -c "firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt" && \
