@@ -148,7 +148,7 @@ Run the remaining steps on the VM.
 
 ## 6. Install Go and build FireSync
 
-FireSync needs Go 1.25 or later. The `golang-go` package of Ubuntu 24.04 is older, so install Go from [go.dev](https://go.dev/doc/install):
+FireSync needs Go 1.26 or later. The `golang-go` package of Ubuntu 24.04 is older, so install Go from [go.dev](https://go.dev/doc/install):
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git tmux

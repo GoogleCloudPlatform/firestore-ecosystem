@@ -36,9 +36,7 @@ func staticPairSource(pc PairCounters) PairCounterFunc {
 }
 
 func exerciseAllMutators(r Reporter) {
-	r.SetRunPhase(PhaseStreamingCDC)
-	r.SetPairPhase(0, PhaseStreamingCDC)
-	r.ResetPairPhase(0, PhaseStarting)
+	r.SetPhase(PhaseStreamingCDC)
 	r.RegisterPairSource(0, PhaseStreamingCDC, staticPairSource(PairCounters{
 		CDC: CDCCounters{EventsApplied: 99},
 	}))
@@ -47,119 +45,60 @@ func exerciseAllMutators(r Reporter) {
 	r.RecordFailure()
 }
 
-func TestRunTrackerMultiPairLifecycle(t *testing.T) {
+func TestRunTrackerSetPhaseLifecycle(t *testing.T) {
 	t.Parallel()
 
 	tracker := NewRunTracker(2)
 	assertReporterPhase(t, tracker, PhaseStarting, "initial")
 
-	tracker.SetRunPhase(PhasePreflight)
-	assertReporterPhase(t, tracker, PhasePreflight, "after SetRunPhase(PREFLIGHT)")
+	for _, next := range []Phase{
+		PhasePreflight,
+		PhaseCaptureResumeToken,
+		PhaseBackfill,
+		PhaseRetryDLQ,
+		PhaseStreamingCDC,
+	} {
+		tracker.SetPhase(next)
+		assertReporterPhase(t, tracker, next, fmt.Sprintf("forward SetPhase(%s)", next))
+	}
 
-	tracker.SetPairPhase(0, PhaseCaptureResumeToken)
-	assertReporterPhase(t, tracker, PhaseCaptureResumeToken, "pair 0 CAPTURE_RESUME_TOKEN")
+	// Backward transitions (such as recovery epoch rollovers) and custom live phases are accepted.
+	tracker.SetPhase(PhaseCaptureResumeToken)
+	assertReporterPhase(t, tracker, PhaseCaptureResumeToken, "backward rollover SetPhase(CAPTURE_RESUME_TOKEN)")
 
-	tracker.SetPairPhase(0, PhaseBackfill)
-	assertReporterPhase(t, tracker, PhaseBackfill, "pair 0 BACKFILL")
-
-	// Earliest active work phase wins: BACKFILL < RETRY_DLQ.
-	tracker.SetPairPhase(1, PhaseRetryDLQ)
-	assertReporterPhase(t, tracker, PhaseBackfill, "pair 0 BACKFILL + pair 1 RETRY_DLQ")
-
-	tracker.SetPairPhase(0, PhaseRetryDLQ)
-	assertReporterPhase(t, tracker, PhaseRetryDLQ, "both pairs RETRY_DLQ")
-
-	// STREAMING_CDC waits until no pair remains in active work or pre-work.
-	tracker.SetPairPhase(0, PhaseStreamingCDC)
-	assertReporterPhase(t, tracker, PhaseRetryDLQ, "pair 0 STREAMING_CDC while pair 1 RETRY_DLQ")
-
-	tracker.SetPairPhase(1, PhaseStreamingCDC)
-	assertReporterPhase(t, tracker, PhaseStreamingCDC, "both pairs STREAMING_CDC")
-
-	// Marking all pairs DONE holds the live phase until FinalizePhase locks DONE.
-	tracker.SetPairPhase(0, PhaseDone)
-	tracker.SetPairPhase(1, PhaseDone)
-	assertReporterPhase(t, tracker, PhaseStreamingCDC, "pairs DONE before FinalizePhase")
+	custom := Phase("CUSTOM_LIVE_STEP")
+	tracker.SetPhase(custom)
+	assertReporterPhase(t, tracker, custom, "custom live phase")
 
 	if got := tracker.FinalizePhase(PhaseDone); got != PhaseDone {
 		t.Fatalf("FinalizePhase(DONE) = %q, want %q", got, PhaseDone)
 	}
 	assertReporterPhase(t, tracker, PhaseDone, "after FinalizePhase(DONE)")
+
+	// Post-finalize SetPhase is a no-op.
+	tracker.SetPhase(PhaseBackfill)
+	assertReporterPhase(t, tracker, PhaseDone, "post-finalize SetPhase(BACKFILL)")
 }
 
-func TestRunTrackerNonFlappingProgressionAndModeGating(t *testing.T) {
+func TestRunTrackerSetPhaseIgnoresEmptyOverlayAndTerminalPhases(t *testing.T) {
 	t.Parallel()
 
-	t.Run("staggered forward progression never flaps backward", func(t *testing.T) {
-		t.Parallel()
+	tracker := NewRunTracker(1)
+	tracker.SetPhase(PhaseBackfill)
+	assertReporterPhase(t, tracker, PhaseBackfill, "initial live phase")
 
-		tracker := NewRunTracker(2)
-		tracker.SetRunPhase(PhasePreflight)
-		tracker.SetPairPhase(0, PhaseBackfill)
-		assertReporterPhase(t, tracker, PhaseBackfill, "initial")
+	for _, ignored := range []Phase{"", PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed} {
+		tracker.SetPhase(ignored)
+		assertReporterPhase(t, tracker, PhaseBackfill, fmt.Sprintf("after ignored SetPhase(%q)", ignored))
+	}
 
-		// Pair 1 reports CAPTURE_RESUME_TOKEN after pair 0 already reached BACKFILL.
-		tracker.SetPairPhase(1, PhaseCaptureResumeToken)
-		assertReporterPhase(t, tracker, PhaseBackfill, "after staggered CAPTURE_RESUME_TOKEN")
+	// Verify terminal lock state was not engaged by ignored terminal phases.
+	tracker.SetPhase(PhaseStreamingCDC)
+	assertReporterPhase(t, tracker, PhaseStreamingCDC, "valid SetPhase after ignored phases")
 
-		tracker.SetPairPhase(1, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhaseBackfill, "pair 1 STREAMING_CDC while pair 0 BACKFILL")
-
-		tracker.SetPairPhase(0, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhaseStreamingCDC, "all pairs STREAMING_CDC")
-	})
-
-	t.Run("cdc-only waits for pre-work pairs before streaming", func(t *testing.T) {
-		t.Parallel()
-
-		tracker := NewRunTracker(2)
-		tracker.SetRunPhase(PhasePreflight)
-
-		tracker.SetPairPhase(0, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhasePreflight, "pair 0 STREAMING_CDC while pair 1 STARTING")
-
-		tracker.SetPairPhase(1, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhaseStreamingCDC, "both pairs STREAMING_CDC")
-	})
-
-	t.Run("done index-only pair does not block active pair progression", func(t *testing.T) {
-		t.Parallel()
-
-		tracker := NewRunTracker(2)
-		tracker.SetPairPhase(0, PhaseDone)
-		assertReporterPhase(t, tracker, PhaseStarting, "pair 0 DONE")
-
-		tracker.SetPairPhase(1, PhasePreflight)
-		assertReporterPhase(t, tracker, PhasePreflight, "pair 1 PREFLIGHT")
-
-		tracker.SetPairPhase(1, PhaseBackfill)
-		assertReporterPhase(t, tracker, PhaseBackfill, "pair 1 BACKFILL")
-
-		tracker.SetPairPhase(1, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhaseStreamingCDC, "pair 1 STREAMING_CDC")
-	})
-
-	t.Run("lower-rank SetPairPhase and SetRunPhase do not regress", func(t *testing.T) {
-		t.Parallel()
-
-		tracker := NewRunTracker(2)
-		tracker.SetPairPhase(0, PhaseStreamingCDC)
-		tracker.SetPairPhase(1, PhaseBackfill)
-		assertReporterPhase(t, tracker, PhaseBackfill, "initial")
-
-		// Lower-rank SetPairPhase on already-advanced pair 0 is ignored and does not block STREAMING_CDC.
-		tracker.SetPairPhase(0, PhaseBackfill)
-		tracker.SetPairPhase(1, PhaseStreamingCDC)
-		assertReporterPhase(t, tracker, PhaseStreamingCDC, "after lower-rank SetPairPhase(0, BACKFILL) and pair 1 STREAMING_CDC")
-
-		// Lower-rank SetRunPhase and non-live SetRunPhase(PhaseDone) are ignored.
-		runTracker := NewRunTracker(1)
-		runTracker.SetRunPhase(PhaseBackfill)
-		runTracker.SetRunPhase(PhasePreflight)
-		assertReporterPhase(t, runTracker, PhaseBackfill, "after lower-rank SetRunPhase(PREFLIGHT)")
-		runTracker.SetRunPhase(PhaseDone)
-		assertReporterPhase(t, runTracker, PhaseBackfill, "after SetRunPhase(DONE)")
-	})
+	if got := tracker.FinalizePhase(PhaseDone); got != PhaseDone {
+		t.Fatalf("FinalizePhase(DONE) = %q, want %q", got, PhaseDone)
+	}
 }
 
 func TestRunTrackerMultiPhaseAggregationOrderAndUnregister(t *testing.T) {
@@ -515,18 +454,18 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 	})
 }
 
-func TestRunTrackerClearPairSourcesAndResetPairPhase(t *testing.T) {
+func TestRunTrackerClearPairSources(t *testing.T) {
 	t.Parallel()
 
 	tracker := NewRunTracker(2)
-	tracker.SetPairPhase(0, PhaseStreamingCDC)
-	tracker.SetPairPhase(1, PhaseStreamingCDC)
+	tracker.SetPhase(PhaseStreamingCDC)
 	tracker.RegisterPairSource(0, PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 100}}))
 	tracker.RegisterPairSource(0, PhaseStreamingCDC, staticPairSource(PairCounters{CDC: CDCCounters{EventsApplied: 20}}))
 	tracker.RegisterPairSource(1, PhaseStreamingCDC, staticPairSource(PairCounters{CDC: CDCCounters{EventsApplied: 50}}))
 
 	// ClearPairSources(0) clears only pair 0 sources and keeps phase & pair 1 intact.
 	tracker.ClearPairSources(0)
+	tracker.ClearPairSources(-1)
 	gotAfterClear := tracker.CollectRawCounters()
 	wantAfterClear := RawCounters{
 		Phase:         PhaseStreamingCDC,
@@ -536,38 +475,6 @@ func TestRunTrackerClearPairSourcesAndResetPairPhase(t *testing.T) {
 	if diff := cmp.Diff(wantAfterClear, gotAfterClear); diff != "" {
 		t.Fatalf("after ClearPairSources(0) mismatch (-want +got):\n%s", diff)
 	}
-
-	// Re-register pair 0 source, then verify invalid ResetPairPhase does NOT clear sources.
-	tracker.RegisterPairSource(0, PhaseStreamingCDC, staticPairSource(PairCounters{CDC: CDCCounters{EventsApplied: 30}}))
-	for _, invalid := range []Phase{PhaseFailed, PhaseDraining, PhaseInterrupted, "", Phase("UNKNOWN")} {
-		tracker.ResetPairPhase(0, invalid)
-	}
-	if got := tracker.CollectRawCounters(); got.Phase != PhaseStreamingCDC || got.CDC.EventsApplied != 80 {
-		t.Fatalf("invalid ResetPairPhase mutated state: %+v", got)
-	}
-
-	// Valid ResetPairPhase(0, PhaseCaptureResumeToken) atomically clears pair 0 and regresses run phase.
-	tracker.ResetPairPhase(0, PhaseCaptureResumeToken)
-	gotAfterReset := tracker.CollectRawCounters()
-	wantAfterReset := RawCounters{
-		Phase:         PhaseCaptureResumeToken,
-		DatabasePairs: 2,
-		CDC:           CDCCounters{EventsApplied: 50},
-	}
-	if diff := cmp.Diff(wantAfterReset, gotAfterReset); diff != "" {
-		t.Fatalf("after ResetPairPhase(0, CAPTURE_RESUME_TOKEN) mismatch (-want +got):\n%s", diff)
-	}
-
-	tracker.SetPairPhase(0, PhaseBackfill)
-	assertReporterPhase(t, tracker, PhaseBackfill, "recovery BACKFILL")
-	tracker.SetPairPhase(0, PhaseStreamingCDC)
-	assertReporterPhase(t, tracker, PhaseStreamingCDC, "recovery STREAMING_CDC")
-
-	// Resetting back to PhasePreflight and PhaseStarting also regresses run phase cleanly.
-	tracker.ResetPairPhase(0, PhasePreflight)
-	assertReporterPhase(t, tracker, PhasePreflight, "after ResetPairPhase(0, PREFLIGHT)")
-	tracker.ResetPairPhase(0, PhaseStarting)
-	assertReporterPhase(t, tracker, PhaseStarting, "after ResetPairPhase(0, STARTING)")
 }
 
 func TestRunTrackerOverlaysAndFinalizePrecedence(t *testing.T) {
@@ -638,7 +545,7 @@ func TestRunTrackerOverlaysAndFinalizePrecedence(t *testing.T) {
 			t.Parallel()
 
 			tracker := NewRunTracker(1)
-			tracker.SetPairPhase(0, PhaseBackfill)
+			tracker.SetPhase(PhaseBackfill)
 			tracker.RegisterPairSource(0, PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsApplied: 42}}))
 			if tc.failFirst {
 				if tc.fail {
@@ -680,6 +587,22 @@ func TestRunTrackerOverlaysAndFinalizePrecedence(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("SetPhase does not override draining or failure overlay", func(t *testing.T) {
+		t.Parallel()
+
+		drainingTracker := NewRunTracker(1)
+		drainingTracker.SetPhase(PhaseBackfill)
+		drainingTracker.MarkDraining()
+		drainingTracker.SetPhase(PhaseStreamingCDC)
+		assertReporterPhase(t, drainingTracker, PhaseDraining, "SetPhase while draining")
+
+		failedTracker := NewRunTracker(1)
+		failedTracker.SetPhase(PhaseBackfill)
+		failedTracker.RecordFailure()
+		failedTracker.SetPhase(PhaseStreamingCDC)
+		assertReporterPhase(t, failedTracker, PhaseFailed, "SetPhase after RecordFailure")
+	})
 }
 
 func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
@@ -703,10 +626,10 @@ func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
 
 	gate.waitEntered(t)
 
-	// While CollectRawCounters is blocked inside the callback, SetPairPhase and Phase must not block.
+	// While CollectRawCounters is blocked inside the callback, SetPhase and Phase must not block.
 	mutatorDone := make(chan Phase, 1)
 	go func() {
-		tracker.SetPairPhase(0, PhaseBackfill)
+		tracker.SetPhase(PhaseBackfill)
 		mutatorDone <- tracker.Phase()
 	}()
 
@@ -716,7 +639,7 @@ func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
 			t.Fatalf("concurrent Phase() = %q, want %q", got, PhaseBackfill)
 		}
 	case <-time.After(testSyncTimeout):
-		t.Fatal("timed out on concurrent SetPairPhase/Phase while callback was blocked")
+		t.Fatal("timed out on concurrent SetPhase/Phase while callback was blocked")
 	}
 
 	gate.release()
@@ -761,35 +684,47 @@ func TestRunTrackerNilZeroValueInvalidInputsAndNoopReporter(t *testing.T) {
 			t.Fatalf("zero-value initial CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
 
-		// First-time SetPairPhase(0, PhaseStarting) must properly record pair 0.
-		zero.SetPairPhase(0, PhaseStarting)
+		// DatabasePairs dynamically reflects distinct registered pairIndex and shrinks on ClearPairSources.
+		zero.RegisterPairSource(0, PhaseBackfill, staticPairSource(PairCounters{}))
+		zero.RegisterPairSource(2, PhaseStreamingCDC, staticPairSource(PairCounters{}))
+		if got := zero.CollectRawCounters().DatabasePairs; got != 2 {
+			t.Fatalf("after registering pairs 0 and 2 DatabasePairs = %d, want 2", got)
+		}
+		zero.ClearPairSources(2)
 		if got := zero.CollectRawCounters().DatabasePairs; got != 1 {
-			t.Fatalf("after SetPairPhase(0, STARTING) DatabasePairs = %d, want 1", got)
+			t.Fatalf("after ClearPairSources(2) DatabasePairs = %d, want 1", got)
+		}
+		zero.ClearPairSources(0)
+		if got := zero.CollectRawCounters().DatabasePairs; got != 0 {
+			t.Fatalf("after ClearPairSources(0) DatabasePairs = %d, want 0", got)
 		}
 
 		// Invalid inputs are ignored without mutating state.
-		zero.SetPairPhase(-1, PhaseBackfill)
-		zero.ResetPairPhase(-1, PhaseStarting)
-		zero.RegisterPairSource(-1, PhaseBackfill, PairCounterFunc(func() PairCounters { return PairCounters{} }))
-		zero.RegisterPairSource(0, "", PairCounterFunc(func() PairCounters { return PairCounters{} }))
+		zero.RegisterPairSource(-1, PhaseBackfill, staticPairSource(PairCounters{}))
+		zero.RegisterPairSource(0, "", staticPairSource(PairCounters{}))
 		zero.ClearPairSources(-1)
-		for _, bad := range []Phase{PhaseDraining, PhaseInterrupted, PhaseFailed, "", Phase("BOGUS")} {
-			zero.SetRunPhase(bad)
-			zero.SetPairPhase(0, bad)
+		if got := zero.CollectRawCounters().DatabasePairs; got != 0 {
+			t.Fatalf("after invalid source calls DatabasePairs = %d, want 0", got)
 		}
-		zero.SetRunPhase(PhaseDone)
-		assertReporterPhase(t, zero, PhaseStarting, "after invalid inputs")
+		for _, bad := range []Phase{PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed, ""} {
+			zero.SetPhase(bad)
+		}
+		assertReporterPhase(t, zero, PhaseStarting, "after invalid SetPhase inputs")
 
-		zero.SetPairPhase(0, PhasePreflight)
-		assertReporterPhase(t, zero, PhasePreflight, "after SetPairPhase(0, PREFLIGHT)")
+		zero.SetPhase(PhasePreflight)
+		assertReporterPhase(t, zero, PhasePreflight, "after SetPhase(PREFLIGHT)")
 
 		clamped := NewRunTracker(-3)
 		if got := clamped.CollectRawCounters().DatabasePairs; got != 0 {
 			t.Fatalf("NewRunTracker(-3) DatabasePairs = %d, want 0", got)
 		}
-		clamped.SetPairPhase(0, PhaseStarting)
+		clamped.RegisterPairSource(0, PhaseStarting, staticPairSource(PairCounters{}))
 		if got := clamped.CollectRawCounters().DatabasePairs; got != 1 {
-			t.Fatalf("NewRunTracker(-3) after SetPairPhase(0, STARTING) DatabasePairs = %d, want 1", got)
+			t.Fatalf("NewRunTracker(-3) after RegisterPairSource DatabasePairs = %d, want 1", got)
+		}
+		clamped.ClearPairSources(0)
+		if got := clamped.CollectRawCounters().DatabasePairs; got != 0 {
+			t.Fatalf("NewRunTracker(-3) after ClearPairSources DatabasePairs = %d, want 0", got)
 		}
 	})
 
@@ -827,7 +762,7 @@ func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	meta := Metadata{PID: 4321, Mode: "live", DryRun: false}
 
 	tracker := NewRunTracker(1)
-	tracker.SetRunPhase(PhasePreflight)
+	tracker.SetPhase(PhasePreflight)
 
 	assertSnapshotJSON := func(snap Snapshot, wantPhase Phase, wantDLQRetry bool) {
 		t.Helper()
@@ -858,7 +793,7 @@ func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	snapPreflight := rt.Compute(t0.Add(time.Second), meta, tracker.CollectRawCounters())
 	assertSnapshotJSON(snapPreflight, PhasePreflight, false)
 
-	tracker.SetPairPhase(0, PhaseCaptureResumeToken)
+	tracker.SetPhase(PhaseCaptureResumeToken)
 	tracker.RegisterPairSource(0, PhaseRetryDLQ, staticPairSource(PairCounters{
 		DLQRetry: &DLQRetryCounters{
 			TargetPhase:         "BACKFILL",
@@ -893,13 +828,15 @@ func TestRunTrackerConcurrentStress(t *testing.T) {
 				PhaseBackfill,
 				PhaseRetryDLQ,
 				PhaseStreamingCDC,
+				PhaseDraining,
 				PhaseDone,
+				PhaseFailed,
+				"",
 			}
 			for i := range iterations {
 				pair := (workerID + i) % 4
 				p := phases[i%len(phases)]
-				tracker.SetRunPhase(PhasePreflight)
-				tracker.SetPairPhase(pair, p)
+				tracker.SetPhase(p)
 				tracker.RegisterPairSource(pair, p, staticPairSource(PairCounters{
 					Backfill: BackfillCounters{DocsRead: 1},
 					CDC:      CDCCounters{EventsRead: 1},
@@ -910,7 +847,7 @@ func TestRunTrackerConcurrentStress(t *testing.T) {
 					},
 				}))
 				if i%11 == 0 {
-					tracker.ResetPairPhase(pair, PhaseCaptureResumeToken)
+					tracker.SetPhase(PhaseCaptureResumeToken)
 				}
 				if i%13 == 0 {
 					tracker.ClearPairSources(pair)
