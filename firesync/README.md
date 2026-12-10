@@ -6,7 +6,7 @@ For a production migration, follow the **[User Guide](docs/USER_GUIDE.md)**.
 
 ## Prerequisites
 
-- **Go** 1.25 or later, to build the tool.
+- **Go** 1.26 or later, to build the tool.
 - **Source MongoDB**
   - Version `4.0.21+`, `4.2.10+`, `4.4.2+`, or `5.0`–`8.0`. `3.6` and unpatched `4.x` releases are rejected at startup.
   - MongoDB `6.0+` when `-full-document-mode` is `whenAvailable` or `required`.
