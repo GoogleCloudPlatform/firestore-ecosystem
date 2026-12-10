@@ -140,6 +140,20 @@ func (e *ExecutionEnv) Reporter() telemetry.Reporter {
 	return e.Telemetry
 }
 
+// PairReporter returns the pair-scoped telemetry reporter for e.PairIndex by
+// delegating to e.Reporter().Pair(e.PairIndex). Returns telemetry.NoopPairReporter{}
+// when e is nil, e.PairIndex < 0 (such as run-scoped steps), e.Telemetry is nil,
+// or the underlying Reporter returns nil.
+func (e *ExecutionEnv) PairReporter() telemetry.PairReporter {
+	if e == nil || e.PairIndex < 0 {
+		return telemetry.NoopPairReporter{}
+	}
+	if pr := e.Reporter().Pair(e.PairIndex); pr != nil {
+		return pr
+	}
+	return telemetry.NoopPairReporter{}
+}
+
 // Logger returns e.Log when usable, or allocates a fresh discard logger writing to io.Discard
 // whenever e, e.Log, or e.Log.Logger is nil without mutating e or sharing mutable state.
 func (e *ExecutionEnv) Logger() *logger.Logger {

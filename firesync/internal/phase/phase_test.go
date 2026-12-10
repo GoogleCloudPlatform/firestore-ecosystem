@@ -42,14 +42,25 @@ func (s *stubDLQInspector) CountUnresolved(_ context.Context, _ int, _ string) (
 	return s.count, nil
 }
 
+type nilPairReporter struct {
+	telemetry.NoopReporter
+}
+
+func (nilPairReporter) Pair(int) telemetry.PairReporter { return nil }
+
 func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 	t.Parallel()
 
 	var nilEnv *phase.ExecutionEnv
 	if got := nilEnv.Reporter(); got != (telemetry.NoopReporter{}) {
 		t.Fatalf("nilEnv.Reporter() = %T (%v), want telemetry.NoopReporter{}", got, got)
-	} else if p := got.Phase(); p != telemetry.PhaseStarting {
-		t.Fatalf("nilEnv.Reporter().Phase() = %q, want %q", p, telemetry.PhaseStarting)
+	} else {
+		if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
+			t.Fatalf("nilEnv.Reporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+		}
+		if p := got.Phase(); p != "" {
+			t.Fatalf("nilEnv.Reporter().Phase() = %q, want %q", p, "")
+		}
 	}
 
 	emptyEnv := &phase.ExecutionEnv{}
@@ -57,8 +68,11 @@ func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 	if got != (telemetry.NoopReporter{}) {
 		t.Fatalf("emptyEnv.Reporter() = %T (%v), want telemetry.NoopReporter{}", got, got)
 	}
-	if p := got.Phase(); p != telemetry.PhaseStarting {
-		t.Fatalf("emptyEnv.Reporter().Phase() = %q, want %q", p, telemetry.PhaseStarting)
+	if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("emptyEnv.Reporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := got.Phase(); p != "" {
+		t.Fatalf("emptyEnv.Reporter().Phase() = %q, want %q", p, "")
 	}
 	if emptyEnv.Telemetry != nil {
 		t.Fatalf("emptyEnv.Telemetry = %v, want nil (unchanged)", emptyEnv.Telemetry)
@@ -86,8 +100,131 @@ func TestExecutionEnv_Reporter_PreservesTypedNilTrackerSafely(t *testing.T) {
 	if got != typedNil {
 		t.Fatalf("env.Reporter() = %T, want typed-nil *telemetry.RunTracker", got)
 	}
-	if p := got.Phase(); p != telemetry.PhaseStarting {
-		t.Fatalf("typedNil.Phase() = %q, want %q", p, telemetry.PhaseStarting)
+	if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("typedNil.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := got.Phase(); p != "" {
+		t.Fatalf("typedNil.Phase() = %q, want %q", p, "")
+	}
+}
+
+func TestExecutionEnv_PairReporter_DefaultsToNoopWhenNilUnsetOrNegativePairIndex(t *testing.T) {
+	t.Parallel()
+
+	var nilEnv *phase.ExecutionEnv
+	nilPR := nilEnv.PairReporter()
+	if nilPR != (telemetry.NoopPairReporter{}) {
+		t.Fatalf("nilEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", nilPR, nilPR)
+	}
+	if ps := nilPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("nilEnv.PairReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := nilPR.Phase(); p != "" {
+		t.Fatalf("nilEnv.PairReporter().Phase() = %q, want %q", p, "")
+	}
+
+	unsetEnv := &phase.ExecutionEnv{PairIndex: 0}
+	unsetPR := unsetEnv.PairReporter()
+	if unsetPR != (telemetry.NoopPairReporter{}) {
+		t.Fatalf("unsetEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", unsetPR, unsetPR)
+	}
+	if ps := unsetPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("unsetEnv.PairReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := unsetPR.Phase(); p != "" {
+		t.Fatalf("unsetEnv.PairReporter().Phase() = %q, want %q", p, "")
+	}
+	if unsetEnv.Telemetry != nil {
+		t.Fatalf("unsetEnv.Telemetry = %v, want nil (unchanged)", unsetEnv.Telemetry)
+	}
+
+	for _, pairIdx := range []int{-1, -3} {
+		tracker := telemetry.NewRunTracker(1)
+		env := &phase.ExecutionEnv{PairIndex: pairIdx, Telemetry: tracker}
+		pr := env.PairReporter()
+		if pr != (telemetry.NoopPairReporter{}) {
+			t.Fatalf("env(PairIndex=%d).PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", pairIdx, pr, pr)
+		}
+		if ps := pr.ProcessState(); ps != telemetry.ProcessStateInitializing {
+			t.Fatalf("env(PairIndex=%d).PairReporter().ProcessState() = %q, want %q", pairIdx, ps, telemetry.ProcessStateInitializing)
+		}
+		if p := pr.Phase(); p != "" {
+			t.Fatalf("env(PairIndex=%d).PairReporter().Phase() = %q, want %q", pairIdx, p, "")
+		}
+
+		// Mutating the returned noop reporter must not mutate tracker or env.Telemetry.
+		pr.MarkRunning()
+		pr.SetPhase(telemetry.PhaseBackfill)
+		if env.Telemetry != tracker {
+			t.Fatalf("env(PairIndex=%d).Telemetry mutated", pairIdx)
+		}
+		raw := tracker.CollectRawCounters()
+		if len(raw.Pairs) != 1 || raw.Pairs[0].ProcessState != telemetry.ProcessStateInitializing || raw.Pairs[0].Phase != "" {
+			t.Fatalf("env(PairIndex=%d).PairReporter() mutated tracker pairs: %+v", pairIdx, raw.Pairs)
+		}
+	}
+}
+
+func TestExecutionEnv_PairReporter_RoutesToConfiguredPair(t *testing.T) {
+	t.Parallel()
+
+	tracker := telemetry.NewRunTracker(2)
+	env := &phase.ExecutionEnv{PairIndex: 1, Telemetry: tracker}
+
+	pr := env.PairReporter()
+	pr.SetPhase(telemetry.PhaseBackfill)
+	pr.RegisterSource(telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
+		return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: 42}}
+	}))
+
+	raw := tracker.CollectRawCounters()
+	if len(raw.Pairs) != 2 {
+		t.Fatalf("len(raw.Pairs) = %d, want 2", len(raw.Pairs))
+	}
+	if raw.Pairs[0].PairIndex != 0 ||
+		raw.Pairs[0].ProcessState != telemetry.ProcessStateInitializing ||
+		raw.Pairs[0].Phase != "" ||
+		raw.Pairs[0].Counters.Backfill.DocsApplied != 0 {
+		t.Fatalf("raw.Pairs[0] = %+v, want PairIndex=0 INITIALIZING phase=\"\" DocsApplied=0", raw.Pairs[0])
+	}
+	if raw.Pairs[1].PairIndex != 1 ||
+		raw.Pairs[1].ProcessState != telemetry.ProcessStateRunning ||
+		raw.Pairs[1].Phase != telemetry.PhaseBackfill ||
+		raw.Pairs[1].Counters.Backfill.DocsApplied != 42 {
+		t.Fatalf("raw.Pairs[1] = %+v, want PairIndex=1 RUNNING phase=BACKFILL DocsApplied=42", raw.Pairs[1])
+	}
+}
+
+func TestExecutionEnv_PairReporter_HandlesTypedNilAndNilPairReturn(t *testing.T) {
+	t.Parallel()
+
+	var typedNil *telemetry.RunTracker
+	typedNilEnv := &phase.ExecutionEnv{PairIndex: 0, Telemetry: typedNil}
+	typedNilPR := typedNilEnv.PairReporter()
+	if typedNilPR != (telemetry.NoopPairReporter{}) {
+		t.Fatalf("typedNilEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", typedNilPR, typedNilPR)
+	}
+	typedNilPR.MarkRunning()
+	typedNilPR.SetPhase(telemetry.PhaseBackfill)
+	if ps := typedNilPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("typedNilPR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := typedNilPR.Phase(); p != "" {
+		t.Fatalf("typedNilPR.Phase() = %q, want %q", p, "")
+	}
+
+	nilPairEnv := &phase.ExecutionEnv{PairIndex: 0, Telemetry: nilPairReporter{}}
+	nilPairPR := nilPairEnv.PairReporter()
+	if nilPairPR != (telemetry.NoopPairReporter{}) {
+		t.Fatalf("nilPairEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", nilPairPR, nilPairPR)
+	}
+	nilPairPR.MarkRunning()
+	nilPairPR.SetPhase(telemetry.PhaseBackfill)
+	if ps := nilPairPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("nilPairPR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	}
+	if p := nilPairPR.Phase(); p != "" {
+		t.Fatalf("nilPairPR.Phase() = %q, want %q", p, "")
 	}
 }
 
@@ -369,15 +506,23 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 	}
 	origTS := primitive.Timestamp{T: 1700000200, I: 3}
 
+	tracker := telemetry.NewRunTracker(8)
 	base := &phase.ExecutionEnv{
-		PairIndex: 0,
-		Epoch:     1,
-		Telemetry: telemetry.NewRunTracker(8),
+		PairIndex: -1,
+		Epoch:     0,
+		Telemetry: tracker,
 		Retry: &phase.RetryOptions{
 			TargetPhase:   origRetry.TargetPhase,
 			ErrorCategory: origRetry.ErrorCategory,
 		},
 		CDCStartTimestamp: &primitive.Timestamp{T: origTS.T, I: origTS.I},
+	}
+
+	workerPhases := []telemetry.Phase{
+		telemetry.PhaseCaptureResumeToken,
+		telemetry.PhaseBackfill,
+		telemetry.PhaseRetryDLQ,
+		telemetry.PhaseStreamingCDC,
 	}
 
 	const workers = 12
@@ -392,14 +537,20 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 			defer wg.Done()
 			<-start
 
+			wantPhase := workerPhases[workerID%len(workerPhases)]
 			var last *phase.ExecutionEnv
 			for i := range iterations {
 				pair := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
 				last = base.ForPair(workerID, pair, i+1, workerID%2 == 0)
 
 				_ = base.Reporter().Phase()
+				_ = base.PairReporter().Phase()
 				base.Logger().Info("concurrent base fallback log")
 				_ = last.Reporter().Phase()
+				pr := last.PairReporter()
+				pr.SetPhase(wantPhase)
+				_ = pr.ProcessState()
+				_ = pr.Phase()
 				last.Logger().Info("concurrent fallback log")
 
 				*last.Retry = phase.RetryOptions{
@@ -421,8 +572,12 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 	if *base.CDCStartTimestamp != origTS {
 		t.Fatalf("base.CDCStartTimestamp mutated to %+v, want %+v", *base.CDCStartTimestamp, origTS)
 	}
-	if base.PairIndex != 0 || base.Epoch != 1 || base.AllowEpochReset || base.Log != nil {
+	if base.PairIndex != -1 || base.Epoch != 0 || base.AllowEpochReset || base.Log != nil {
 		t.Fatalf("base fields mutated: %+v", base)
+	}
+	raw := tracker.CollectRawCounters()
+	if len(raw.Pairs) != workers {
+		t.Fatalf("len(raw.Pairs) = %d, want %d", len(raw.Pairs), workers)
 	}
 	for w, clone := range clones {
 		if clone == nil {
@@ -431,6 +586,13 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 		if clone.CDCStartTimestamp.T != uint32(w+100) || clone.CDCStartTimestamp.I != iterations {
 			t.Fatalf("clones[%d].CDCStartTimestamp = %+v, want T=%d I=%d",
 				w, *clone.CDCStartTimestamp, w+100, iterations)
+		}
+		wantPhase := workerPhases[w%len(workerPhases)]
+		if raw.Pairs[w].PairIndex != w ||
+			raw.Pairs[w].ProcessState != telemetry.ProcessStateRunning ||
+			raw.Pairs[w].Phase != wantPhase {
+			t.Fatalf("raw.Pairs[%d] = %+v, want PairIndex=%d RUNNING phase=%q",
+				w, raw.Pairs[w], w, wantPhase)
 		}
 	}
 }
