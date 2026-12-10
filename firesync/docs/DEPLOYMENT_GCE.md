@@ -175,7 +175,7 @@ go build -o firesync ./cmd/firesync
 
 ## 7. Configure and run FireSync
 
-1. Put your settings in `mongodb_replication_config.json`, in the `~/firesync-2026.12.10.00/firesync` directory. Use the connection string from step 4 as the target's `connectionString`. The [README](../README.md#configuration) has a minimal file, and the [User Guide](USER_GUIDE.md#production-configuration-template) has the production template.
+1. Put your settings in `mongodb_replication_config.json`, in the `~/firesync-${FIRESYNC_VERSION}/firesync` directory. Use the connection string from step 4 as the target's `connectionString`. The [README](../README.md#configuration) has a minimal file, and the [User Guide](USER_GUIDE.md#production-configuration-template) has the production template.
 
 2. Start a `tmux` session, so that FireSync keeps running if your SSH connection drops:
 
