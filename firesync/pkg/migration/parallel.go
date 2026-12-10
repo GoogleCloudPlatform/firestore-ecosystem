@@ -517,7 +517,7 @@ type QueueEvent struct {
 type WriteOperation struct {
 	DocumentID          any
 	Document            any
-	TransformedDocument any // Pre-calculated transformed document for Firestore/Spanner compatibility
+	TransformedDocument any // Pre-calculated transformed document for Firestore compatibility
 	UpdateDescription   any // For modifier updates ($set, $inc, etc.)
 	Namespace           string
 	OpType              string

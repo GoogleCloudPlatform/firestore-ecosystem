@@ -129,20 +129,20 @@ func ClassifyDLQError(err error) DLQErrorInfo {
 		return DLQErrorInfo{
 			Category: DLQCategoryTransient,
 			Type:     DLQErrorTypeConnection,
-			Message:  "Transient connection/timeout/unavailability error; re-run -mode=retry-dlq -dlq-error-category=transient.",
+			Message:  "Transient connection/timeout/unavailability error; re-run -mode=retry-dlq.",
 		}
 	case ErrorTypeContention:
 		if isResourceExhaustedError(errLower) {
 			return DLQErrorInfo{
 				Category: DLQCategoryTransient,
 				Type:     DLQErrorTypeContention,
-				Message:  "Transient throttling/quota error (RESOURCE_EXHAUSTED); re-run -mode=retry-dlq -dlq-error-category=transient.",
+				Message:  "Transient throttling/quota error (RESOURCE_EXHAUSTED); re-run -mode=retry-dlq.",
 			}
 		}
 		return DLQErrorInfo{
 			Category: DLQCategoryTransient,
 			Type:     DLQErrorTypeContention,
-			Message:  "Transient write contention/aborted transaction error; re-run -mode=retry-dlq -dlq-error-category=transient.",
+			Message:  "Transient write contention/aborted transaction error; re-run -mode=retry-dlq.",
 		}
 	}
 

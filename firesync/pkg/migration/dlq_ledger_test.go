@@ -89,7 +89,7 @@ func TestReadDLQRecordsStreaming_RecordRoundTripAndOmitEmpty(t *testing.T) {
 		Error:            "rpc error: code = Unavailable",
 		ErrorCategory:    DLQCategoryTransient,
 		ErrorType:        DLQErrorTypeConnection,
-		ErrorMessage:     "Transient connection/timeout/unavailability error; re-run -mode=retry-dlq -dlq-error-category=transient.",
+		ErrorMessage:     "Transient connection/timeout/unavailability error; re-run -mode=retry-dlq.",
 		Phase:            "initial",
 		Timestamp:        "2026-12-01T00:00:01Z",
 	}

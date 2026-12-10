@@ -4,15 +4,15 @@ Guidance for AI coding agents and contributors working in `firestore-ecosystem`.
 
 ## Repository Overview
 
-`firestore-ecosystem` is a monorepo of open-source migration tools, operational utilities, and AI skills for [Google Cloud Firestore](https://cloud.google.com/firestore) (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Each tool lives in its own isolated directory so users can build from source with minimal dependencies.
+`firestore-ecosystem` is a monorepo of open-source migration tools and operational utilities for [Google Cloud Firestore](https://cloud.google.com/firestore) (including [Firestore with MongoDB compatibility](https://cloud.google.com/firestore/mongodb-compatibility/docs/overview)). Each tool lives in its own isolated directory so users can build from source with minimal dependencies.
 
 ## Tool Discovery Catalog
 
-Use this index to find the right tool for a task. When adding a new tool or skill directory, update **both** [README.md](README.md) and this table.
+Use this index to find the right tool for a task. When adding a new tool directory, update **both** [README.md](README.md) and this table.
 
 | Problem / Use Case | Tool Directory | Entry Point & Docs |
 | :--- | :--- | :--- |
-| Bulk backfill + live change-stream CDC replication (`live`), decoupled resume-token capture & live CDC (`capture-resume-token`, `live-only`), index synchronization, compatibility dry-runs, or DLQ replay (`retry-dlq`) from MongoDB to Firestore with MongoDB compatibility | [`firesync/`](firesync/) | CLI: [`firesync/cmd/firesync/`](firesync/cmd/firesync/)<br>Docs: [`firesync/README.md`](firesync/README.md), [`firesync/docs/USER_GUIDE.md`](firesync/docs/USER_GUIDE.md), [`firesync/docs/README_STATS.md`](firesync/docs/README_STATS.md) |
+| Bulk backfill (`backfill-only`), decoupled resume-token capture & live change-stream CDC replication (`capture-resume-token`, `cdc-only`), index synchronization, compatibility dry-runs, or DLQ replay (`retry-dlq`) from MongoDB to Firestore with MongoDB compatibility | [`firesync/`](firesync/) | CLI: [`firesync/cmd/firesync/`](firesync/cmd/firesync/)<br>Docs: [`firesync/README.md`](firesync/README.md), [`firesync/docs/USER_GUIDE.md`](firesync/docs/USER_GUIDE.md), [`firesync/docs/README_STATS.md`](firesync/docs/README_STATS.md) |
 | Provisioning ephemeral Firestore MongoDB-compatibility databases or local Docker MongoDB topologies (replica set / sharded cluster) for E2E tests | [`test-infra/`](test-infra/) | Go helper: [`test-infra/firestore/`](test-infra/firestore/)<br>Docker Compose: [`test-infra/docker/`](test-infra/docker/) |
 
 ## Repository Structure & Module Boundaries

@@ -35,13 +35,13 @@ func TestExpandConnectionURI(t *testing.T) {
 	}{
 		{
 			name:     "standard_gcloud_token",
-			raw:      "\n  mongodb://access_token:$(gcloud auth print-access-token)@94f4c653-b166-40a8-b545-93db9b7cfe8e.us-central1.firestore.goog:443/e2e-db?loadBalanced=true&tls=true&retryWrites=false&authMechanism=PLAIN&authSource=$external\n",
+			raw:      "\n  mongodb://access_token:$(gcloud auth print-access-token)@00000000-0000-4000-8000-000000000000.us-central1.firestore.goog:443/e2e-db?loadBalanced=true&tls=true&retryWrites=false&authMechanism=PLAIN&authSource=$external\n",
 			token:    "fake-oauth-access-token.123",
 			wantPass: "fake-oauth-access-token.123",
 		},
 		{
 			name:     "adc_command_substitution_with_reserved_chars",
-			raw:      "mongodb://access_token:$(gcloud auth application-default print-access-token)@94f4c653-b166-40a8-b545-93db9b7cfe8e.us-central1.firestore.goog:443/e2e-db?loadBalanced=true&tls=true&retryWrites=false&authMechanism=PLAIN&authSource=$external",
+			raw:      "mongodb://access_token:$(gcloud auth application-default print-access-token)@00000000-0000-4000-8000-000000000000.us-central1.firestore.goog:443/e2e-db?loadBalanced=true&tls=true&retryWrites=false&authMechanism=PLAIN&authSource=$external",
 			token:    "tok.plus+slash/eq=colon:at@pct%20space end",
 			wantPass: "tok.plus+slash/eq=colon:at@pct%20space end",
 		},
@@ -84,7 +84,7 @@ func TestExpandConnectionURI(t *testing.T) {
 
 func TestBuildFallbackURI(t *testing.T) {
 	const token = "tok.special:slash/at@pct%plus+end"
-	uri, err := buildFallbackURI("e2e-db", "us-central1", "94f4c653-b166-40a8-b545-93db9b7cfe8e", token)
+	uri, err := buildFallbackURI("e2e-db", "us-central1", "00000000-0000-4000-8000-000000000000", token)
 	if err != nil {
 		t.Fatalf("buildFallbackURI() error = %v, want nil", err)
 	}
@@ -148,7 +148,7 @@ if [[ "$1 $2 $3" == "firestore databases connection-string" ]]; then
   exit 1
 fi
 if [[ "$1 $2 $3" == "firestore databases describe" ]]; then
-  echo "94f4c653-b166-40a8-b545-93db9b7cfe8e"
+  echo "00000000-0000-4000-8000-000000000000"
   exit 0
 fi
 exit 1
