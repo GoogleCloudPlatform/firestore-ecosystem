@@ -19,16 +19,16 @@ import "time"
 // SchemaVersion is the version of the JSON telemetry Snapshot schema.
 const SchemaVersion = 1
 
-// ProcessState represents the process or job lifecycle state of a FireSync migration.
-type ProcessState string
+// LifecycleState represents the process or job lifecycle state of a FireSync migration.
+type LifecycleState string
 
 const (
-	ProcessStateInitializing ProcessState = "INITIALIZING"
-	ProcessStateRunning      ProcessState = "RUNNING"
-	ProcessStateDraining     ProcessState = "DRAINING"
-	ProcessStateDone         ProcessState = "DONE"
-	ProcessStateInterrupted  ProcessState = "INTERRUPTED"
-	ProcessStateFailed       ProcessState = "FAILED"
+	LifecycleStateInitializing LifecycleState = "INITIALIZING"
+	LifecycleStateRunning      LifecycleState = "RUNNING"
+	LifecycleStateDraining     LifecycleState = "DRAINING"
+	LifecycleStateDone         LifecycleState = "DONE"
+	LifecycleStateInterrupted  LifecycleState = "INTERRUPTED"
+	LifecycleStateFailed       LifecycleState = "FAILED"
 )
 
 // Phase identifies an active execution phase corresponding to a pipeline phase
@@ -45,7 +45,7 @@ const (
 
 	// TODO: Delete these legacy schema_version 1 lifecycle Phase constants once the
 	// migration from legacy pkg/migration and schema_version 1 status/metrics to
-	// the new pipeline and ProcessState-based telemetry schema is complete.
+	// the new pipeline and LifecycleState-based telemetry schema is complete.
 	PhaseStarting    Phase = "STARTING"
 	PhaseDraining    Phase = "DRAINING"
 	PhaseDone        Phase = "DONE"
@@ -198,19 +198,19 @@ type DLQRetryCounters struct {
 	RecordsSkipped      int64
 }
 
-// JobRawCounters holds the point-in-time lifecycle process state, active execution
+// JobRawCounters holds the point-in-time lifecycle state, active execution
 // phase, and aggregated raw counters for a single database job.
 type JobRawCounters struct {
 	// JobID is the unique identifier for the database job within the process.
 	JobID string
 
-	// ProcessState is the effective lifecycle state for this job. While the process
-	// is live and draining, non-finalized, non-failed jobs inherit ProcessStateDraining.
-	ProcessState ProcessState
+	// LifecycleState is the effective lifecycle state for this job. While the process
+	// is live and draining, non-finalized, non-failed jobs inherit LifecycleStateDraining.
+	LifecycleState LifecycleState
 
 	// Phase is the active job-scoped execution phase. It is preserved on
-	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
-	// diagnostics, and is "" when idle or ProcessStateDone.
+	// LifecycleStateDraining, LifecycleStateInterrupted, and LifecycleStateFailed for
+	// diagnostics, and is "" when idle or LifecycleStateDone.
 	Phase Phase
 
 	// Counters holds point-in-time raw counters summed across all registered
@@ -220,18 +220,18 @@ type JobRawCounters struct {
 
 // RawCounters is the point-in-time counter input sampled by RateTracker and Sampler.
 type RawCounters struct {
-	// ProcessState is the effective process-level lifecycle state
-	// (ProcessStateInitializing by default, or "" in zero-value structs and
+	// LifecycleState is the effective process-level lifecycle state
+	// (LifecycleStateInitializing by default, or "" in zero-value structs and
 	// legacy schema_version 1 pkg/migration snapshots).
-	ProcessState ProcessState
+	LifecycleState LifecycleState
 
 	// Phase is the active global (process-scoped) execution phase, such as
 	// PhasePreflight. Some execution phases can be global (process-scoped) and are
 	// tracked here; Phase is "" once job-scoped phases (such as
 	// PhaseCaptureResumeToken, PhaseBackfill, PhaseRetryDLQ, and
 	// PhaseStreamingCDC) take over in Jobs[i].Phase, preserved on process-level
-	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
-	// diagnostics, cleared on ProcessStateDone, and still populated by legacy
+	// LifecycleStateDraining, LifecycleStateInterrupted, and LifecycleStateFailed for
+	// diagnostics, cleared on LifecycleStateDone, and still populated by legacy
 	// schema_version 1 pkg/migration snapshots until retired.
 	Phase Phase
 
