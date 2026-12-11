@@ -15,36 +15,20 @@
 package state
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
-)
 
-const nilUUID = "00000000-0000-0000-0000-000000000000"
+	"github.com/google/uuid"
+)
 
 // NewUUIDv4 generates a random RFC 9562 UUID v4 formatted as a canonical
 // 36-character lowercase hyphenated hex string.
 func NewUUIDv4() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	id, err := uuid.NewRandom()
+	if err != nil {
 		return "", fmt.Errorf("generate uuid v4: %w", err)
 	}
-	// RFC 9562 Section 5.4: set version 4 (0100) and variant (10xx).
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-
-	var buf [36]byte
-	hex.Encode(buf[0:8], b[0:4])
-	buf[8] = '-'
-	hex.Encode(buf[9:13], b[4:6])
-	buf[13] = '-'
-	hex.Encode(buf[14:18], b[6:8])
-	buf[18] = '-'
-	hex.Encode(buf[19:23], b[8:10])
-	buf[23] = '-'
-	hex.Encode(buf[24:36], b[10:16])
-	return string(buf[:]), nil
+	return id.String(), nil
 }
 
 // ValidateUUID validates that id is a canonical 36-character lowercase
@@ -53,20 +37,15 @@ func ValidateUUID(id string) error {
 	if len(id) != 36 {
 		return errors.New("invalid job UUID: must be a 36-character canonical lowercase UUID")
 	}
-	for i := 0; i < 36; i++ {
-		c := id[i]
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return errors.New("invalid job UUID: missing canonical hyphen separator")
-			}
-			continue
-		}
-		if !isLowerHexDigit(c) {
-			return errors.New("invalid job UUID: must contain only lowercase hexadecimal digits")
-		}
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return fmt.Errorf("invalid job UUID: %w", err)
 	}
-	if id == nilUUID {
+	if parsed == uuid.Nil {
 		return errors.New("invalid job UUID: nil UUID is not allowed")
+	}
+	if parsed.String() != id {
+		return errors.New("invalid job UUID: must be a canonical lowercase hyphenated UUID")
 	}
 	return nil
 }
@@ -74,8 +53,4 @@ func ValidateUUID(id string) error {
 // IsValidUUID reports whether id satisfies ValidateUUID.
 func IsValidUUID(id string) bool {
 	return ValidateUUID(id) == nil
-}
-
-func isLowerHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
