@@ -157,6 +157,15 @@ func mustEnsureJobEpoch(t *testing.T, store *StateStore, n int) (string, JobMani
 	return jobID, job
 }
 
+func mustEpochDir(t *testing.T, store *StateStore, jobID string, epoch int) string {
+	t.Helper()
+	dir, err := store.EpochDir(jobID, epoch)
+	if err != nil {
+		t.Fatalf("EpochDir(%q, %d) error = %v", jobID, epoch, err)
+	}
+	return dir
+}
+
 func seedJobManifest(t *testing.T, stateDir, jobID string, identity JobIdentity, scope JobScope, mutate func(*JobManifest)) {
 	t.Helper()
 	mustMkdirAll(t, stateDir, DirPerm)
