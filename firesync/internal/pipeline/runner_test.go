@@ -1973,7 +1973,7 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 		t.Fatalf("ReadFile(%q) after rollover error = %v", epoch1ConfigPath, err)
 	}
 	if !bytes.Equal(beforeEpoch1Config, afterEpoch1Config) {
-		t.Fatal("e0001/config.json was modified during epoch rollover")
+		t.Fatal("e0001/config-snapshot.json was modified during epoch rollover")
 	}
 	if _, ok, err := store.LoadEpochConfig(jobID, 2); err != nil || !ok {
 		t.Fatalf("LoadEpochConfig(%s, 2) = (ok=%v, err=%v), want (true, nil)", jobID, ok, err)
@@ -2021,8 +2021,8 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 		data string
 	}{
 		{name: "manifest.json", data: string(manifestBytes)},
-		{name: "e0001/config.json", data: string(afterEpoch1Config)},
-		{name: "e0002/config.json", data: string(epoch2ConfigBytes)},
+		{name: "e0001/config-snapshot.json", data: string(afterEpoch1Config)},
+		{name: "e0002/config-snapshot.json", data: string(epoch2ConfigBytes)},
 		{name: "rollover WARN log", data: logOutput},
 	} {
 		for _, secret := range secretSentinels {
@@ -3915,10 +3915,10 @@ func TestRunner_Run_RestartReusesUUIDsAcrossReorderedPairsAndBucket3Changes(t *t
 		t.Fatalf("ReadFile(%q) after restart error = %v", cfgPath1, err)
 	}
 	if !bytes.Equal(before0, after0) {
-		t.Fatal("job 0 e0001/config.json was modified across Bucket 3 restart")
+		t.Fatal("job 0 e0001/config-snapshot.json was modified across Bucket 3 restart")
 	}
 	if !bytes.Equal(before1, after1) {
-		t.Fatal("job 1 e0001/config.json was modified across Bucket 3 restart")
+		t.Fatal("job 1 e0001/config-snapshot.json was modified across Bucket 3 restart")
 	}
 	manifestBytes, err := os.ReadFile(filepath.Join(stateDir, "manifest.json"))
 	if err != nil {
@@ -3929,8 +3929,8 @@ func TestRunner_Run_RestartReusesUUIDsAcrossReorderedPairsAndBucket3Changes(t *t
 		data string
 	}{
 		{name: "manifest.json", data: string(manifestBytes)},
-		{name: "job 0 e0001/config.json", data: string(after0)},
-		{name: "job 1 e0001/config.json", data: string(after1)},
+		{name: "job 0 e0001/config-snapshot.json", data: string(after0)},
+		{name: "job 1 e0001/config-snapshot.json", data: string(after1)},
 	} {
 		for _, secret := range secretSentinels {
 			if strings.Contains(artifact.data, secret) {
