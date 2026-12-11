@@ -17,19 +17,11 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongouri"
 )
 
 const (
-	mongoSchemePrefix    = "mongodb://"
-	mongoSRVSchemePrefix = "mongodb+srv://"
-	schemeSeparator      = "://"
-
-	redactedCredential = "*****"
-
-	// authorityDelimiters marks the end of the RFC 3986 authority component.
-	authorityDelimiters = "/?#"
-
 	emptyConfigJSON = "{}"
 	jsonIndent      = "  "
 )
@@ -40,34 +32,7 @@ const (
 // Strings without a "://" scheme separator or without a credential delimiter in the
 // authority component are returned unchanged.
 func SanitizeConnectionString(uri string) string {
-	schemeEnd := strings.Index(uri, schemeSeparator)
-	if schemeEnd == -1 {
-		return uri
-	}
-	prefix := uri[:schemeEnd+len(schemeSeparator)]
-
-	remaining := uri[len(prefix):]
-	authority := remaining
-	rest := ""
-	if delimIdx := strings.IndexAny(remaining, authorityDelimiters); delimIdx != -1 {
-		authority = remaining[:delimIdx]
-		rest = remaining[delimIdx:]
-	}
-
-	atIdx := strings.LastIndex(authority, "@")
-	if atIdx == -1 {
-		return uri
-	}
-
-	userinfo := authority[:atIdx]
-	hostPart := authority[atIdx:]
-
-	colonIdx := strings.Index(userinfo, ":")
-	if colonIdx == -1 {
-		return uri
-	}
-
-	return prefix + userinfo[:colonIdx] + ":" + redactedCredential + hostPart + rest
+	return mongouri.Sanitize(uri)
 }
 
 // Sanitized returns a copy of Config with a new DatabasePairs slice whose source and
