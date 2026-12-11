@@ -34,79 +34,79 @@ func assertReporterStatePhase(t *testing.T, r Reporter, wantState ProcessState, 
 	}
 }
 
-func assertPairStatePhase(t *testing.T, pr PairReporter, wantState ProcessState, wantPhase Phase, desc string) {
+func assertJobStatePhase(t *testing.T, jr JobReporter, wantState ProcessState, wantPhase Phase, desc string) {
 	t.Helper()
-	if got := pr.ProcessState(); got != wantState {
-		t.Fatalf("%s: Pair.ProcessState() = %q, want %q", desc, got, wantState)
+	if got := jr.ProcessState(); got != wantState {
+		t.Fatalf("%s: Job.ProcessState() = %q, want %q", desc, got, wantState)
 	}
-	if got := pr.Phase(); got != wantPhase {
-		t.Fatalf("%s: Pair.Phase() = %q, want %q", desc, got, wantPhase)
+	if got := jr.Phase(); got != wantPhase {
+		t.Fatalf("%s: Job.Phase() = %q, want %q", desc, got, wantPhase)
 	}
 }
 
-func staticPairSource(pc PairCounters) PairCounterFunc {
-	return func() PairCounters { return pc }
+func staticJobSource(jc JobCounters) JobCounterFunc {
+	return func() JobCounters { return jc }
 }
 
-func exerciseAllPairMutators(pr PairReporter) {
-	pr.MarkRunning()
-	pr.SetPhase(PhaseStreamingCDC)
-	pr.SetPhase("")
-	pr.RegisterSource(PhaseStreamingCDC, staticPairSource(PairCounters{
+func exerciseAllJobMutators(jr JobReporter) {
+	jr.MarkRunning()
+	jr.SetPhase(PhaseStreamingCDC)
+	jr.SetPhase("")
+	jr.RegisterSource(PhaseStreamingCDC, staticJobSource(JobCounters{
 		CDC: CDCCounters{EventsApplied: 99},
 	}))
-	pr.RegisterSource(PhaseBackfill, nil)
-	pr.ClearSources()
-	pr.MarkDraining()
-	pr.RecordFailure()
+	jr.RegisterSource(PhaseBackfill, nil)
+	jr.ClearSources()
+	jr.MarkDraining()
+	jr.RecordFailure()
 }
 
 func exerciseAllMutators(r Reporter) {
 	r.MarkRunning()
 	r.SetPhase(PhaseStreamingCDC)
 	r.SetPhase("")
-	exerciseAllPairMutators(r.Pair(0))
+	exerciseAllJobMutators(r.Job("job-0"))
 	r.MarkDraining()
 	r.RecordFailure()
 }
 
-func TestRunTrackerProcessStateAndPhaseLifecycle(t *testing.T) {
+func TestProcessTrackerProcessStateAndPhaseLifecycle(t *testing.T) {
 	t.Parallel()
 
-	tracker := NewRunTracker(3)
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "initial run")
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateInitializing, "", "initial pair 0")
-	assertPairStatePhase(t, tracker.Pair(1), ProcessStateInitializing, "", "initial pair 1")
-	assertPairStatePhase(t, tracker.Pair(2), ProcessStateInitializing, "", "initial pair 2")
+	tracker := NewProcessTracker("job-0", "job-1", "job-2")
+	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "initial process")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "initial job-0")
+	assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInitializing, "", "initial job-1")
+	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "initial job-2")
 
 	// Empty SetPhase on INITIALIZING clears phase without promoting to RUNNING.
 	tracker.SetPhase("")
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "SetPhase empty on INITIALIZING run")
-	tracker.Pair(0).SetPhase("")
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateInitializing, "", "SetPhase empty on INITIALIZING pair 0")
+	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "SetPhase empty on INITIALIZING process")
+	tracker.Job("job-0").SetPhase("")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "SetPhase empty on INITIALIZING job-0")
 
-	// Pair MarkRunning promotes an untouched INITIALIZING pair to RUNNING with empty phase without affecting siblings or run state.
-	tracker.Pair(1).MarkRunning()
-	assertPairStatePhase(t, tracker.Pair(1), ProcessStateRunning, "", "pair 1 MarkRunning from INITIALIZING")
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateInitializing, "", "pair 0 unaffected by pair 1 MarkRunning")
-	assertPairStatePhase(t, tracker.Pair(2), ProcessStateInitializing, "", "pair 2 unaffected by pair 1 MarkRunning")
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "run unaffected by pair 1 MarkRunning")
+	// Job MarkRunning promotes an untouched INITIALIZING job to RUNNING with empty phase without affecting siblings or process state.
+	tracker.Job("job-1").MarkRunning()
+	assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateRunning, "", "job-1 MarkRunning from INITIALIZING")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "job-0 unaffected by job-1 MarkRunning")
+	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "job-2 unaffected by job-1 MarkRunning")
+	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "process unaffected by job-1 MarkRunning")
 
-	// Run-scoped execution phase promotes INITIALIZING -> RUNNING, MarkRunning preserves active phase, and SetPhase("") clears Phase while staying RUNNING.
+	// Process-scoped execution phase promotes INITIALIZING -> RUNNING, MarkRunning preserves active phase, and SetPhase("") clears Phase while staying RUNNING.
 	tracker.SetPhase(PhasePreflight)
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "run SetPhase(PREFLIGHT)")
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateInitializing, "", "pair 0 unaffected by run SetPhase")
+	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "process SetPhase(PREFLIGHT)")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "job-0 unaffected by process SetPhase")
 
 	tracker.MarkRunning()
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "run MarkRunning preserves active phase")
+	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "process MarkRunning preserves active phase")
 
 	tracker.SetPhase("")
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "run SetPhase empty clears active phase")
+	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process SetPhase empty clears active phase")
 
 	tracker.MarkRunning()
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "run MarkRunning")
+	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process MarkRunning")
 
-	// Pair 0 transitions through execution phases, rollover backward transition, custom phase, and clear.
+	// job-0 transitions through execution phases, rollover backward transition, custom phase, and clear.
 	for _, next := range []Phase{
 		PhasePreflight,
 		PhaseCaptureResumeToken,
@@ -114,52 +114,52 @@ func TestRunTrackerProcessStateAndPhaseLifecycle(t *testing.T) {
 		PhaseRetryDLQ,
 		PhaseStreamingCDC,
 	} {
-		tracker.Pair(0).SetPhase(next)
-		assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, next, fmt.Sprintf("pair 0 forward SetPhase(%s)", next))
+		tracker.Job("job-0").SetPhase(next)
+		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, next, fmt.Sprintf("job-0 forward SetPhase(%s)", next))
 	}
-	assertPairStatePhase(t, tracker.Pair(2), ProcessStateInitializing, "", "pair 2 remains INITIALIZING")
+	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "job-2 remains INITIALIZING")
 
 	// Backward transition (recovery epoch rollover), MarkRunning phase preservation, and custom execution phase are accepted.
-	tracker.Pair(0).SetPhase(PhaseCaptureResumeToken)
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, PhaseCaptureResumeToken, "pair 0 backward rollover")
+	tracker.Job("job-0").SetPhase(PhaseCaptureResumeToken)
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseCaptureResumeToken, "job-0 backward rollover")
 
-	tracker.Pair(0).MarkRunning()
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, PhaseCaptureResumeToken, "pair 0 MarkRunning preserves active phase")
+	tracker.Job("job-0").MarkRunning()
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseCaptureResumeToken, "job-0 MarkRunning preserves active phase")
 
 	custom := Phase("CUSTOM_LIVE_STEP")
-	tracker.Pair(0).SetPhase(custom)
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, custom, "pair 0 custom phase")
+	tracker.Job("job-0").SetPhase(custom)
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, custom, "job-0 custom phase")
 
-	tracker.Pair(0).SetPhase("")
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, "", "pair 0 SetPhase empty clears phase")
+	tracker.Job("job-0").SetPhase("")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, "", "job-0 SetPhase empty clears phase")
 
-	// Legacy schema_version 1 lifecycle Phase constants are rejected by both run and pair SetPhase.
+	// Legacy schema_version 1 lifecycle Phase constants are rejected by both process and job SetPhase.
 	tracker.SetPhase(PhasePreflight)
-	tracker.Pair(0).SetPhase(PhaseBackfill)
+	tracker.Job("job-0").SetPhase(PhaseBackfill)
 	for _, legacy := range []Phase{PhaseStarting, PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed} {
 		tracker.SetPhase(legacy)
-		assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, fmt.Sprintf("run ignored legacy SetPhase(%q)", legacy))
-		tracker.Pair(0).SetPhase(legacy)
-		assertPairStatePhase(t, tracker.Pair(0), ProcessStateRunning, PhaseBackfill, fmt.Sprintf("pair 0 ignored legacy SetPhase(%q)", legacy))
+		assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, fmt.Sprintf("process ignored legacy SetPhase(%q)", legacy))
+		tracker.Job("job-0").SetPhase(legacy)
+		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseBackfill, fmt.Sprintf("job-0 ignored legacy SetPhase(%q)", legacy))
 	}
 
-	// FinalizeProcessState(DONE) clears active Phase on both pair and run and locks out post-finalize SetPhase.
-	if got := tracker.Pair(0).FinalizeProcessState(ProcessStateDone); got != ProcessStateDone {
-		t.Fatalf("Pair(0).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateDone)
+	// FinalizeProcessState(DONE) clears active Phase on both job and process and locks out post-finalize SetPhase.
+	if got := tracker.Job("job-0").FinalizeProcessState(ProcessStateDone); got != ProcessStateDone {
+		t.Fatalf("Job(job-0).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateDone)
 	}
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateDone, "", "pair 0 after FinalizeProcessState(DONE)")
-	tracker.Pair(0).SetPhase(PhaseStreamingCDC)
-	assertPairStatePhase(t, tracker.Pair(0), ProcessStateDone, "", "pair 0 post-finalize SetPhase ignored")
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "job-0 after FinalizeProcessState(DONE)")
+	tracker.Job("job-0").SetPhase(PhaseStreamingCDC)
+	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "job-0 post-finalize SetPhase ignored")
 
 	if got := tracker.FinalizeProcessState(ProcessStateDone); got != ProcessStateDone {
 		t.Fatalf("FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateDone)
 	}
-	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "run after FinalizeProcessState(DONE)")
+	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "process after FinalizeProcessState(DONE)")
 	tracker.SetPhase(PhaseBackfill)
-	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "run post-finalize SetPhase ignored")
+	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "process post-finalize SetPhase ignored")
 }
 
-func TestRunTrackerRegisterSourceRejectsEmptyAndLegacyPhases(t *testing.T) {
+func TestProcessTrackerRegisterSourceRejectsEmptyAndLegacyPhases(t *testing.T) {
 	t.Parallel()
 
 	invalidPhases := []Phase{
@@ -172,30 +172,30 @@ func TestRunTrackerRegisterSourceRejectsEmptyAndLegacyPhases(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name      string
-		tracker   *RunTracker
-		wantPairs int
+		name     string
+		tracker  *ProcessTracker
+		wantJobs int
 	}{
-		{name: "zero-value dynamic tracker", tracker: &RunTracker{}, wantPairs: 0},
-		{name: "configured single-pair tracker", tracker: NewRunTracker(1), wantPairs: 1},
+		{name: "zero-value dynamic tracker", tracker: &ProcessTracker{}, wantJobs: 0},
+		{name: "configured single-job tracker", tracker: NewProcessTracker("job-0"), wantJobs: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			src := staticPairSource(PairCounters{
+			src := staticJobSource(JobCounters{
 				Backfill: BackfillCounters{DocsRead: 42},
 				CDC:      CDCCounters{EventsApplied: 11},
 			})
 			for _, bad := range invalidPhases {
-				tc.tracker.Pair(0).RegisterSource(bad, src)
+				tc.tracker.Job("job-0").RegisterSource(bad, src)
 			}
 
 			raw := tc.tracker.CollectRawCounters()
-			if raw.DatabasePairs != tc.wantPairs {
-				t.Fatalf("DatabasePairs = %d, want %d", raw.DatabasePairs, tc.wantPairs)
+			if raw.DatabasePairs != tc.wantJobs {
+				t.Fatalf("DatabasePairs = %d, want %d", raw.DatabasePairs, tc.wantJobs)
 			}
-			if len(raw.Pairs) != tc.wantPairs {
-				t.Fatalf("len(Pairs) = %d, want %d", len(raw.Pairs), tc.wantPairs)
+			if len(raw.Jobs) != tc.wantJobs {
+				t.Fatalf("len(Jobs) = %d, want %d", len(raw.Jobs), tc.wantJobs)
 			}
 			if raw.Backfill.DocsRead != 0 || raw.CDC.EventsApplied != 0 {
 				t.Fatalf("invalid RegisterSource mutated counters: %+v", raw)
@@ -204,24 +204,25 @@ func TestRunTrackerRegisterSourceRejectsEmptyAndLegacyPhases(t *testing.T) {
 	}
 }
 
-func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
+func TestProcessTrackerMultiJobAggregationOrderAndClearSources(t *testing.T) {
 	t.Parallel()
 
-	tracker := NewRunTracker(2)
+	// Pre-register in reverse lexicographical order to verify ascending JobID sorting.
+	tracker := NewProcessTracker("job-b", "job-a")
 	tracker.MarkRunning()
-	tracker.Pair(0).SetPhase(PhaseStreamingCDC)
-	tracker.Pair(1).SetPhase(PhaseBackfill)
+	tracker.Job("job-a").SetPhase(PhaseStreamingCDC)
+	tracker.Job("job-b").SetPhase(PhaseBackfill)
 
 	var callOrder []string
-	recordCall := func(pairIndex int, phase Phase, pc PairCounters) PairCounterFunc {
-		return func() PairCounters {
-			callOrder = append(callOrder, fmt.Sprintf("%d:%s", pairIndex, phase))
-			return pc
+	recordCall := func(jobID string, phase Phase, jc JobCounters) JobCounterFunc {
+		return func() JobCounters {
+			callOrder = append(callOrder, fmt.Sprintf("%s:%s", jobID, phase))
+			return jc
 		}
 	}
 
-	// Register out of order first to verify deterministic (pairIndex ASC, phase ASC) invocation.
-	pair1CDC := PairCounters{
+	// Register out of order first to verify deterministic (jobID ASC, phase ASC) invocation.
+	jobBCDC := JobCounters{
 		CDC: CDCCounters{
 			EventsRead:         40,
 			EventsReceived:     39,
@@ -244,7 +245,7 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 			EndToEndWithRetry:   LagDurationSum{Seconds: 0, Nanos: 800_000_000, Count: 1},
 		},
 	}
-	pair0CDC := PairCounters{
+	jobACDC := JobCounters{
 		CDC: CDCCounters{
 			EventsRead:         10,
 			EventsReceived:     9,
@@ -268,7 +269,7 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 			EndToEndWithRetry:   LagDurationSum{Seconds: 2, Nanos: 300_000_000, Count: 2},
 		},
 	}
-	pair0Backfill := PairCounters{
+	jobABackfill := JobCounters{
 		Backfill: BackfillCounters{
 			TargetDocs:        100,
 			DocsRead:          80,
@@ -284,26 +285,26 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 		DLQByCategory: DLQCategoryCounts{Transient: 0, Permanent: 1, Unknown: 0},
 	}
 
-	tracker.Pair(1).RegisterSource(PhaseStreamingCDC, recordCall(1, PhaseStreamingCDC, pair1CDC))
-	tracker.Pair(0).RegisterSource(PhaseStreamingCDC, recordCall(0, PhaseStreamingCDC, pair0CDC))
-	tracker.Pair(0).RegisterSource(PhaseBackfill, recordCall(0, PhaseBackfill, pair0Backfill))
+	tracker.Job("job-b").RegisterSource(PhaseStreamingCDC, recordCall("job-b", PhaseStreamingCDC, jobBCDC))
+	tracker.Job("job-a").RegisterSource(PhaseStreamingCDC, recordCall("job-a", PhaseStreamingCDC, jobACDC))
+	tracker.Job("job-a").RegisterSource(PhaseBackfill, recordCall("job-a", PhaseBackfill, jobABackfill))
 
 	gotInitial := tracker.CollectRawCounters()
-	wantOrder := []string{"0:BACKFILL", "0:STREAMING_CDC", "1:STREAMING_CDC"}
+	wantOrder := []string{"job-a:BACKFILL", "job-a:STREAMING_CDC", "job-b:STREAMING_CDC"}
 	if diff := cmp.Diff(wantOrder, callOrder); diff != "" {
-		t.Fatalf("CollectPairCounters invocation order mismatch (-want +got):\n%s", diff)
+		t.Fatalf("CollectJobCounters invocation order mismatch (-want +got):\n%s", diff)
 	}
 	if gotInitial.DatabasePairs != 2 {
 		t.Fatalf("DatabasePairs = %d, want 2", gotInitial.DatabasePairs)
 	}
 
-	// Register additional phase sources across the same pairs and re-collect.
+	// Register additional phase sources across the same jobs and re-collect.
 	callOrder = nil
-	tracker.Pair(0).RegisterSource(PhaseRetryDLQ, recordCall(0, PhaseRetryDLQ, PairCounters{
+	tracker.Job("job-a").RegisterSource(PhaseRetryDLQ, recordCall("job-a", PhaseRetryDLQ, JobCounters{
 		DLQCount:      4,
 		DLQByCategory: DLQCategoryCounts{Transient: 2, Permanent: 1, Unknown: 1},
 	}))
-	tracker.Pair(1).RegisterSource(PhaseBackfill, recordCall(1, PhaseBackfill, PairCounters{
+	tracker.Job("job-b").RegisterSource(PhaseBackfill, recordCall("job-b", PhaseBackfill, JobCounters{
 		Backfill: BackfillCounters{
 			TargetDocs:        200,
 			DocsRead:          150,
@@ -318,9 +319,9 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 	}))
 
 	gotAll := tracker.CollectRawCounters()
-	wantAllOrder := []string{"0:BACKFILL", "0:RETRY_DLQ", "0:STREAMING_CDC", "1:BACKFILL", "1:STREAMING_CDC"}
+	wantAllOrder := []string{"job-a:BACKFILL", "job-a:RETRY_DLQ", "job-a:STREAMING_CDC", "job-b:BACKFILL", "job-b:STREAMING_CDC"}
 	if diff := cmp.Diff(wantAllOrder, callOrder); diff != "" {
-		t.Fatalf("second CollectPairCounters invocation order mismatch (-want +got):\n%s", diff)
+		t.Fatalf("second CollectJobCounters invocation order mismatch (-want +got):\n%s", diff)
 	}
 	wantAll := RawCounters{
 		ProcessState:  ProcessStateRunning,
@@ -358,24 +359,24 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 			EndToEnd:            LagDurationSum{Seconds: 2, Nanos: 200_000_000, Count: 3},
 			EndToEndWithRetry:   LagDurationSum{Seconds: 3, Nanos: 100_000_000, Count: 3},
 		},
-		Pairs: []PairRawCounters{
+		Jobs: []JobRawCounters{
 			{
-				PairIndex:    0,
+				JobID:        "job-a",
 				ProcessState: ProcessStateRunning,
 				Phase:        PhaseStreamingCDC,
-				Counters: PairCounters{
-					Backfill:      pair0Backfill.Backfill,
-					CDC:           pair0CDC.CDC,
+				Counters: JobCounters{
+					Backfill:      jobABackfill.Backfill,
+					CDC:           jobACDC.CDC,
 					DLQCount:      7,
 					DLQByCategory: DLQCategoryCounts{Transient: 3, Permanent: 2, Unknown: 2},
-					Lag:           pair0CDC.Lag,
+					Lag:           jobACDC.Lag,
 				},
 			},
 			{
-				PairIndex:    1,
+				JobID:        "job-b",
 				ProcessState: ProcessStateRunning,
 				Phase:        PhaseBackfill,
-				Counters: PairCounters{
+				Counters: JobCounters{
 					Backfill: BackfillCounters{
 						TargetDocs:        200,
 						DocsRead:          150,
@@ -387,10 +388,10 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 						BatchesFlushed:    7,
 						SequentialRetries: 3,
 					},
-					CDC:           pair1CDC.CDC,
+					CDC:           jobBCDC.CDC,
 					DLQCount:      3,
 					DLQByCategory: DLQCategoryCounts{Transient: 1, Permanent: 2, Unknown: 0},
-					Lag:           pair1CDC.Lag,
+					Lag:           jobBCDC.Lag,
 				},
 			},
 		},
@@ -399,66 +400,66 @@ func TestRunTrackerMultiPairAggregationOrderAndClearSources(t *testing.T) {
 		t.Fatalf("aggregated RawCounters mismatch (-want +got):\n%s", diff)
 	}
 
-	// Replace only (0, PhaseRetryDLQ) and unregister only (1, PhaseBackfill) with nil.
-	tracker.Pair(0).RegisterSource(PhaseRetryDLQ, staticPairSource(PairCounters{DLQCount: 9}))
-	tracker.Pair(1).RegisterSource(PhaseBackfill, nil)
+	// Replace only (job-a, PhaseRetryDLQ) and unregister only (job-b, PhaseBackfill) with nil.
+	tracker.Job("job-a").RegisterSource(PhaseRetryDLQ, staticJobSource(JobCounters{DLQCount: 9}))
+	tracker.Job("job-b").RegisterSource(PhaseBackfill, nil)
 
 	gotAfterReplace := tracker.CollectRawCounters()
 	if gotAfterReplace.Backfill.DocsRead != 80 {
-		t.Fatalf("after unregistering pair 1 backfill DocsRead = %d, want 80", gotAfterReplace.Backfill.DocsRead)
+		t.Fatalf("after unregistering job-b backfill DocsRead = %d, want 80", gotAfterReplace.Backfill.DocsRead)
 	}
 	if gotAfterReplace.DLQCount != 15 {
-		t.Fatalf("after replacing pair 0 retry_dlq DLQCount = %d, want 15", gotAfterReplace.DLQCount)
+		t.Fatalf("after replacing job-a retry_dlq DLQCount = %d, want 15", gotAfterReplace.DLQCount)
 	}
-	if gotAfterReplace.Pairs[1].Counters.Backfill.DocsRead != 0 {
-		t.Fatalf("pair 1 backfill DocsRead = %d, want 0", gotAfterReplace.Pairs[1].Counters.Backfill.DocsRead)
+	if gotAfterReplace.Jobs[1].Counters.Backfill.DocsRead != 0 {
+		t.Fatalf("job-b backfill DocsRead = %d, want 0", gotAfterReplace.Jobs[1].Counters.Backfill.DocsRead)
 	}
 
-	// ClearSources on pair 0 clears only pair 0 counters while preserving pair 0 state/phase and pair 1.
-	tracker.Pair(0).ClearSources()
+	// ClearSources on job-a clears only job-a counters while preserving job-a state/phase and job-b.
+	tracker.Job("job-a").ClearSources()
 	gotAfterClear := tracker.CollectRawCounters()
 	wantAfterClear := RawCounters{
 		ProcessState:  ProcessStateRunning,
 		DatabasePairs: 2,
 		DLQCount:      3,
 		DLQByCategory: DLQCategoryCounts{Transient: 1, Permanent: 2, Unknown: 0},
-		CDC:           pair1CDC.CDC,
-		Lag:           pair1CDC.Lag,
-		Pairs: []PairRawCounters{
+		CDC:           jobBCDC.CDC,
+		Lag:           jobBCDC.Lag,
+		Jobs: []JobRawCounters{
 			{
-				PairIndex:    0,
+				JobID:        "job-a",
 				ProcessState: ProcessStateRunning,
 				Phase:        PhaseStreamingCDC,
 			},
 			{
-				PairIndex:    1,
+				JobID:        "job-b",
 				ProcessState: ProcessStateRunning,
 				Phase:        PhaseBackfill,
-				Counters: PairCounters{
-					CDC:           pair1CDC.CDC,
+				Counters: JobCounters{
+					CDC:           jobBCDC.CDC,
 					DLQCount:      3,
 					DLQByCategory: DLQCategoryCounts{Transient: 1, Permanent: 2, Unknown: 0},
-					Lag:           pair1CDC.Lag,
+					Lag:           jobBCDC.Lag,
 				},
 			},
 		},
 	}
 	if diff := cmp.Diff(wantAfterClear, gotAfterClear); diff != "" {
-		t.Fatalf("after Pair(0).ClearSources() mismatch (-want +got):\n%s", diff)
+		t.Fatalf("after Job(job-a).ClearSources() mismatch (-want +got):\n%s", diff)
 	}
 }
 
-func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
+func TestProcessTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		name    string
-		entries []PairCounters
+		entries []JobCounters
 		want    *DLQRetryCounters
 	}{
 		{
 			name: "all nil keeps DLQRetry nil",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: nil},
 				{DLQRetry: nil},
 			},
@@ -466,7 +467,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "nil alongside zero-value produces non-nil zero-value",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: nil},
 				{DLQRetry: &DLQRetryCounters{}},
 			},
@@ -474,7 +475,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "matching metadata sums counts and preserves labels",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: &DLQRetryCounters{
 					TargetPhase:         "BACKFILL",
 					ErrorCategoryFilter: "transient",
@@ -509,7 +510,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "empty plus non-empty metadata adopts non-empty metadata",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: &DLQRetryCounters{RecordsTotal: 3}},
 				{DLQRetry: &DLQRetryCounters{
 					TargetPhase:         "STREAMING_CDC",
@@ -527,7 +528,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "non-empty plus empty metadata preserves non-empty metadata",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: &DLQRetryCounters{
 					TargetPhase:         "STREAMING_CDC",
 					ErrorCategoryFilter: "all",
@@ -545,7 +546,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "matching TargetPhase with conflicting ErrorCategoryFilter resolves per field",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: &DLQRetryCounters{
 					TargetPhase:         "BACKFILL",
 					ErrorCategoryFilter: "transient",
@@ -565,7 +566,7 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		},
 		{
 			name: "conflicting non-empty metadata yields mixed",
-			entries: []PairCounters{
+			entries: []JobCounters{
 				{DLQRetry: &DLQRetryCounters{
 					TargetPhase:         "BACKFILL",
 					ErrorCategoryFilter: "transient",
@@ -594,36 +595,40 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			tracker := NewRunTracker(len(tc.entries))
-			for i, pc := range tc.entries {
-				tracker.Pair(i).RegisterSource(PhaseRetryDLQ, staticPairSource(pc))
+			jobIDs := make([]string, len(tc.entries))
+			for i := range tc.entries {
+				jobIDs[i] = fmt.Sprintf("job-%d", i)
+			}
+			tracker := NewProcessTracker(jobIDs...)
+			for i, jc := range tc.entries {
+				tracker.Job(jobIDs[i]).RegisterSource(PhaseRetryDLQ, staticJobSource(jc))
 			}
 
 			got := tracker.CollectRawCounters()
 			if diff := cmp.Diff(tc.want, got.DLQRetry); diff != "" {
-				t.Fatalf("run DLQRetry mismatch (-want +got):\n%s", diff)
+				t.Fatalf("process DLQRetry mismatch (-want +got):\n%s", diff)
 			}
-			for i, pc := range tc.entries {
-				if diff := cmp.Diff(pc.DLQRetry, got.Pairs[i].Counters.DLQRetry); diff != "" {
-					t.Fatalf("pair %d DLQRetry mismatch (-want +got):\n%s", i, diff)
+			for i, jc := range tc.entries {
+				if diff := cmp.Diff(jc.DLQRetry, got.Jobs[i].Counters.DLQRetry); diff != "" {
+					t.Fatalf("job %s DLQRetry mismatch (-want +got):\n%s", jobIDs[i], diff)
 				}
 			}
 		})
 	}
 
-	t.Run("mutating source or run pointer does not alias run or per-pair DLQRetry", func(t *testing.T) {
+	t.Run("mutating source or process pointer does not alias process or per-job DLQRetry", func(t *testing.T) {
 		t.Parallel()
 
-		tracker := NewRunTracker(1)
+		tracker := NewProcessTracker("job-0")
 		sourceRetry := &DLQRetryCounters{
 			TargetPhase:         "BACKFILL",
 			ErrorCategoryFilter: "transient",
 			RecordsTotal:        10,
 			RecordsSucceeded:    7,
 		}
-		tracker.Pair(0).RegisterSource(PhaseRetryDLQ, staticPairSource(PairCounters{DLQRetry: sourceRetry}))
+		tracker.Job("job-0").RegisterSource(PhaseRetryDLQ, staticJobSource(JobCounters{DLQRetry: sourceRetry}))
 
-		wantPair := &DLQRetryCounters{
+		wantJob := &DLQRetryCounters{
 			TargetPhase:         "BACKFILL",
 			ErrorCategoryFilter: "transient",
 			RecordsTotal:        10,
@@ -633,19 +638,19 @@ func TestRunTrackerDLQRetryAggregationAndPointerIsolation(t *testing.T) {
 		got := tracker.CollectRawCounters()
 		sourceRetry.RecordsTotal = 999
 		sourceRetry.TargetPhase = "CORRUPTED"
-		if diff := cmp.Diff(wantPair, got.DLQRetry); diff != "" {
-			t.Fatalf("run DLQRetry aliased caller struct (-want +got):\n%s", diff)
+		if diff := cmp.Diff(wantJob, got.DLQRetry); diff != "" {
+			t.Fatalf("process DLQRetry aliased caller struct (-want +got):\n%s", diff)
 		}
 
 		got.DLQRetry.RecordsTotal = 777
-		got.DLQRetry.TargetPhase = "MUTATED_RUN"
-		if diff := cmp.Diff(wantPair, got.Pairs[0].Counters.DLQRetry); diff != "" {
-			t.Fatalf("pair DLQRetry aliased caller or run struct (-want +got):\n%s", diff)
+		got.DLQRetry.TargetPhase = "MUTATED_PROCESS"
+		if diff := cmp.Diff(wantJob, got.Jobs[0].Counters.DLQRetry); diff != "" {
+			t.Fatalf("job DLQRetry aliased caller or process struct (-want +got):\n%s", diff)
 		}
 	})
 }
 
-func TestRunTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
+func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -742,21 +747,21 @@ func TestRunTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run("run/"+tc.name, func(t *testing.T) {
+		t.Run("process/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			tracker := NewRunTracker(1)
+			tracker := NewProcessTracker("job-0")
 			tracker.SetPhase(PhaseBackfill)
-			tracker.Pair(0).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{
+			tracker.Job("job-0").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{
 				Backfill: BackfillCounters{DocsApplied: 42},
 			}))
 			applyOutcome(tc.drain, tc.fail, tc.failFirst, tracker.MarkDraining, tracker.RecordFailure)
 
-			assertReporterStatePhase(t, tracker, tc.wantLiveState, PhaseBackfill, "live run")
+			assertReporterStatePhase(t, tracker, tc.wantLiveState, PhaseBackfill, "live process")
 			if got := tracker.FinalizeProcessState(tc.candidate); got != tc.wantTerminalState {
 				t.Fatalf("FinalizeProcessState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
 			}
-			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "finalized run")
+			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "finalized process")
 
 			// Post-finalize mutators (including SetPhase("")) and subsequent FinalizeProcessState are no-ops.
 			exerciseAllMutators(tracker)
@@ -767,7 +772,7 @@ func TestRunTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 			if got := tracker.FinalizeProcessState(postCandidate); got != tc.wantTerminalState {
 				t.Fatalf("second FinalizeProcessState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
 			}
-			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize run")
+			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize process")
 
 			raw := tracker.CollectRawCounters()
 			if raw.ProcessState != tc.wantTerminalState || raw.Phase != tc.wantTerminalPhase {
@@ -778,40 +783,40 @@ func TestRunTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 			}
 		})
 
-		t.Run("pair/"+tc.name, func(t *testing.T) {
+		t.Run("job/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			tracker := NewRunTracker(2)
+			tracker := NewProcessTracker("job-0", "job-1")
 			tracker.MarkRunning()
-			p0 := tracker.Pair(0)
-			p0.SetPhase(PhaseBackfill)
-			p0.RegisterSource(PhaseBackfill, staticPairSource(PairCounters{
+			j0 := tracker.Job("job-0")
+			j0.SetPhase(PhaseBackfill)
+			j0.RegisterSource(PhaseBackfill, staticJobSource(JobCounters{
 				Backfill: BackfillCounters{DocsApplied: 42},
 			}))
-			applyOutcome(tc.drain, tc.fail, tc.failFirst, p0.MarkDraining, p0.RecordFailure)
+			applyOutcome(tc.drain, tc.fail, tc.failFirst, j0.MarkDraining, j0.RecordFailure)
 
-			assertPairStatePhase(t, p0, tc.wantLiveState, PhaseBackfill, "live pair 0")
-			if got := p0.FinalizeProcessState(tc.candidate); got != tc.wantTerminalState {
-				t.Fatalf("Pair(0).FinalizeProcessState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
+			assertJobStatePhase(t, j0, tc.wantLiveState, PhaseBackfill, "live job-0")
+			if got := j0.FinalizeProcessState(tc.candidate); got != tc.wantTerminalState {
+				t.Fatalf("Job(job-0).FinalizeProcessState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
 			}
-			assertPairStatePhase(t, p0, tc.wantTerminalState, tc.wantTerminalPhase, "finalized pair 0")
+			assertJobStatePhase(t, j0, tc.wantTerminalState, tc.wantTerminalPhase, "finalized job-0")
 
-			// Post-finalize pair mutators are no-ops and never leak into sibling or run state.
-			exerciseAllPairMutators(p0)
+			// Post-finalize job mutators are no-ops and never leak into sibling or process state.
+			exerciseAllJobMutators(j0)
 			postCandidate := ProcessStateFailed
 			if tc.wantTerminalState == ProcessStateFailed {
 				postCandidate = ProcessStateDone
 			}
-			if got := p0.FinalizeProcessState(postCandidate); got != tc.wantTerminalState {
-				t.Fatalf("second Pair(0).FinalizeProcessState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
+			if got := j0.FinalizeProcessState(postCandidate); got != tc.wantTerminalState {
+				t.Fatalf("second Job(job-0).FinalizeProcessState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
 			}
-			assertPairStatePhase(t, p0, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize pair 0")
-			assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "run unaffected by pair 0")
-			assertPairStatePhase(t, tracker.Pair(1), ProcessStateInitializing, "", "pair 1 unaffected by pair 0")
+			assertJobStatePhase(t, j0, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize job-0")
+			assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process unaffected by job-0")
+			assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInitializing, "", "job-1 unaffected by job-0")
 
 			raw := tracker.CollectRawCounters()
-			if raw.Pairs[0].Counters.Backfill.DocsApplied != 42 || raw.Pairs[0].Counters.CDC.EventsApplied != 0 {
-				t.Fatalf("post-finalize pair mutators altered sources: %+v", raw.Pairs[0])
+			if raw.Jobs[0].Counters.Backfill.DocsApplied != 42 || raw.Jobs[0].Counters.CDC.EventsApplied != 0 {
+				t.Fatalf("post-finalize job mutators altered sources: %+v", raw.Jobs[0])
 			}
 		})
 	}
@@ -819,251 +824,252 @@ func TestRunTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 	t.Run("SetPhase and MarkRunning do not override draining or failure overlay", func(t *testing.T) {
 		t.Parallel()
 
-		drainingRun := NewRunTracker(1)
-		drainingRun.SetPhase(PhaseBackfill)
-		drainingRun.MarkDraining()
-		drainingRun.MarkRunning()
-		assertReporterStatePhase(t, drainingRun, ProcessStateDraining, PhaseBackfill, "run MarkRunning while draining")
-		drainingRun.SetPhase(PhaseStreamingCDC)
-		assertReporterStatePhase(t, drainingRun, ProcessStateDraining, PhaseStreamingCDC, "run SetPhase while draining")
+		drainingProc := NewProcessTracker("job-0")
+		drainingProc.SetPhase(PhaseBackfill)
+		drainingProc.MarkDraining()
+		drainingProc.MarkRunning()
+		assertReporterStatePhase(t, drainingProc, ProcessStateDraining, PhaseBackfill, "process MarkRunning while draining")
+		drainingProc.SetPhase(PhaseStreamingCDC)
+		assertReporterStatePhase(t, drainingProc, ProcessStateDraining, PhaseStreamingCDC, "process SetPhase while draining")
 
-		failedRun := NewRunTracker(1)
-		failedRun.SetPhase(PhaseBackfill)
-		failedRun.RecordFailure()
-		failedRun.MarkRunning()
-		assertReporterStatePhase(t, failedRun, ProcessStateFailed, PhaseBackfill, "run MarkRunning after RecordFailure")
-		failedRun.SetPhase(PhaseStreamingCDC)
-		assertReporterStatePhase(t, failedRun, ProcessStateFailed, PhaseStreamingCDC, "run SetPhase after RecordFailure")
+		failedProc := NewProcessTracker("job-0")
+		failedProc.SetPhase(PhaseBackfill)
+		failedProc.RecordFailure()
+		failedProc.MarkRunning()
+		assertReporterStatePhase(t, failedProc, ProcessStateFailed, PhaseBackfill, "process MarkRunning after RecordFailure")
+		failedProc.SetPhase(PhaseStreamingCDC)
+		assertReporterStatePhase(t, failedProc, ProcessStateFailed, PhaseStreamingCDC, "process SetPhase after RecordFailure")
 
-		drainingPair := NewRunTracker(1)
-		drainingPair.Pair(0).SetPhase(PhaseBackfill)
-		drainingPair.Pair(0).MarkDraining()
-		drainingPair.Pair(0).MarkRunning()
-		assertPairStatePhase(t, drainingPair.Pair(0), ProcessStateDraining, PhaseBackfill, "pair MarkRunning while draining")
-		drainingPair.Pair(0).SetPhase(PhaseStreamingCDC)
-		assertPairStatePhase(t, drainingPair.Pair(0), ProcessStateDraining, PhaseStreamingCDC, "pair SetPhase while draining")
+		drainingJob := NewProcessTracker("job-0")
+		drainingJob.Job("job-0").SetPhase(PhaseBackfill)
+		drainingJob.Job("job-0").MarkDraining()
+		drainingJob.Job("job-0").MarkRunning()
+		assertJobStatePhase(t, drainingJob.Job("job-0"), ProcessStateDraining, PhaseBackfill, "job MarkRunning while draining")
+		drainingJob.Job("job-0").SetPhase(PhaseStreamingCDC)
+		assertJobStatePhase(t, drainingJob.Job("job-0"), ProcessStateDraining, PhaseStreamingCDC, "job SetPhase while draining")
 
-		failedPair := NewRunTracker(1)
-		failedPair.Pair(0).SetPhase(PhaseBackfill)
-		failedPair.Pair(0).RecordFailure()
-		failedPair.Pair(0).MarkRunning()
-		assertPairStatePhase(t, failedPair.Pair(0), ProcessStateFailed, PhaseBackfill, "pair MarkRunning after RecordFailure")
-		failedPair.Pair(0).SetPhase(PhaseStreamingCDC)
-		assertPairStatePhase(t, failedPair.Pair(0), ProcessStateFailed, PhaseStreamingCDC, "pair SetPhase after RecordFailure")
+		failedJob := NewProcessTracker("job-0")
+		failedJob.Job("job-0").SetPhase(PhaseBackfill)
+		failedJob.Job("job-0").RecordFailure()
+		failedJob.Job("job-0").MarkRunning()
+		assertJobStatePhase(t, failedJob.Job("job-0"), ProcessStateFailed, PhaseBackfill, "job MarkRunning after RecordFailure")
+		failedJob.Job("job-0").SetPhase(PhaseStreamingCDC)
+		assertJobStatePhase(t, failedJob.Job("job-0"), ProcessStateFailed, PhaseStreamingCDC, "job SetPhase after RecordFailure")
 	})
 
-	t.Run("run MarkDraining overlays live pairs and releases unstarted pairs on finalize", func(t *testing.T) {
+	t.Run("process MarkDraining overlays live jobs and releases unstarted jobs on finalize", func(t *testing.T) {
 		t.Parallel()
 
-		tracker := NewRunTracker(5)
+		tracker := NewProcessTracker("job-0", "job-1", "job-2", "job-3", "job-4")
 		tracker.SetPhase(PhasePreflight)
 
-		// Pair 0 completed cleanly before drain.
-		tracker.Pair(0).SetPhase(PhaseBackfill)
-		tracker.Pair(0).FinalizeProcessState(ProcessStateDone)
+		// job-0 completed cleanly before drain.
+		tracker.Job("job-0").SetPhase(PhaseBackfill)
+		tracker.Job("job-0").FinalizeProcessState(ProcessStateDone)
 
-		// Pair 1 is live in STREAMING_CDC.
-		tracker.Pair(1).SetPhase(PhaseStreamingCDC)
+		// job-1 is live in STREAMING_CDC.
+		tracker.Job("job-1").SetPhase(PhaseStreamingCDC)
 
-		// Pair 2 already failed in BACKFILL.
-		tracker.Pair(2).SetPhase(PhaseBackfill)
-		tracker.Pair(2).RecordFailure()
+		// job-2 already failed in BACKFILL.
+		tracker.Job("job-2").SetPhase(PhaseBackfill)
+		tracker.Job("job-2").RecordFailure()
 
-		// Pair 3 never started (INITIALIZING / "").
-		// Pair 4 is live in BACKFILL and left unfinalized when the run finalizes.
-		tracker.Pair(4).SetPhase(PhaseBackfill)
+		// job-3 never started (INITIALIZING / "").
+		// job-4 is live in BACKFILL and left unfinalized when the process finalizes.
+		tracker.Job("job-4").SetPhase(PhaseBackfill)
 
 		tracker.MarkDraining()
 
-		assertReporterStatePhase(t, tracker, ProcessStateDraining, PhasePreflight, "draining run preserves run phase")
-		assertPairStatePhase(t, tracker.Pair(0), ProcessStateDone, "", "finalized pair stays DONE")
-		assertPairStatePhase(t, tracker.Pair(1), ProcessStateDraining, PhaseStreamingCDC, "live pair inherits DRAINING and keeps phase")
-		assertPairStatePhase(t, tracker.Pair(2), ProcessStateFailed, PhaseBackfill, "failed pair keeps FAILED > DRAINING")
-		assertPairStatePhase(t, tracker.Pair(3), ProcessStateDraining, "", "unstarted pair inherits DRAINING while run is live")
-		assertPairStatePhase(t, tracker.Pair(4), ProcessStateDraining, PhaseBackfill, "live unfinalized pair inherits DRAINING and keeps phase")
+		assertReporterStatePhase(t, tracker, ProcessStateDraining, PhasePreflight, "draining process preserves process phase")
+		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "finalized job stays DONE")
+		assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateDraining, PhaseStreamingCDC, "live job inherits DRAINING and keeps phase")
+		assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateFailed, PhaseBackfill, "failed job keeps FAILED > DRAINING")
+		assertJobStatePhase(t, tracker.Job("job-3"), ProcessStateDraining, "", "unstarted job inherits DRAINING while process is live")
+		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateDraining, PhaseBackfill, "live unfinalized job inherits DRAINING and keeps phase")
 
 		rawDraining := tracker.CollectRawCounters()
-		wantDrainingPairs := []PairRawCounters{
-			{PairIndex: 0, ProcessState: ProcessStateDone, Phase: ""},
-			{PairIndex: 1, ProcessState: ProcessStateDraining, Phase: PhaseStreamingCDC},
-			{PairIndex: 2, ProcessState: ProcessStateFailed, Phase: PhaseBackfill},
-			{PairIndex: 3, ProcessState: ProcessStateDraining, Phase: ""},
-			{PairIndex: 4, ProcessState: ProcessStateDraining, Phase: PhaseBackfill},
+		wantDrainingJobs := []JobRawCounters{
+			{JobID: "job-0", ProcessState: ProcessStateDone, Phase: ""},
+			{JobID: "job-1", ProcessState: ProcessStateDraining, Phase: PhaseStreamingCDC},
+			{JobID: "job-2", ProcessState: ProcessStateFailed, Phase: PhaseBackfill},
+			{JobID: "job-3", ProcessState: ProcessStateDraining, Phase: ""},
+			{JobID: "job-4", ProcessState: ProcessStateDraining, Phase: PhaseBackfill},
 		}
-		if diff := cmp.Diff(wantDrainingPairs, rawDraining.Pairs); diff != "" {
-			t.Fatalf("draining raw.Pairs mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff(wantDrainingJobs, rawDraining.Jobs); diff != "" {
+			t.Fatalf("draining raw.Jobs mismatch (-want +got):\n%s", diff)
 		}
 
-		// Live pairs 1 and 2 finalize individually while pair 3 remains unstarted and pair 4 remains unfinalized.
-		if got := tracker.Pair(1).FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
-			t.Fatalf("Pair(1).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
+		// Live jobs job-1 and job-2 finalize individually while job-3 remains unstarted and job-4 remains unfinalized.
+		if got := tracker.Job("job-1").FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
+			t.Fatalf("Job(job-1).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
 		}
-		if got := tracker.Pair(2).FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateFailed {
-			t.Fatalf("Pair(2).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateFailed)
+		if got := tracker.Job("job-2").FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateFailed {
+			t.Fatalf("Job(job-2).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateFailed)
 		}
 
 		if got := tracker.FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
 			t.Fatalf("FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
 		}
 
-		// Once run finalizes, unfinalized pairs release inherited DRAINING instead of staying stuck in DRAINING.
-		assertReporterStatePhase(t, tracker, ProcessStateInterrupted, PhasePreflight, "interrupted run preserves PREFLIGHT")
-		assertPairStatePhase(t, tracker.Pair(3), ProcessStateInitializing, "", "unstarted pair released from DRAINING on run finalize")
-		assertPairStatePhase(t, tracker.Pair(4), ProcessStateRunning, PhaseBackfill, "live unfinalized pair released from DRAINING on run finalize")
+		// Once process finalizes, unfinalized jobs release inherited DRAINING instead of staying stuck in DRAINING.
+		assertReporterStatePhase(t, tracker, ProcessStateInterrupted, PhasePreflight, "interrupted process preserves PREFLIGHT")
+		assertJobStatePhase(t, tracker.Job("job-3"), ProcessStateInitializing, "", "unstarted job released from DRAINING on process finalize")
+		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateRunning, PhaseBackfill, "live unfinalized job released from DRAINING on process finalize")
 
-		// Post-run-finalize pair mutators (including FinalizeProcessState on tracked and untouched pairs) are no-ops.
-		if got := tracker.Pair(1).FinalizeProcessState(ProcessStateDone); got != ProcessStateInterrupted {
-			t.Fatalf("post-run-finalize Pair(1).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInterrupted)
+		// Post-process-finalize job mutators (including FinalizeProcessState on tracked and untouched jobs) are no-ops.
+		if got := tracker.Job("job-1").FinalizeProcessState(ProcessStateDone); got != ProcessStateInterrupted {
+			t.Fatalf("post-process-finalize Job(job-1).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInterrupted)
 		}
-		assertPairStatePhase(t, tracker.Pair(1), ProcessStateInterrupted, PhaseStreamingCDC, "already-finalized pair unchanged post-run-finalize")
-		if got := tracker.Pair(4).FinalizeProcessState(ProcessStateDone); got != ProcessStateRunning {
-			t.Fatalf("post-run-finalize Pair(4).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateRunning)
+		assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInterrupted, PhaseStreamingCDC, "already-finalized job unchanged post-process-finalize")
+		if got := tracker.Job("job-4").FinalizeProcessState(ProcessStateDone); got != ProcessStateRunning {
+			t.Fatalf("post-process-finalize Job(job-4).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateRunning)
 		}
-		assertPairStatePhase(t, tracker.Pair(4), ProcessStateRunning, PhaseBackfill, "live unfinalized pair unchanged post-run-finalize")
-		if got := tracker.Pair(3).FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
-			t.Fatalf("post-run-finalize Pair(3).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
+		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateRunning, PhaseBackfill, "live unfinalized job unchanged post-process-finalize")
+		if got := tracker.Job("job-3").FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
+			t.Fatalf("post-process-finalize Job(job-3).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
 		}
-		if got := tracker.Pair(6).FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
-			t.Fatalf("post-run-finalize Pair(6).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
+		if got := tracker.Job("job-6").FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
+			t.Fatalf("post-process-finalize Job(job-6).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
 		}
-		tracker.Pair(3).MarkRunning()
-		tracker.Pair(3).SetPhase(PhaseBackfill)
-		tracker.Pair(6).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 99}}))
+		tracker.Job("job-3").MarkRunning()
+		tracker.Job("job-3").SetPhase(PhaseBackfill)
+		tracker.Job("job-6").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{Backfill: BackfillCounters{DocsRead: 99}}))
 		rawAfterFinalize := tracker.CollectRawCounters()
 		if rawAfterFinalize.DatabasePairs != 5 || rawAfterFinalize.Backfill.DocsRead != 0 {
-			t.Fatalf("post-run-finalize pair mutators modified pairs: %+v", rawAfterFinalize)
+			t.Fatalf("post-process-finalize job mutators modified jobs: %+v", rawAfterFinalize)
 		}
 	})
 }
 
-func TestRunTrackerConfiguredVsDynamicPairsAndPruning(t *testing.T) {
+func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 	t.Parallel()
 
-	t.Run("configured pairs always emitted and never pruned", func(t *testing.T) {
+	t.Run("pre-registered jobs ignore blank and duplicate IDs and sort lexicographically", func(t *testing.T) {
 		t.Parallel()
 
-		tracker := NewRunTracker(2)
+		// "job-10" sorts before "job-2" lexicographically, confirming string sorting rather than numeric order.
+		tracker := NewProcessTracker("job-2", "", "   ", "\t\n", "job-10", "job-2", "job-10")
 		raw := tracker.CollectRawCounters()
 		want := RawCounters{
 			ProcessState:  ProcessStateInitializing,
 			DatabasePairs: 2,
-			Pairs: []PairRawCounters{
-				{PairIndex: 0, ProcessState: ProcessStateInitializing},
-				{PairIndex: 1, ProcessState: ProcessStateInitializing},
+			Jobs: []JobRawCounters{
+				{JobID: "job-10", ProcessState: ProcessStateInitializing},
+				{JobID: "job-2", ProcessState: ProcessStateInitializing},
 			},
 		}
 		if diff := cmp.Diff(want, raw); diff != "" {
-			t.Fatalf("initial configured CollectRawCounters() mismatch (-want +got):\n%s", diff)
+			t.Fatalf("initial pre-registered CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
 
-		// Read-only Pair(5) and SetPhase("") / nil unregister / ClearSources on untouched dynamic pair do not allocate.
-		assertPairStatePhase(t, tracker.Pair(5), ProcessStateInitializing, "", "read-only Pair(5)")
-		tracker.Pair(5).SetPhase("")
-		tracker.Pair(5).RegisterSource(PhaseBackfill, nil)
-		tracker.Pair(5).ClearSources()
+		// Read-only Job("job-5") and SetPhase("") / nil unregister / ClearSources on untouched dynamic job do not allocate.
+		assertJobStatePhase(t, tracker.Job("job-5"), ProcessStateInitializing, "", "read-only Job(job-5)")
+		tracker.Job("job-5").SetPhase("")
+		tracker.Job("job-5").RegisterSource(PhaseBackfill, nil)
+		tracker.Job("job-5").ClearSources()
 		if got := tracker.CollectRawCounters().DatabasePairs; got != 2 {
-			t.Fatalf("DatabasePairs after non-allocating Pair(5) calls = %d, want 2", got)
+			t.Fatalf("DatabasePairs after non-allocating Job(job-5) calls = %d, want 2", got)
 		}
 
-		// ClearSources on configured pair 0 preserves its entry.
-		tracker.Pair(0).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 5}}))
-		tracker.Pair(0).ClearSources()
+		// ClearSources on pre-registered job-2 preserves its entry.
+		tracker.Job("job-2").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{Backfill: BackfillCounters{DocsRead: 5}}))
+		tracker.Job("job-2").ClearSources()
 		if got := tracker.CollectRawCounters().DatabasePairs; got != 2 {
-			t.Fatalf("DatabasePairs after configured ClearSources = %d, want 2", got)
+			t.Fatalf("DatabasePairs after pre-registered ClearSources = %d, want 2", got)
 		}
 	})
 
-	t.Run("zero-value and negative pairCount dynamic pruning", func(t *testing.T) {
+	t.Run("zero-value and blank-only pre-registration dynamic pruning", func(t *testing.T) {
 		t.Parallel()
 
-		zero := &RunTracker{}
+		zero := &ProcessTracker{}
 		assertReporterStatePhase(t, zero, ProcessStateInitializing, "", "zero-value")
 		if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, zero.CollectRawCounters()); diff != "" {
 			t.Fatalf("zero-value initial CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
 
-		// Source-only dynamic pairs appear sorted by PairIndex ASC and prune on ClearSources / nil unregister.
-		zero.Pair(2).RegisterSource(PhaseStreamingCDC, staticPairSource(PairCounters{CDC: CDCCounters{EventsApplied: 3}}))
-		zero.Pair(0).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 4}}))
+		// Source-only dynamic jobs appear sorted by JobID ASC and prune on ClearSources / nil unregister.
+		zero.Job("job-2").RegisterSource(PhaseStreamingCDC, staticJobSource(JobCounters{CDC: CDCCounters{EventsApplied: 3}}))
+		zero.Job("job-10").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{Backfill: BackfillCounters{DocsRead: 4}}))
 		got := zero.CollectRawCounters()
-		if got.DatabasePairs != 2 || got.Pairs[0].PairIndex != 0 || got.Pairs[1].PairIndex != 2 {
-			t.Fatalf("dynamic pairs ordering mismatch: %+v", got)
+		if got.DatabasePairs != 2 || got.Jobs[0].JobID != "job-10" || got.Jobs[1].JobID != "job-2" {
+			t.Fatalf("dynamic jobs ordering mismatch: %+v", got)
 		}
 
-		zero.Pair(2).RegisterSource(PhaseStreamingCDC, nil)
+		zero.Job("job-2").RegisterSource(PhaseStreamingCDC, nil)
 		if got := zero.CollectRawCounters().DatabasePairs; got != 1 {
 			t.Fatalf("after nil unregister DatabasePairs = %d, want 1", got)
 		}
-		zero.Pair(0).ClearSources()
+		zero.Job("job-10").ClearSources()
 		gotPruned := zero.CollectRawCounters()
-		if gotPruned.DatabasePairs != 0 || gotPruned.Pairs != nil {
-			t.Fatalf("after ClearSources expected empty nil Pairs, got %+v", gotPruned)
+		if gotPruned.DatabasePairs != 0 || gotPruned.Jobs != nil {
+			t.Fatalf("after ClearSources expected empty nil Jobs, got %+v", gotPruned)
 		}
 
-		// Lifecycle-mutated dynamic pairs persist across ClearSources, even after SetPhase("").
-		zero.Pair(3).SetPhase(PhaseBackfill)
-		zero.Pair(3).SetPhase("")
-		zero.Pair(3).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 10}}))
-		zero.Pair(3).ClearSources()
+		// Lifecycle-mutated dynamic jobs persist across ClearSources, even after SetPhase("").
+		zero.Job("job-3").SetPhase(PhaseBackfill)
+		zero.Job("job-3").SetPhase("")
+		zero.Job("job-3").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{Backfill: BackfillCounters{DocsRead: 10}}))
+		zero.Job("job-3").ClearSources()
 		gotPersisted := zero.CollectRawCounters()
-		if gotPersisted.DatabasePairs != 1 || len(gotPersisted.Pairs) != 1 {
-			t.Fatalf("lifecycle-mutated dynamic pair pruned unexpectedly: %+v", gotPersisted)
+		if gotPersisted.DatabasePairs != 1 || len(gotPersisted.Jobs) != 1 {
+			t.Fatalf("lifecycle-mutated dynamic job pruned unexpectedly: %+v", gotPersisted)
 		}
-		if gotPersisted.Pairs[0].PairIndex != 3 || gotPersisted.Pairs[0].ProcessState != ProcessStateRunning || gotPersisted.Pairs[0].Phase != "" {
-			t.Fatalf("unexpected persisted pair 3 state: %+v", gotPersisted.Pairs[0])
+		if gotPersisted.Jobs[0].JobID != "job-3" || gotPersisted.Jobs[0].ProcessState != ProcessStateRunning || gotPersisted.Jobs[0].Phase != "" {
+			t.Fatalf("unexpected persisted job-3 state: %+v", gotPersisted.Jobs[0])
 		}
 
-		// Dynamic pair touched only by MarkRunning persists across RegisterSource + ClearSources as RUNNING / "".
-		zero.Pair(4).MarkRunning()
-		zero.Pair(4).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{Backfill: BackfillCounters{DocsRead: 20}}))
-		zero.Pair(4).ClearSources()
+		// Dynamic job touched only by MarkRunning persists across RegisterSource + ClearSources as RUNNING / "".
+		zero.Job("job-4").MarkRunning()
+		zero.Job("job-4").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{Backfill: BackfillCounters{DocsRead: 20}}))
+		zero.Job("job-4").ClearSources()
 		gotMarkRunning := zero.CollectRawCounters()
-		wantPersisted := []PairRawCounters{
-			{PairIndex: 3, ProcessState: ProcessStateRunning, Phase: ""},
-			{PairIndex: 4, ProcessState: ProcessStateRunning, Phase: ""},
+		wantPersisted := []JobRawCounters{
+			{JobID: "job-3", ProcessState: ProcessStateRunning, Phase: ""},
+			{JobID: "job-4", ProcessState: ProcessStateRunning, Phase: ""},
 		}
 		if gotMarkRunning.DatabasePairs != 2 {
 			t.Fatalf("DatabasePairs after MarkRunning dynamic ClearSources = %d, want 2", gotMarkRunning.DatabasePairs)
 		}
-		if diff := cmp.Diff(wantPersisted, gotMarkRunning.Pairs); diff != "" {
-			t.Fatalf("persisted dynamic pairs mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff(wantPersisted, gotMarkRunning.Jobs); diff != "" {
+			t.Fatalf("persisted dynamic jobs mismatch (-want +got):\n%s", diff)
 		}
 
-		clamped := NewRunTracker(-3)
-		if got := clamped.CollectRawCounters().DatabasePairs; got != 0 {
-			t.Fatalf("NewRunTracker(-3) DatabasePairs = %d, want 0", got)
+		blankOnly := NewProcessTracker("", "  ", "\t")
+		if got := blankOnly.CollectRawCounters(); got.DatabasePairs != 0 || got.Jobs != nil {
+			t.Fatalf("NewProcessTracker(blank) = %+v, want empty nil Jobs", got)
 		}
-		clamped.Pair(0).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{}))
-		if got := clamped.CollectRawCounters().DatabasePairs; got != 1 {
-			t.Fatalf("NewRunTracker(-3) after RegisterSource DatabasePairs = %d, want 1", got)
+		blankOnly.Job("job-0").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{}))
+		if got := blankOnly.CollectRawCounters().DatabasePairs; got != 1 {
+			t.Fatalf("NewProcessTracker(blank) after RegisterSource DatabasePairs = %d, want 1", got)
 		}
-		clamped.Pair(0).ClearSources()
-		if got := clamped.CollectRawCounters().DatabasePairs; got != 0 {
-			t.Fatalf("NewRunTracker(-3) after ClearSources DatabasePairs = %d, want 0", got)
+		blankOnly.Job("job-0").ClearSources()
+		if got := blankOnly.CollectRawCounters().DatabasePairs; got != 0 {
+			t.Fatalf("NewProcessTracker(blank) after ClearSources DatabasePairs = %d, want 0", got)
 		}
 	})
 }
 
-func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
+func TestProcessTrackerLockFreeCallbackInvocation(t *testing.T) {
 	t.Parallel()
 
-	tracker := NewRunTracker(1)
+	tracker := NewProcessTracker("job-0")
 	gate := newTestGate()
 	defer gate.release()
 
 	var (
-		reentrantRunState  ProcessState
-		reentrantRunPhase  Phase
-		reentrantPairState ProcessState
-		reentrantPairPhase Phase
+		reentrantProcState ProcessState
+		reentrantProcPhase Phase
+		reentrantJobState  ProcessState
+		reentrantJobPhase  Phase
 	)
-	tracker.Pair(0).RegisterSource(PhaseBackfill, PairCounterFunc(func() PairCounters {
+	tracker.Job("job-0").RegisterSource(PhaseBackfill, JobCounterFunc(func() JobCounters {
 		gate.enterOnce()
-		reentrantRunState = tracker.ProcessState()
-		reentrantRunPhase = tracker.Phase()
-		reentrantPairState = tracker.Pair(0).ProcessState()
-		reentrantPairPhase = tracker.Pair(0).Phase()
-		return PairCounters{Backfill: BackfillCounters{DocsRead: 7}}
+		reentrantProcState = tracker.ProcessState()
+		reentrantProcPhase = tracker.Phase()
+		reentrantJobState = tracker.Job("job-0").ProcessState()
+		reentrantJobPhase = tracker.Job("job-0").Phase()
+		return JobCounters{Backfill: BackfillCounters{DocsRead: 7}}
 	}))
 
 	collectDone := make(chan RawCounters, 1)
@@ -1077,9 +1083,9 @@ func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
 	mutatorDone := make(chan struct{})
 	go func() {
 		tracker.SetPhase(PhasePreflight)
-		tracker.Pair(0).SetPhase(PhaseBackfill)
+		tracker.Job("job-0").SetPhase(PhaseBackfill)
 		_ = tracker.ProcessState()
-		_ = tracker.Pair(0).Phase()
+		_ = tracker.Job("job-0").Phase()
 		close(mutatorDone)
 	}()
 
@@ -1091,28 +1097,28 @@ func TestRunTrackerLockFreeCallbackInvocation(t *testing.T) {
 		if raw.Backfill.DocsRead != 7 {
 			t.Fatalf("CollectRawCounters().Backfill.DocsRead = %d, want 7", raw.Backfill.DocsRead)
 		}
-		if reentrantRunState != ProcessStateRunning || reentrantRunPhase != PhasePreflight {
-			t.Fatalf("re-entrant run state/phase = (%q, %q), want (RUNNING, PREFLIGHT)", reentrantRunState, reentrantRunPhase)
+		if reentrantProcState != ProcessStateRunning || reentrantProcPhase != PhasePreflight {
+			t.Fatalf("re-entrant process state/phase = (%q, %q), want (RUNNING, PREFLIGHT)", reentrantProcState, reentrantProcPhase)
 		}
-		if reentrantPairState != ProcessStateRunning || reentrantPairPhase != PhaseBackfill {
-			t.Fatalf("re-entrant pair state/phase = (%q, %q), want (RUNNING, BACKFILL)", reentrantPairState, reentrantPairPhase)
+		if reentrantJobState != ProcessStateRunning || reentrantJobPhase != PhaseBackfill {
+			t.Fatalf("re-entrant job state/phase = (%q, %q), want (RUNNING, BACKFILL)", reentrantJobState, reentrantJobPhase)
 		}
 	case <-time.After(testSyncTimeout):
 		t.Fatal("timed out waiting for CollectRawCounters to finish after releasing gate")
 	}
 }
 
-func TestRunTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
+func TestProcessTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil RunTracker and negative Pair index", func(t *testing.T) {
+	t.Run("nil ProcessTracker, blank jobID, and comparable handles", func(t *testing.T) {
 		t.Parallel()
 
-		var tracker *RunTracker
+		var tracker *ProcessTracker
 		exerciseAllMutators(tracker)
 
-		assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "nil RunTracker")
-		assertPairStatePhase(t, tracker.Pair(0), ProcessStateInitializing, "", "nil RunTracker.Pair(0)")
+		assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "nil ProcessTracker")
+		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "nil ProcessTracker.Job(job-0)")
 		if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, tracker.CollectRawCounters()); diff != "" {
 			t.Fatalf("nil CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
@@ -1120,33 +1126,41 @@ func TestRunTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 			t.Fatalf("nil FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
 		}
 
-		live := NewRunTracker(1)
-		negPair := live.Pair(-1)
-		exerciseAllPairMutators(negPair)
-		assertPairStatePhase(t, negPair, ProcessStateInitializing, "", "negative Pair(-1)")
-		if got := negPair.FinalizeProcessState(ProcessStateFailed); got != ProcessStateFailed {
-			t.Fatalf("Pair(-1).FinalizeProcessState(FAILED) = %q, want %q", got, ProcessStateFailed)
+		live := NewProcessTracker("job-0")
+		for _, blank := range []string{"", " ", "\t\n"} {
+			blankJob := live.Job(blank)
+			if blankJob != (NoopJobReporter{}) {
+				t.Fatalf("live.Job(%q) = %T, want NoopJobReporter{}", blank, blankJob)
+			}
+			exerciseAllJobMutators(blankJob)
+			assertJobStatePhase(t, blankJob, ProcessStateInitializing, "", fmt.Sprintf("blank Job(%q)", blank))
+			if got := blankJob.FinalizeProcessState(ProcessStateFailed); got != ProcessStateFailed {
+				t.Fatalf("Job(%q).FinalizeProcessState(FAILED) = %q, want %q", blank, got, ProcessStateFailed)
+			}
 		}
-		if got := live.Pair(0) == live.Pair(0); !got {
-			t.Fatalf("expected comparable PairTracker handles for same pairIndex")
+		if got := live.CollectRawCounters(); got.DatabasePairs != 1 || got.Jobs[0].JobID != "job-0" {
+			t.Fatalf("blank Job() calls mutated live tracker: %+v", got)
 		}
-		if got := live.Pair(0) == live.Pair(1); got {
-			t.Fatalf("expected Pair(0) != Pair(1)")
+		if got := live.Job("job-0") == live.Job("job-0"); !got {
+			t.Fatalf("expected comparable jobTracker handles for same jobID")
+		}
+		if got := live.Job("job-0") == live.Job("job-1"); got {
+			t.Fatalf("expected Job(job-0) != Job(job-1)")
 		}
 	})
 
-	t.Run("nil PairCounterFunc, NoopReporter, and NoopPairReporter", func(t *testing.T) {
+	t.Run("nil JobCounterFunc, NoopReporter, and NoopJobReporter", func(t *testing.T) {
 		t.Parallel()
 
-		var fn PairCounterFunc
-		if diff := cmp.Diff(PairCounters{}, fn.CollectPairCounters()); diff != "" {
-			t.Fatalf("nil PairCounterFunc mismatch (-want +got):\n%s", diff)
+		var fn JobCounterFunc
+		if diff := cmp.Diff(JobCounters{}, fn.CollectJobCounters()); diff != "" {
+			t.Fatalf("nil JobCounterFunc mismatch (-want +got):\n%s", diff)
 		}
 
 		for _, r := range []Reporter{NoopReporter{}, &NoopReporter{}} {
 			exerciseAllMutators(r)
 			assertReporterStatePhase(t, r, ProcessStateInitializing, "", "NoopReporter")
-			assertPairStatePhase(t, r.Pair(0), ProcessStateInitializing, "", "NoopReporter.Pair(0)")
+			assertJobStatePhase(t, r.Job("job-0"), ProcessStateInitializing, "", "NoopReporter.Job(job-0)")
 			if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, r.CollectRawCounters()); diff != "" {
 				t.Fatalf("NoopReporter.CollectRawCounters() mismatch (-want +got):\n%s", diff)
 			}
@@ -1157,25 +1171,25 @@ func TestRunTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 			}
 		}
 
-		for _, pr := range []PairReporter{NoopPairReporter{}, &NoopPairReporter{}} {
-			exerciseAllPairMutators(pr)
-			assertPairStatePhase(t, pr, ProcessStateInitializing, "", "NoopPairReporter")
+		for _, jr := range []JobReporter{NoopJobReporter{}, &NoopJobReporter{}} {
+			exerciseAllJobMutators(jr)
+			assertJobStatePhase(t, jr, ProcessStateInitializing, "", "NoopJobReporter")
 			for _, candidate := range []ProcessState{ProcessStateDone, ProcessStateInterrupted, ProcessStateFailed} {
-				if got := pr.FinalizeProcessState(candidate); got != candidate {
-					t.Fatalf("NoopPairReporter.FinalizeProcessState(%q) = %q, want %q", candidate, got, candidate)
+				if got := jr.FinalizeProcessState(candidate); got != candidate {
+					t.Fatalf("NoopJobReporter.FinalizeProcessState(%q) = %q, want %q", candidate, got, candidate)
 				}
 			}
 		}
 	})
 }
 
-func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
+func TestProcessTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	t.Parallel()
 
 	t0 := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
 	meta := Metadata{PID: 4321, Mode: "live", DryRun: false}
 
-	tracker := NewRunTracker(1)
+	tracker := NewProcessTracker("job-0")
 	tracker.SetPhase(PhasePreflight)
 
 	assertSnapshotJSON := func(snap Snapshot, wantPhase Phase, wantDLQRetry bool) {
@@ -1209,14 +1223,14 @@ func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	snapPreflight := rt.Compute(t0.Add(time.Second), meta, rawPreflight)
 	assertSnapshotJSON(snapPreflight, PhasePreflight, false)
 
-	// Transition run to RUNNING with empty active phase while pair 0 reports BACKFILL and RETRY_DLQ counters.
+	// Transition process to RUNNING with empty active phase while job-0 reports BACKFILL and RETRY_DLQ counters.
 	tracker.SetPhase("")
 	tracker.MarkRunning()
-	tracker.Pair(0).SetPhase(PhaseBackfill)
-	tracker.Pair(0).RegisterSource(PhaseBackfill, staticPairSource(PairCounters{
+	tracker.Job("job-0").SetPhase(PhaseBackfill)
+	tracker.Job("job-0").RegisterSource(PhaseBackfill, staticJobSource(JobCounters{
 		Backfill: BackfillCounters{DocsRead: 100, DocsApplied: 80, BytesRead: 4000},
 	}))
-	tracker.Pair(0).RegisterSource(PhaseRetryDLQ, staticPairSource(PairCounters{
+	tracker.Job("job-0").RegisterSource(PhaseRetryDLQ, staticJobSource(JobCounters{
 		DLQRetry: &DLQRetryCounters{
 			TargetPhase:         "BACKFILL",
 			ErrorCategoryFilter: "transient",
@@ -1229,8 +1243,17 @@ func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	}))
 	rawRunning := tracker.CollectRawCounters()
 	rt.Record(t0.Add(2*time.Second), rawRunning)
-	// Mutating caller-owned Pairs slice after Record must not affect RateTracker history.
-	rawRunning.Pairs[0].Counters.Backfill.DocsRead = 99999
+
+	// RateTracker.Record must clear Jobs and DLQRetry so the ring buffer never pins caller slices.
+	for i := range rt.count {
+		idx := (rt.head + i) % rateRingCapacity
+		if rt.samples[idx].raw.Jobs != nil || rt.samples[idx].raw.DLQRetry != nil {
+			t.Fatalf("RateTracker sample %d retained Jobs=%v or DLQRetry=%v", i, rt.samples[idx].raw.Jobs, rt.samples[idx].raw.DLQRetry)
+		}
+	}
+
+	// Mutating caller-owned Jobs slice after Record must not affect RateTracker history.
+	rawRunning.Jobs[0].Counters.Backfill.DocsRead = 99999
 	snapRunning := rt.Compute(t0.Add(2*time.Second), meta, rawRunning)
 	assertSnapshotJSON(snapRunning, "", true)
 	if snapRunning.Rates.Window10s.BackfillAppliedDocsPerSec <= 0 {
@@ -1238,10 +1261,10 @@ func TestRunTrackerSchemaVersion1WithRateTracker(t *testing.T) {
 	}
 }
 
-func TestRunTrackerConcurrentStress(t *testing.T) {
+func TestProcessTrackerConcurrentStress(t *testing.T) {
 	t.Parallel()
 
-	tracker := NewRunTracker(2)
+	tracker := NewProcessTracker("job-0", "job-1")
 	const workers = 8
 	const iterations = 150
 
@@ -1250,6 +1273,7 @@ func TestRunTrackerConcurrentStress(t *testing.T) {
 	for w := range workers {
 		go func(workerID int) {
 			defer wg.Done()
+			jobIDs := []string{"job-0", "job-1", "job-2", "job-3", ""}
 			phases := []Phase{
 				PhaseStarting,
 				PhasePreflight,
@@ -1263,16 +1287,16 @@ func TestRunTrackerConcurrentStress(t *testing.T) {
 				"",
 			}
 			for i := range iterations {
-				pair := (workerID + i) % 4
+				jobID := jobIDs[(workerID+i)%len(jobIDs)]
 				p := phases[i%len(phases)]
-				pr := tracker.Pair(pair)
+				jr := tracker.Job(jobID)
 				if i%5 == 0 {
 					tracker.MarkRunning()
-					pr.MarkRunning()
+					jr.MarkRunning()
 				}
 				tracker.SetPhase(p)
-				pr.SetPhase(p)
-				pr.RegisterSource(p, staticPairSource(PairCounters{
+				jr.SetPhase(p)
+				jr.RegisterSource(p, staticJobSource(JobCounters{
 					Backfill: BackfillCounters{DocsRead: 1},
 					CDC:      CDCCounters{EventsRead: 1},
 					DLQRetry: &DLQRetryCounters{
@@ -1282,26 +1306,26 @@ func TestRunTrackerConcurrentStress(t *testing.T) {
 					},
 				}))
 				if i%11 == 0 {
-					pr.SetPhase(PhaseCaptureResumeToken)
+					jr.SetPhase(PhaseCaptureResumeToken)
 				}
 				if i%13 == 0 {
-					pr.ClearSources()
+					jr.ClearSources()
 				}
 				if i%17 == 0 {
 					tracker.MarkDraining()
-					pr.MarkDraining()
+					jr.MarkDraining()
 				}
 				if i%23 == 0 {
 					tracker.RecordFailure()
-					pr.RecordFailure()
+					jr.RecordFailure()
 				}
 				_ = tracker.ProcessState()
 				_ = tracker.Phase()
-				_ = pr.ProcessState()
-				_ = pr.Phase()
+				_ = jr.ProcessState()
+				_ = jr.Phase()
 				_ = tracker.CollectRawCounters()
 				if i == iterations-1 {
-					pr.FinalizeProcessState(ProcessStateDone)
+					jr.FinalizeProcessState(ProcessStateDone)
 					tracker.FinalizeProcessState(ProcessStateDone)
 				}
 			}
