@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,7 @@ const (
 	// ManifestSchemaVersion is the current supported schema version for manifest.json.
 	ManifestSchemaVersion = 1
 
-	// ManifestFileName is the filename of the epoch-scoped run manifest inside stateDir.
+	// ManifestFileName is the filename of the epoch-scoped manifest inside stateDir.
 	ManifestFileName = "manifest.json"
 
 	// DLQPhaseBackfill identifies the initial backfill dead-letter queue file phase.
@@ -41,7 +42,7 @@ const (
 	// DLQPhaseCDC identifies the live CDC dead-letter queue file phase.
 	DLQPhaseCDC = "cdc"
 
-	pairsDirName  = "pairs"
+	jobsDirName   = "jobs"
 	epochsDirName = "epochs"
 )
 
@@ -84,7 +85,7 @@ func (s StepState) IsCompleted() bool {
 	}
 }
 
-// StepRecord tracks the state and metadata of a single step within a pair's active epoch.
+// StepRecord tracks the state and metadata of a single step within a job's active epoch.
 type StepRecord struct {
 	State       StepState `json:"state"`
 	UpdatedAt   time.Time `json:"updatedAt,omitempty"`
@@ -93,11 +94,20 @@ type StepRecord struct {
 	Reason      string    `json:"reason,omitempty"`
 }
 
-// PairManifest holds the active epoch, generation counters, and step records for one database pair.
-type PairManifest struct {
+// JobManifest holds the identity, active epoch scope hash, generation counters,
+// and step records for one UUID-scoped migration job.
+type JobManifest struct {
+	// Identity is the Bucket 1 immutable, credential-free, database-scoped identity
+	// used to match this job across restarts.
+	Identity JobIdentity `json:"identity"`
+
+	// ScopeHash is the canonical SHA-256 hash ("sha256:<64-lowercase-hex>") of the
+	// Bucket 2 JobScope active for ActiveEpoch.
+	ScopeHash string `json:"scopeHash"`
+
 	// ActiveEpoch is a 1-based (>= 1) monotonically increasing logical counter (not a
 	// timestamp), formatted via FormatEpoch (e.g., "e0001"), scoping one consistent
-	// resume-token, backfill, and CDC baseline for this pair. It stays unchanged across
+	// resume-token, backfill, and CDC baseline for this job. It stays unchanged across
 	// normal restarts and resumes; only AdvanceEpoch advances it, leaving earlier epoch
 	// directories intact on disk as an archive.
 	ActiveEpoch int `json:"activeEpoch"`
@@ -123,26 +133,26 @@ type PairManifest struct {
 	ActiveCDCDLQGen int `json:"activeCDCDLQGen"`
 
 	// EpochResetCount is the 0-based (>= 0) cumulative lifetime count of AdvanceEpoch
-	// rollovers for this pair across all process runs, unlike the runner's per-run retry budget.
+	// rollovers for this job across all process runs, unlike the runner's per-run retry budget.
 	EpochResetCount int `json:"epochResetCount"`
 
 	// Steps holds per-step execution records keyed by step name within ActiveEpoch;
 	// cleared on AdvanceEpoch.
 	Steps map[string]StepRecord `json:"steps,omitempty"`
 
-	// UpdatedAt is the UTC wall-clock timestamp of the most recent update to this pair's
+	// UpdatedAt is the UTC wall-clock timestamp of the most recent update to this job's
 	// manifest entry.
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
-// RunManifest is the root schema persisted in manifest.json.
-type RunManifest struct {
+// Manifest is the root schema persisted in manifest.json.
+type Manifest struct {
 	// SchemaVersion is the JSON format version for manifest.json (ManifestSchemaVersion),
-	// independent of pair epoch and artifact generation counters.
-	SchemaVersion int                     `json:"schemaVersion"`
-	CreatedAt     time.Time               `json:"createdAt,omitempty"`
-	UpdatedAt     time.Time               `json:"updatedAt,omitempty"`
-	Pairs         map[string]PairManifest `json:"pairs,omitempty"`
+	// independent of job epoch and artifact generation counters.
+	SchemaVersion int                    `json:"schemaVersion"`
+	CreatedAt     time.Time              `json:"createdAt,omitempty"`
+	UpdatedAt     time.Time              `json:"updatedAt,omitempty"`
+	Jobs          map[string]JobManifest `json:"jobs,omitempty"`
 }
 
 type openOptions struct {
@@ -168,12 +178,7 @@ type StateStore struct {
 	stateDir string
 	readOnly bool
 	closed   bool
-	manifest RunManifest
-}
-
-// PairKey returns the canonical manifest and directory key for a non-negative pair index.
-func PairKey(pairIndex int) string {
-	return fmt.Sprintf("pair%d", pairIndex)
+	manifest Manifest
 }
 
 // FormatEpoch formats a 1-based epoch number into its zero-padded directory name (e.g., "e0001").
@@ -187,7 +192,7 @@ func FormatGen(gen int) string {
 }
 
 // Open opens a StateStore rooted at stateDir (defaulting to DefaultStateDir if blank).
-// If manifest.json does not exist, Open initializes an empty RunManifest strictly in memory
+// If manifest.json does not exist, Open initializes an empty Manifest strictly in memory
 // without creating stateDir or writing any files on disk.
 // If manifest.json exists, Open parses and strictly validates it, failing closed on corruption.
 func Open(stateDir string, opts ...Option) (*StateStore, error) {
@@ -203,9 +208,9 @@ func Open(stateDir string, opts ...Option) (*StateStore, error) {
 	}
 	cleanDir := filepath.Clean(stateDir)
 
-	manifest := RunManifest{
+	manifest := Manifest{
 		SchemaVersion: ManifestSchemaVersion,
-		Pairs:         make(map[string]PairManifest),
+		Jobs:          make(map[string]JobManifest),
 	}
 
 	exists, err := stateDirExists(cleanDir)
@@ -219,7 +224,7 @@ func Open(stateDir string, opts ...Option) (*StateStore, error) {
 			return nil, err
 		}
 		if ok {
-			var loaded RunManifest
+			var loaded Manifest
 			if err := json.Unmarshal(data, &loaded); err != nil {
 				return nil, fmt.Errorf("parse manifest file %q: %w", manifestPath, err)
 			}
@@ -268,76 +273,211 @@ func (s *StateStore) IsReadOnly() bool {
 	return s.readOnly
 }
 
-// Manifest returns a deep copy of the current RunManifest.
-func (s *StateStore) Manifest() RunManifest {
+// Manifest returns a deep copy of the current Manifest.
+func (s *StateStore) Manifest() Manifest {
 	if s == nil {
-		return RunManifest{
-			Pairs: make(map[string]PairManifest),
+		return Manifest{
+			Jobs: make(map[string]JobManifest),
 		}
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cloneRunManifest(s.manifest)
+	return cloneManifest(s.manifest)
 }
 
-// PairManifest returns a deep copy of the PairManifest for pairIndex and reports whether it exists.
-func (s *StateStore) PairManifest(pairIndex int) (PairManifest, bool) {
-	if s == nil || pairIndex < 0 {
-		return PairManifest{}, false
+// JobManifest returns a deep copy of the JobManifest for jobID and reports whether it exists.
+func (s *StateStore) JobManifest(jobID string) (JobManifest, bool) {
+	if s == nil || ValidateUUID(jobID) != nil {
+		return JobManifest{}, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	pair, ok := s.manifest.Pairs[PairKey(pairIndex)]
+	job, ok := s.manifest.Jobs[jobID]
 	if !ok {
-		return PairManifest{}, false
+		return JobManifest{}, false
 	}
-	return clonePairManifest(pair), true
+	return cloneJobManifest(job), true
 }
 
-// EnsurePairEpoch ensures pairIndex is initialized in the manifest and its active epoch
-// directory exists with owner-only permissions. If the pair already exists, it ensures the
-// epoch directory exists without rewriting manifest.json.
-func (s *StateStore) EnsurePairEpoch(pairIndex int) (PairManifest, error) {
+// ResolveJob looks up a persisted job matching identity strictly in memory without performing
+// any disk I/O on either read-only or writable stores.
+func (s *StateStore) ResolveJob(identity JobIdentity) (jobID string, manifest JobManifest, found bool, err error) {
 	if s == nil {
-		return PairManifest{}, ErrStoreClosed
+		return "", JobManifest{}, false, ErrStoreClosed
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.closed {
+		return "", JobManifest{}, false, ErrStoreClosed
+	}
+	normID, err := identity.Normalized()
+	if err != nil {
+		return "", JobManifest{}, false, err
+	}
+	id, job, ok := s.findJobByIdentityLocked(normID)
+	if !ok {
+		return "", JobManifest{}, false, nil
+	}
+	return id, cloneJobManifest(job), true, nil
+}
+
+// VerifyJobScope checks whether scope matches the persisted ScopeHash for jobID.
+// It returns ErrJobNotFound if jobID is absent and *ScopeDriftError (wrapping ErrScopeDrift)
+// on mismatch without mutating disk.
+func (s *StateStore) VerifyJobScope(jobID string, scope JobScope) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.mu.RLock()
+	if err := s.checkJobLocked(jobID, false); err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+	normScope, err := scope.Normalized()
+	if err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+	newHash, err := normScope.Hash()
+	if err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		s.mu.RUnlock()
+		return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+	if existing.ScopeHash == newHash {
+		s.mu.RUnlock()
+		return nil
+	}
+
+	epoch := existing.ActiveEpoch
+	oldHash := existing.ScopeHash
+	configPath := filepath.Join(s.epochDirPath(jobID, epoch), EpochConfigFileName)
+	s.mu.RUnlock()
+
+	return buildScopeDriftError(configPath, jobID, epoch, oldHash, newHash, normScope)
+}
+
+type scopeDriftLookup struct {
+	configPath string
+	jobID      string
+	epoch      int
+	oldHash    string
+	newHash    string
+	newScope   JobScope
+}
+
+// EnsureJobEpoch ensures a job matching identity is initialized in the manifest with a persisted
+// RFC 9562 UUID v4, its active epoch directory exists with owner-only permissions, and its
+// immutable e<NNNN>/config.json is written once. If the identity already exists and its Bucket 2
+// scope matches, EnsureJobEpoch ensures the epoch directory exists without rewriting config.json
+// or manifest.json. If the Bucket 2 scope differs, it fails closed with *ScopeDriftError.
+func (s *StateStore) EnsureJobEpoch(identity JobIdentity, scope JobScope, tuning JobTuningSnapshot) (jobID string, manifest JobManifest, err error) {
+	if s == nil {
+		return "", JobManifest{}, ErrStoreClosed
+	}
+
+	jobID, manifest, drift, err := s.ensureJobEpochLocked(identity, scope, tuning)
+	if drift != nil {
+		return "", JobManifest{}, buildScopeDriftError(drift.configPath, drift.jobID, drift.epoch, drift.oldHash, drift.newHash, drift.newScope)
+	}
+	return jobID, manifest, err
+}
+
+func (s *StateStore) ensureJobEpochLocked(identity JobIdentity, scope JobScope, tuning JobTuningSnapshot) (string, JobManifest, *scopeDriftLookup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
-		return PairManifest{}, err
+	if s.closed {
+		return "", JobManifest{}, nil, ErrStoreClosed
+	}
+	if s.readOnly {
+		return "", JobManifest{}, nil, ErrReadOnly
 	}
 
-	key := PairKey(pairIndex)
-	if existing, ok := s.manifest.Pairs[key]; ok {
-		if err := s.ensureEpochDirHierarchy(pairIndex, existing.ActiveEpoch); err != nil {
-			return PairManifest{}, err
+	normID, err := identity.Normalized()
+	if err != nil {
+		return "", JobManifest{}, nil, err
+	}
+	normScope, err := scope.Normalized()
+	if err != nil {
+		return "", JobManifest{}, nil, err
+	}
+	scopeHash, err := normScope.Hash()
+	if err != nil {
+		return "", JobManifest{}, nil, err
+	}
+
+	if existingID, existing, ok := s.findJobByIdentityLocked(normID); ok {
+		if existing.ScopeHash != scopeHash {
+			epoch := existing.ActiveEpoch
+			return "", JobManifest{}, &scopeDriftLookup{
+				configPath: filepath.Join(s.epochDirPath(existingID, epoch), EpochConfigFileName),
+				jobID:      existingID,
+				epoch:      epoch,
+				oldHash:    existing.ScopeHash,
+				newHash:    scopeHash,
+				newScope:   normScope,
+			}, nil
 		}
-		return clonePairManifest(existing), nil
+		if err := s.ensureEpochDirHierarchy(existingID, existing.ActiveEpoch); err != nil {
+			return "", JobManifest{}, nil, err
+		}
+		return existingID, cloneJobManifest(existing), nil, nil
+	}
+
+	var newID string
+	for {
+		newID, err = NewUUIDv4()
+		if err != nil {
+			return "", JobManifest{}, nil, err
+		}
+		if _, exists := s.manifest.Jobs[newID]; !exists {
+			break
+		}
+	}
+
+	if err := s.ensureEpochDirHierarchy(newID, 1); err != nil {
+		return "", JobManifest{}, nil, err
 	}
 
 	now := time.Now().UTC().Round(0)
-	pair, _ := s.pairForUpdateLocked(key, now)
-	if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
-		return PairManifest{}, err
+	configPath := filepath.Join(s.epochDirPath(newID, 1), EpochConfigFileName)
+	snap := EpochConfigSnapshot{
+		CapturedAt:    now,
+		ScopeHash:     scopeHash,
+		Identity:      normID,
+		Scope:         normScope,
+		InitialTuning: tuning,
 	}
-	if err := s.commitPairManifestLocked(key, pair, now); err != nil {
-		return PairManifest{}, err
+	if err := writeEpochConfigAtomic(configPath, snap); err != nil {
+		return "", JobManifest{}, nil, err
 	}
-	return clonePairManifest(pair), nil
+
+	job := newJobManifest(normID, scopeHash, 1, 0, now)
+	if err := s.commitJobManifestLocked(newID, job, now); err != nil {
+		return "", JobManifest{}, nil, err
+	}
+
+	return newID, cloneJobManifest(job), nil, nil
 }
 
-// RecordStep records or updates stepName within pairIndex's active epoch and persists
-// manifest.json atomically. If pairIndex is not yet in the manifest, RecordStep initializes
-// it at epoch 1 and creates its epoch directory first.
-func (s *StateStore) RecordStep(pairIndex int, stepName string, rec StepRecord) error {
+// RecordStep records or updates stepName within jobID's active epoch and persists
+// manifest.json atomically. It fails closed with ErrJobNotFound if jobID is not
+// registered in the manifest.
+func (s *StateStore) RecordStep(jobID string, stepName string, rec StepRecord) error {
 	if s == nil {
 		return ErrStoreClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
+	if err := s.checkJobLocked(jobID, true); err != nil {
 		return err
 	}
 	if strings.TrimSpace(stepName) == "" {
@@ -348,6 +488,11 @@ func (s *StateStore) RecordStep(pairIndex int, stepName string, rec StepRecord) 
 	}
 	if rec.FailedCount < 0 {
 		return fmt.Errorf("invalid failed count %d: must be >= 0", rec.FailedCount)
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
 	now := time.Now().UTC().Round(0)
@@ -362,94 +507,127 @@ func (s *StateStore) RecordStep(pairIndex int, stepName string, rec StepRecord) 
 		rec.CompletedAt = rec.UpdatedAt
 	}
 
-	key := PairKey(pairIndex)
-	pair, ok := s.pairForUpdateLocked(key, now)
-	if !ok {
-		if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
-			return err
-		}
-	}
-
-	pair.Steps[stepName] = rec
-	return s.commitPairManifestLocked(key, pair, now)
+	job := cloneJobManifest(existing)
+	job.UpdatedAt = now
+	job.Steps[stepName] = rec
+	return s.commitJobManifestLocked(jobID, job, now)
 }
 
-// AdvanceEpoch creates a new immutable epoch directory for pairIndex above both the current
-// active epoch and any existing epoch directories on disk, resets generation counters and step
-// records for the new epoch, increments EpochResetCount, and persists manifest.json atomically.
-// Prior epoch directories and artifacts are left untouched.
-func (s *StateStore) AdvanceEpoch(pairIndex int) (PairManifest, error) {
+// AdvanceEpoch creates a new immutable epoch directory for jobID above both the current
+// active epoch and any existing epoch directories on disk, writes the new epoch's config.json
+// atomically first, resets generation counters and step records, updates ScopeHash, increments
+// EpochResetCount, and persists manifest.json atomically second. Prior epoch directories and
+// artifacts (including prior config.json) are left untouched.
+func (s *StateStore) AdvanceEpoch(jobID string, scope JobScope, tuning JobTuningSnapshot) (JobManifest, error) {
 	if s == nil {
-		return PairManifest{}, ErrStoreClosed
+		return JobManifest{}, ErrStoreClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
-		return PairManifest{}, err
+	if err := s.checkJobLocked(jobID, true); err != nil {
+		return JobManifest{}, err
 	}
 
-	key := PairKey(pairIndex)
-	maxOnDisk, err := scanMaxEpochDir(filepath.Join(s.stateDir, pairsDirName, key, epochsDirName))
+	normScope, err := scope.Normalized()
 	if err != nil {
-		return PairManifest{}, err
+		return JobManifest{}, err
+	}
+	scopeHash, err := normScope.Hash()
+	if err != nil {
+		return JobManifest{}, err
 	}
 
-	currentEpoch := 0
-	resetCount := 1
-	if existing, ok := s.manifest.Pairs[key]; ok {
-		currentEpoch = existing.ActiveEpoch
-		if existing.EpochResetCount == math.MaxInt {
-			return PairManifest{}, fmt.Errorf("pair %q epochResetCount overflow", key)
-		}
-		resetCount = existing.EpochResetCount + 1
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return JobManifest{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+	if existing.EpochResetCount == math.MaxInt {
+		return JobManifest{}, fmt.Errorf("job %q epochResetCount overflow", jobID)
 	}
 
-	maxEpoch := max(currentEpoch, maxOnDisk)
+	maxOnDisk, err := scanMaxEpochDir(filepath.Join(s.stateDir, jobsDirName, jobID, epochsDirName))
+	if err != nil {
+		return JobManifest{}, err
+	}
+
+	maxEpoch := max(existing.ActiveEpoch, maxOnDisk)
 	if maxEpoch == math.MaxInt {
-		return PairManifest{}, fmt.Errorf("pair %q epoch number overflow", key)
+		return JobManifest{}, fmt.Errorf("job %q epoch number overflow", jobID)
 	}
 	nextEpoch := maxEpoch + 1
-	if err := s.ensureEpochDirHierarchy(pairIndex, nextEpoch); err != nil {
-		return PairManifest{}, err
+	resetCount := existing.EpochResetCount + 1
+
+	if err := s.ensureEpochDirHierarchy(jobID, nextEpoch); err != nil {
+		return JobManifest{}, err
 	}
 
 	now := time.Now().UTC().Round(0)
-	nextPair := newPairManifest(nextEpoch, resetCount, now)
-	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
-		return PairManifest{}, err
+	configPath := filepath.Join(s.epochDirPath(jobID, nextEpoch), EpochConfigFileName)
+	snap := EpochConfigSnapshot{
+		CapturedAt:    now,
+		ScopeHash:     scopeHash,
+		Identity:      cloneJobIdentity(existing.Identity),
+		Scope:         normScope,
+		InitialTuning: tuning,
 	}
-	return clonePairManifest(nextPair), nil
+	if err := writeEpochConfigAtomic(configPath, snap); err != nil {
+		return JobManifest{}, err
+	}
+
+	nextJob := newJobManifest(existing.Identity, scopeHash, nextEpoch, resetCount, now)
+	if err := s.commitJobManifestLocked(jobID, nextJob, now); err != nil {
+		return JobManifest{}, err
+	}
+	return cloneJobManifest(nextJob), nil
 }
 
-// EpochDir returns the directory path for pairIndex and epoch without creating directories.
-func (s *StateStore) EpochDir(pairIndex, epoch int) (string, error) {
+// EpochDir returns the directory path for jobID and epoch without creating directories.
+func (s *StateStore) EpochDir(jobID string, epoch int) (string, error) {
 	if s == nil {
 		return "", ErrStoreClosed
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, false); err != nil {
+	if err := s.checkJobLocked(jobID, false); err != nil {
 		return "", err
 	}
 	if epoch < 1 {
 		return "", fmt.Errorf("invalid epoch %d: must be >= 1", epoch)
 	}
-	return s.epochDirPath(pairIndex, epoch), nil
+	return s.epochDirPath(jobID, epoch), nil
 }
 
-// DLQPath returns the active epoch- and generation-scoped DLQ file path for pairIndex and
-// dlqPhase ("backfill" or "cdc") without mutating disk. If pairIndex is not yet recorded in
+// EpochConfigPath returns the path to e<NNNN>/config.json for jobID and epoch without touching disk.
+func (s *StateStore) EpochConfigPath(jobID string, epoch int) (string, error) {
+	epochDir, err := s.EpochDir(jobID, epoch)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(epochDir, EpochConfigFileName), nil
+}
+
+// LoadEpochConfig loads and validates the immutable EpochConfigSnapshot for jobID and epoch.
+func (s *StateStore) LoadEpochConfig(jobID string, epoch int) (EpochConfigSnapshot, bool, error) {
+	configPath, err := s.EpochConfigPath(jobID, epoch)
+	if err != nil {
+		return EpochConfigSnapshot{}, false, err
+	}
+	return loadEpochConfigSnapshot(configPath)
+}
+
+// DLQPath returns the active epoch- and generation-scoped DLQ file path for jobID and
+// dlqPhase ("backfill" or "cdc") without mutating disk. If jobID is not yet recorded in
 // the manifest, it defaults to epoch 1 and generation 1.
-func (s *StateStore) DLQPath(pairIndex int, dlqPhase string) (string, error) {
+func (s *StateStore) DLQPath(jobID string, dlqPhase string) (string, error) {
 	if s == nil {
 		return "", ErrStoreClosed
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, false); err != nil {
+	if err := s.checkJobLocked(jobID, false); err != nil {
 		return "", err
 	}
 	if dlqPhase != DLQPhaseBackfill && dlqPhase != DLQPhaseCDC {
@@ -458,31 +636,31 @@ func (s *StateStore) DLQPath(pairIndex int, dlqPhase string) (string, error) {
 
 	epoch := 1
 	gen := 1
-	if pair, ok := s.manifest.Pairs[PairKey(pairIndex)]; ok {
-		epoch = pair.ActiveEpoch
+	if job, ok := s.manifest.Jobs[jobID]; ok {
+		epoch = job.ActiveEpoch
 		if dlqPhase == DLQPhaseBackfill {
-			gen = pair.ActiveBackfillDLQGen
+			gen = job.ActiveBackfillDLQGen
 		} else {
-			gen = pair.ActiveCDCDLQGen
+			gen = job.ActiveCDCDLQGen
 		}
 	}
 
 	filename := fmt.Sprintf("dlq-%s-%s.jsonl", dlqPhase, FormatGen(gen))
-	return filepath.Join(s.epochDirPath(pairIndex, epoch), filename), nil
+	return filepath.Join(s.epochDirPath(jobID, epoch), filename), nil
 }
 
-func (s *StateStore) epochDirPath(pairIndex, epoch int) string {
-	return filepath.Join(s.stateDir, pairsDirName, PairKey(pairIndex), epochsDirName, FormatEpoch(epoch))
+func (s *StateStore) epochDirPath(jobID string, epoch int) string {
+	return filepath.Join(s.stateDir, jobsDirName, jobID, epochsDirName, FormatEpoch(epoch))
 }
 
 // ensureEpochDirHierarchy creates and tightens each state-owned directory level from
 // stateDir down to e<NNNN> without modifying permissions on ancestors above stateDir.
-func (s *StateStore) ensureEpochDirHierarchy(pairIndex, epoch int) error {
-	pairsDir := filepath.Join(s.stateDir, pairsDirName)
-	pairDir := filepath.Join(pairsDir, PairKey(pairIndex))
-	epochsDir := filepath.Join(pairDir, epochsDirName)
+func (s *StateStore) ensureEpochDirHierarchy(jobID string, epoch int) error {
+	jobsDir := filepath.Join(s.stateDir, jobsDirName)
+	jobDir := filepath.Join(jobsDir, jobID)
+	epochsDir := filepath.Join(jobDir, epochsDirName)
 	epochDir := filepath.Join(epochsDir, FormatEpoch(epoch))
-	for _, dir := range []string{s.stateDir, pairsDir, pairDir, epochsDir, epochDir} {
+	for _, dir := range []string{s.stateDir, jobsDir, jobDir, epochsDir, epochDir} {
 		if err := ensureOwnerOnlyDir(dir); err != nil {
 			return err
 		}
@@ -520,34 +698,30 @@ func stateDirExists(dir string) (bool, error) {
 	return true, nil
 }
 
-// checkPairLocked validates closed, optional read-only, and non-negative pairIndex invariants under s.mu.
-func (s *StateStore) checkPairLocked(pairIndex int, requireWritable bool) error {
+// checkJobLocked validates closed, optional read-only, and canonical UUID jobID invariants under s.mu.
+func (s *StateStore) checkJobLocked(jobID string, requireWritable bool) error {
 	if s.closed {
 		return ErrStoreClosed
 	}
 	if requireWritable && s.readOnly {
 		return ErrReadOnly
 	}
-	if pairIndex < 0 {
-		return fmt.Errorf("invalid pair index %d: must be >= 0", pairIndex)
-	}
-	return nil
+	return ValidateUUID(jobID)
 }
 
-// pairForUpdateLocked clones the existing PairManifest (updating UpdatedAt) or returns a fresh epoch-1 PairManifest.
-func (s *StateStore) pairForUpdateLocked(key string, now time.Time) (PairManifest, bool) {
-	if existing, ok := s.manifest.Pairs[key]; ok {
-		pair := clonePairManifest(existing)
-		pair.UpdatedAt = now
-		return pair, true
+func (s *StateStore) findJobByIdentityLocked(normID JobIdentity) (string, JobManifest, bool) {
+	for id, job := range s.manifest.Jobs {
+		if job.Identity.Equal(normID) {
+			return id, job, true
+		}
 	}
-	return newPairManifest(1, 0, now), false
+	return "", JobManifest{}, false
 }
 
-// commitPairManifestLocked persists a cloned RunManifest with key set to pair and swaps s.manifest only on success.
-func (s *StateStore) commitPairManifestLocked(key string, pair PairManifest, now time.Time) error {
-	next := cloneRunManifest(s.manifest)
-	next.Pairs[key] = pair
+// commitJobManifestLocked persists a cloned Manifest with jobID set to job and swaps s.manifest only on success.
+func (s *StateStore) commitJobManifestLocked(jobID string, job JobManifest, now time.Time) error {
+	next := cloneManifest(s.manifest)
+	next.Jobs[jobID] = job
 	if err := s.persistManifestLocked(&next, now); err != nil {
 		return err
 	}
@@ -555,7 +729,7 @@ func (s *StateStore) commitPairManifestLocked(key string, pair PairManifest, now
 	return nil
 }
 
-func (s *StateStore) persistManifestLocked(nextManifest *RunManifest, now time.Time) error {
+func (s *StateStore) persistManifestLocked(nextManifest *Manifest, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC().Round(0)
 	}
@@ -573,8 +747,10 @@ func (s *StateStore) persistManifestLocked(nextManifest *RunManifest, now time.T
 	return writeFileAtomic(filepath.Join(s.stateDir, ManifestFileName), encoded)
 }
 
-func newPairManifest(epoch, resetCount int, now time.Time) PairManifest {
-	return PairManifest{
+func newJobManifest(identity JobIdentity, scopeHash string, epoch, resetCount int, now time.Time) JobManifest {
+	return JobManifest{
+		Identity:                  cloneJobIdentity(identity),
+		ScopeHash:                 scopeHash,
 		ActiveEpoch:               epoch,
 		ActiveCheckpointGen:       0,
 		ActiveBackfillPlanGen:     0,
@@ -587,77 +763,95 @@ func newPairManifest(epoch, resetCount int, now time.Time) PairManifest {
 	}
 }
 
-func cloneRunManifest(src RunManifest) RunManifest {
-	dst := RunManifest{
+func cloneManifest(src Manifest) Manifest {
+	dst := Manifest{
 		SchemaVersion: src.SchemaVersion,
 		CreatedAt:     src.CreatedAt,
 		UpdatedAt:     src.UpdatedAt,
-		Pairs:         make(map[string]PairManifest, len(src.Pairs)),
+		Jobs:          make(map[string]JobManifest, len(src.Jobs)),
 	}
-	for k, pair := range src.Pairs {
-		dst.Pairs[k] = clonePairManifest(pair)
+	for k, job := range src.Jobs {
+		dst.Jobs[k] = cloneJobManifest(job)
 	}
 	return dst
 }
 
-func clonePairManifest(src PairManifest) PairManifest {
+func cloneJobManifest(src JobManifest) JobManifest {
 	dst := src
+	dst.Identity = cloneJobIdentity(src.Identity)
 	dst.Steps = make(map[string]StepRecord, len(src.Steps))
 	maps.Copy(dst.Steps, src.Steps)
 	return dst
 }
 
 // validateAndInitManifestMaps rejects manifests with unsupported schema versions,
-// non-canonical pair keys, out-of-range epoch/generation/reset counters, or invalid
-// step records, and initializes any nil Pairs or Steps maps to empty non-nil maps.
-func validateAndInitManifestMaps(m *RunManifest) error {
+// invalid UUID keys, invalid or duplicate JobIdentity entries, invalid scopeHash values,
+// out-of-range epoch/generation/reset counters, or invalid step records, and initializes
+// any nil Jobs or Steps maps to empty non-nil maps.
+func validateAndInitManifestMaps(m *Manifest) error {
 	if m.SchemaVersion != ManifestSchemaVersion {
 		return fmt.Errorf("unsupported schemaVersion %d: want %d", m.SchemaVersion, ManifestSchemaVersion)
 	}
-	if m.Pairs == nil {
-		m.Pairs = make(map[string]PairManifest)
+	if m.Jobs == nil {
+		m.Jobs = make(map[string]JobManifest)
 		return nil
 	}
-	for key, pair := range m.Pairs {
-		if _, ok := parseCanonicalID(key, "pair", "", 1, 0); !ok {
-			return fmt.Errorf("invalid pair key %q: must match pair<N> with N >= 0", key)
+	seenIdentities := make(map[string]string, len(m.Jobs))
+	for _, jobID := range slices.Sorted(maps.Keys(m.Jobs)) {
+		job := m.Jobs[jobID]
+		if err := ValidateUUID(jobID); err != nil {
+			return fmt.Errorf("invalid job key %q: %w", jobID, err)
 		}
-		if pair.ActiveEpoch < 1 {
-			return fmt.Errorf("pair %q activeEpoch = %d, want >= 1", key, pair.ActiveEpoch)
+		normID, err := job.Identity.Normalized()
+		if err != nil {
+			return fmt.Errorf("job %q invalid identity: %w", jobID, err)
 		}
-		if pair.ActiveCheckpointGen < 0 {
-			return fmt.Errorf("pair %q activeCheckpointGen = %d, want >= 0", key, pair.ActiveCheckpointGen)
+		canonicalKey := normID.CanonicalKey()
+		if existingID, dup := seenIdentities[canonicalKey]; dup {
+			return fmt.Errorf("duplicate job identity across %q and %q", existingID, jobID)
 		}
-		if pair.ActiveBackfillPlanGen < 0 {
-			return fmt.Errorf("pair %q activeBackfillPlanGen = %d, want >= 0", key, pair.ActiveBackfillPlanGen)
+		seenIdentities[canonicalKey] = jobID
+		job.Identity = normID
+
+		if err := ValidateScopeHash(job.ScopeHash); err != nil {
+			return fmt.Errorf("job %q invalid scopeHash: %w", jobID, err)
 		}
-		if pair.ActiveBackfillProgressGen < 1 {
-			return fmt.Errorf("pair %q activeBackfillProgressGen = %d, want >= 1", key, pair.ActiveBackfillProgressGen)
+		if job.ActiveEpoch < 1 {
+			return fmt.Errorf("job %q activeEpoch = %d, want >= 1", jobID, job.ActiveEpoch)
 		}
-		if pair.ActiveBackfillDLQGen < 1 {
-			return fmt.Errorf("pair %q activeBackfillDLQGen = %d, want >= 1", key, pair.ActiveBackfillDLQGen)
+		if job.ActiveCheckpointGen < 0 {
+			return fmt.Errorf("job %q activeCheckpointGen = %d, want >= 0", jobID, job.ActiveCheckpointGen)
 		}
-		if pair.ActiveCDCDLQGen < 1 {
-			return fmt.Errorf("pair %q activeCDCDLQGen = %d, want >= 1", key, pair.ActiveCDCDLQGen)
+		if job.ActiveBackfillPlanGen < 0 {
+			return fmt.Errorf("job %q activeBackfillPlanGen = %d, want >= 0", jobID, job.ActiveBackfillPlanGen)
 		}
-		if pair.EpochResetCount < 0 {
-			return fmt.Errorf("pair %q epochResetCount = %d, want >= 0", key, pair.EpochResetCount)
+		if job.ActiveBackfillProgressGen < 1 {
+			return fmt.Errorf("job %q activeBackfillProgressGen = %d, want >= 1", jobID, job.ActiveBackfillProgressGen)
 		}
-		if pair.Steps == nil {
-			pair.Steps = make(map[string]StepRecord)
+		if job.ActiveBackfillDLQGen < 1 {
+			return fmt.Errorf("job %q activeBackfillDLQGen = %d, want >= 1", jobID, job.ActiveBackfillDLQGen)
 		}
-		for stepName, rec := range pair.Steps {
+		if job.ActiveCDCDLQGen < 1 {
+			return fmt.Errorf("job %q activeCDCDLQGen = %d, want >= 1", jobID, job.ActiveCDCDLQGen)
+		}
+		if job.EpochResetCount < 0 {
+			return fmt.Errorf("job %q epochResetCount = %d, want >= 0", jobID, job.EpochResetCount)
+		}
+		if job.Steps == nil {
+			job.Steps = make(map[string]StepRecord)
+		}
+		for stepName, rec := range job.Steps {
 			if strings.TrimSpace(stepName) == "" {
-				return fmt.Errorf("pair %q contains blank step name", key)
+				return fmt.Errorf("job %q contains blank step name", jobID)
 			}
 			if !rec.State.IsValid() {
-				return fmt.Errorf("pair %q step %q has invalid state %q", key, stepName, rec.State)
+				return fmt.Errorf("job %q step %q has invalid state %q", jobID, stepName, rec.State)
 			}
 			if rec.FailedCount < 0 {
-				return fmt.Errorf("pair %q step %q failedCount = %d, want >= 0", key, stepName, rec.FailedCount)
+				return fmt.Errorf("job %q step %q failedCount = %d, want >= 0", jobID, stepName, rec.FailedCount)
 			}
 		}
-		m.Pairs[key] = pair
+		m.Jobs[jobID] = job
 	}
 	return nil
 }
