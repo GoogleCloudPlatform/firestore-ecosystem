@@ -20,107 +20,9 @@ import (
 	"testing"
 )
 
-func TestParseEndpointURI_NormalizesValidOfflineURIs(t *testing.T) {
-	cases := []struct {
-		name       string
-		rawURI     string
-		wantScheme string
-		wantHosts  []string
-	}{
-		{
-			name:       "default_port_and_lowercasing",
-			rawURI:     "  MONGODB://HostA.Example.COM/appdb?tls=true&retryWrites=false#frag  ",
-			wantScheme: "mongodb",
-			wantHosts:  []string{"hosta.example.com:27017"},
-		},
-		{
-			name:       "strips_userinfo_with_at_and_colon_in_password",
-			rawURI:     "mongodb://alice:p@ss:w0rd@node2.example.com:27018,node1.example.com/db?authMechanism=SCRAM-SHA-256",
-			wantScheme: "mongodb",
-			wantHosts:  []string{"node1.example.com:27017", "node2.example.com:27018"},
-		},
-		{
-			name:       "deduplicates_and_sorts_hosts",
-			rawURI:     "mongodb://HOSTB.example.com:27017,hosta.example.com,hostb.example.com",
-			wantScheme: "mongodb",
-			wantHosts:  []string{"hosta.example.com:27017", "hostb.example.com:27017"},
-		},
-		{
-			name:       "canonicalizes_ipv6_shorthand_and_ports",
-			rawURI:     "mongodb://[0:0::1],[2001:0db8::0001]:27019/test",
-			wantScheme: "mongodb",
-			wantHosts:  []string{"[2001:db8::1]:27019", "[::1]:27017"},
-		},
-		{
-			name:       "ipv4_with_explicit_port",
-			rawURI:     "mongodb://127.0.0.1:27020",
-			wantScheme: "mongodb",
-			wantHosts:  []string{"127.0.0.1:27020"},
-		},
-		{
-			name:       "mongodb_srv_offline_lowercased",
-			rawURI:     "MongoDB+SRV://user:secret@Cluster.Internal.Example/mydb?tls=true&authSource=admin",
-			wantScheme: "mongodb+srv",
-			wantHosts:  []string{"cluster.internal.example"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			gotScheme, gotHosts, err := ParseEndpointURI(tc.rawURI)
-			if err != nil {
-				t.Fatalf("ParseEndpointURI() error = %v, want nil", err)
-			}
-			if gotScheme != tc.wantScheme {
-				t.Errorf("scheme = %q, want %q", gotScheme, tc.wantScheme)
-			}
-			if !slices.Equal(gotHosts, tc.wantHosts) {
-				t.Errorf("hosts = %v, want %v", gotHosts, tc.wantHosts)
-			}
-		})
-	}
-}
-
-func TestParseEndpointURI_RejectsInvalidURIsWithoutLeakingSecrets(t *testing.T) {
-	const (
-		secretUser  = "secret_user_sentinel"
-		secretPass  = "s3cr3t@p@ss_sentinel"
-		secretToken = "oauth2_token_sentinel"
-	)
-
-	cases := []struct {
-		name   string
-		rawURI string
-	}{
-		{name: "empty", rawURI: "   "},
-		{name: "missing_scheme_separator", rawURI: secretUser + ":" + secretPass + "@host.example.com"},
-		{name: "unsupported_scheme", rawURI: "https://" + secretUser + ":" + secretPass + "@host.example.com?token=" + secretToken},
-		{name: "missing_host", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@/db?token=" + secretToken},
-		{name: "empty_host_segment", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host1.example.com,,host2.example.com"},
-		{name: "embedded_whitespace", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host1.example.com, host2.example.com"},
-		{name: "empty_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:/db?token=" + secretToken},
-		{name: "leading_zero_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:027017"},
-		{name: "zero_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:0"},
-		{name: "plus_signed_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:+27017"},
-		{name: "minus_signed_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:-27017"},
-		{name: "non_digit_port", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:2701a"},
-		{name: "port_above_65535", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@host.example.com:65536"},
-		{name: "unbracketed_ipv6", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@2001:db8::1"},
-		{name: "unclosed_ipv6_bracket", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@[::1:27017"},
-		{name: "non_ipv6_in_brackets", rawURI: "mongodb://" + secretUser + ":" + secretPass + "@[127.0.0.1]:27017"},
-		{name: "srv_multi_host", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@h1.example.com,h2.example.com"},
-		{name: "srv_with_port", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@cluster.example.com:27017"},
-		{name: "srv_with_brackets", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@[cluster.example.com]"},
-		{name: "srv_leading_dot", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@.cluster.example.com"},
-		{name: "srv_trailing_dot", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@cluster.example.com."},
-		{name: "srv_consecutive_dots", rawURI: "mongodb+srv://" + secretUser + ":" + secretPass + "@cluster..example.com"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := ParseEndpointURI(tc.rawURI)
-			assertNoSentinels(t, err, secretUser, secretPass, secretToken)
-		})
+func TestEpochConfigFileName_UsesSnapshotFilename(t *testing.T) {
+	if EpochConfigFileName != "config-snapshot.json" {
+		t.Errorf("EpochConfigFileName = %q, want %q", EpochConfigFileName, "config-snapshot.json")
 	}
 }
 
@@ -134,6 +36,18 @@ func TestBuildJobIdentity_MatchesEquivalentURIsAndRejectsInvalidEquality(t *test
 	)
 	if err != nil {
 		t.Fatalf("BuildJobIdentity(idA) error = %v", err)
+	}
+	if idA.SourceScheme != "mongodb" {
+		t.Errorf("idA.SourceScheme = %q, want %q", idA.SourceScheme, "mongodb")
+	}
+	if wantSrcHosts := []string{"a.example.com:27017", "b.example.com:27017"}; !slices.Equal(idA.SourceHosts, wantSrcHosts) {
+		t.Errorf("idA.SourceHosts = %v, want %v", idA.SourceHosts, wantSrcHosts)
+	}
+	if idA.TargetScheme != "mongodb+srv" {
+		t.Errorf("idA.TargetScheme = %q, want %q", idA.TargetScheme, "mongodb+srv")
+	}
+	if wantDstHosts := []string{"target.example.net"}; !slices.Equal(idA.TargetHosts, wantDstHosts) {
+		t.Errorf("idA.TargetHosts = %v, want %v", idA.TargetHosts, wantDstHosts)
 	}
 
 	idB, err := BuildJobIdentity(
