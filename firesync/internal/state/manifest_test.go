@@ -362,10 +362,10 @@ func TestEnsureJobEpoch_InitializesRoundTripBucket3IgnoreAndIdempotency(t *testi
 	configBytesBefore := mustReadFile(t, configPath)
 	manifestBytesBefore := mustReadFile(t, filepath.Join(stateDir, ManifestFileName))
 
-	// Zero credentials in persisted manifest.json or e0001/config.json.
+	// Zero credentials in persisted manifest.json or e0001/config-snapshot.json.
 	for _, sentinel := range []string{"secretuser", "s3cr3tPass", "keypass", "dstuser", "dstpass", "authSource", "retryWrites"} {
 		if strings.Contains(string(configBytesBefore), sentinel) {
-			t.Errorf("e0001/config.json leaked forbidden sentinel %q", sentinel)
+			t.Errorf("e0001/config-snapshot.json leaked forbidden sentinel %q", sentinel)
 		}
 		if strings.Contains(string(manifestBytesBefore), sentinel) {
 			t.Errorf("manifest.json leaked forbidden sentinel %q", sentinel)
@@ -373,7 +373,7 @@ func TestEnsureJobEpoch_InitializesRoundTripBucket3IgnoreAndIdempotency(t *testi
 	}
 
 	// Second call with changed Bucket 3 tuning (and non-canonical host order/casing) must return the
-	// same UUID without rewriting e0001/config.json or manifest.json.
+	// same UUID without rewriting e0001/config-snapshot.json or manifest.json.
 	tuning2 := testJobTuning()
 	tuning2.InitialMigrationWorkers = 32
 	tuning2.SaveThreshold = 9999
@@ -400,7 +400,7 @@ func TestEnsureJobEpoch_InitializesRoundTripBucket3IgnoreAndIdempotency(t *testi
 		t.Errorf("second EnsureJobEpoch job mismatch (-first +second):\n%s", diff)
 	}
 	if got := mustReadFile(t, configPath); string(got) != string(configBytesBefore) {
-		t.Errorf("e0001/config.json bytes changed after Bucket 3 tuning change on second EnsureJobEpoch")
+		t.Errorf("e0001/config-snapshot.json bytes changed after Bucket 3 tuning change on second EnsureJobEpoch")
 	}
 
 	// Mutating returned Identity.SourceHosts must not mutate store state.
@@ -583,12 +583,12 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 			t.Errorf("ScopeDriftError.Error() = %q, want field: old -> new entries", msg)
 		}
 
-		// Neither manifest.json nor e0001/config.json was modified.
+		// Neither manifest.json nor e0001/config-snapshot.json was modified.
 		if got := mustReadFile(t, filepath.Join(stateDir, ManifestFileName)); string(got) != string(manifestBefore) {
 			t.Errorf("manifest.json was modified during scope drift failure")
 		}
 		if got := mustReadFile(t, configPath); string(got) != string(configBefore) {
-			t.Errorf("e0001/config.json was modified during scope drift failure")
+			t.Errorf("e0001/config-snapshot.json was modified during scope drift failure")
 		}
 	})
 
