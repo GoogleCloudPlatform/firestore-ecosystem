@@ -93,6 +93,9 @@ func TestValidateUUID_RejectsInvalidInputs(t *testing.T) {
 		{name: "path_traversal", id: "../pair0"},
 		{name: "too_short", id: "550e8400-e29b-41d4-a716-44665544000"},
 		{name: "too_long", id: "550e8400-e29b-41d4-a716-4466554400000"},
+		{name: "urn_prefix", id: "urn:uuid:550e8400-e29b-41d4-a716-446655440000"},
+		{name: "braced", id: "{550e8400-e29b-41d4-a716-446655440000}"},
+		{name: "unhyphenated_32_hex", id: "550e8400e29b41d4a716446655440000"},
 	}
 
 	for _, tc := range cases {
