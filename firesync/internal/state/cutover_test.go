@@ -145,10 +145,10 @@ func TestCheckCleanCutover_LockAndLazyOpenInterop(t *testing.T) {
 	}
 
 	// First manifest mutation initializes stateDir; cutover guard now succeeds.
-	mustEnsurePairEpoch(t, store, 0)
+	mustEnsureJobEpoch(t, store, 0)
 	report, err = CheckCleanCutover(workDir, stateDir)
 	if err != nil {
-		t.Fatalf("CheckCleanCutover after EnsurePairEpoch error = %v, want nil", err)
+		t.Fatalf("CheckCleanCutover after EnsureJobEpoch error = %v, want nil", err)
 	}
 	if !report.StateDirInitialized {
 		t.Errorf("StateDirInitialized = false, want true")
@@ -172,10 +172,10 @@ func TestCheckCleanCutover_InitializedBypassVariants(t *testing.T) {
 		}
 	})
 
-	t.Run("pairs_dir_only", func(t *testing.T) {
+	t.Run("jobs_dir_only", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
-		mustMkdirAll(t, filepath.Join(stateDir, "pairs"), DirPerm)
+		mustMkdirAll(t, filepath.Join(stateDir, "jobs"), DirPerm)
 		mustWriteFile(t, filepath.Join(workDir, "dlq-global.jsonl"), []byte("{}\n"), FilePerm)
 
 		report, err := CheckCleanCutover(workDir, "")
@@ -247,24 +247,24 @@ func TestCheckCleanCutover_InvalidFilesystemStateAndNoContentLeak(t *testing.T) 
 		}
 	})
 
-	t.Run("pairs_is_regular_file_alone", func(t *testing.T) {
+	t.Run("jobs_is_regular_file_alone", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
 		mustMkdirAll(t, stateDir, DirPerm)
-		mustWriteFile(t, filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm)
+		mustWriteFile(t, filepath.Join(stateDir, "jobs"), []byte("corrupt"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
-			t.Errorf("CheckCleanCutover error = nil, want error when pairs is regular file")
+			t.Errorf("CheckCleanCutover error = nil, want error when jobs is regular file")
 		}
 	})
 
-	t.Run("pairs_is_regular_file_alongside_manifest", func(t *testing.T) {
+	t.Run("jobs_is_regular_file_alongside_manifest", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
 		mustMkdirAll(t, stateDir, DirPerm)
 		mustWriteFile(t, filepath.Join(stateDir, ManifestFileName), []byte(`{"schemaVersion":1}`), FilePerm)
-		mustWriteFile(t, filepath.Join(stateDir, "pairs"), []byte("corrupt"), FilePerm)
+		mustWriteFile(t, filepath.Join(stateDir, "jobs"), []byte("corrupt"), FilePerm)
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
-			t.Errorf("CheckCleanCutover error = nil, want fail closed when pairs is regular file alongside manifest.json")
+			t.Errorf("CheckCleanCutover error = nil, want fail closed when jobs is regular file alongside manifest.json")
 		}
 	})
 
@@ -323,27 +323,27 @@ func TestCheckCleanCutover_SymlinkHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("pairs_valid_symlink_fails_closed", func(t *testing.T) {
+	t.Run("jobs_valid_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
-		realPairsDir := filepath.Join(t.TempDir(), "outside-pairs")
-		mustMkdirAll(t, realPairsDir, DirPerm)
+		realJobsDir := filepath.Join(t.TempDir(), "outside-jobs")
+		mustMkdirAll(t, realJobsDir, DirPerm)
 		stateDir := filepath.Join(workDir, DefaultStateDir)
 		mustMkdirAll(t, stateDir, DirPerm)
-		createTestSymlink(t, realPairsDir, filepath.Join(stateDir, "pairs"))
+		createTestSymlink(t, realJobsDir, filepath.Join(stateDir, "jobs"))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
-			t.Errorf("CheckCleanCutover error = nil, want error when pairs is a valid symlink")
+			t.Errorf("CheckCleanCutover error = nil, want error when jobs is a valid symlink")
 		}
 	})
 
-	t.Run("pairs_dangling_symlink_fails_closed", func(t *testing.T) {
+	t.Run("jobs_dangling_symlink_fails_closed", func(t *testing.T) {
 		workDir := t.TempDir()
 		stateDir := filepath.Join(workDir, DefaultStateDir)
 		mustMkdirAll(t, stateDir, DirPerm)
-		createTestSymlink(t, filepath.Join(stateDir, "missing-pairs"), filepath.Join(stateDir, "pairs"))
+		createTestSymlink(t, filepath.Join(stateDir, "missing-jobs"), filepath.Join(stateDir, "jobs"))
 
 		if _, err := CheckCleanCutover(workDir, ""); err == nil {
-			t.Errorf("CheckCleanCutover error = nil, want error when pairs is a dangling symlink")
+			t.Errorf("CheckCleanCutover error = nil, want error when jobs is a dangling symlink")
 		}
 	})
 

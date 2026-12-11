@@ -129,21 +129,21 @@ func inspectStateDirInit(resolvedStateDir string) (bool, error) {
 		return false, err
 	}
 
-	hasPairs := false
-	pairsPath := filepath.Join(resolvedStateDir, pairsDirName)
-	pInfo, err := os.Lstat(pairsPath)
+	hasJobs := false
+	jobsPath := filepath.Join(resolvedStateDir, jobsDirName)
+	jInfo, err := os.Lstat(jobsPath)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return false, fmt.Errorf("lstat pairs directory %q: %w", pairsPath, err)
+			return false, fmt.Errorf("lstat jobs directory %q: %w", jobsPath, err)
 		}
 	} else {
-		if pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
-			return false, fmt.Errorf("pairs path %q is not a directory", pairsPath)
+		if jInfo.Mode()&os.ModeSymlink != 0 || !jInfo.IsDir() {
+			return false, fmt.Errorf("jobs path %q is not a directory", jobsPath)
 		}
-		hasPairs = true
+		hasJobs = true
 	}
 
-	return hasManifest || hasPairs, nil
+	return hasManifest || hasJobs, nil
 }
 
 func isLegacyStateFileName(name string) bool {
