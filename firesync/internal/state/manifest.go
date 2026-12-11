@@ -514,10 +514,10 @@ func (s *StateStore) RecordStep(jobID string, stepName string, rec StepRecord) e
 }
 
 // AdvanceEpoch creates a new immutable epoch directory for jobID above both the current
-// active epoch and any existing epoch directories on disk, writes the new epoch's config.json
+// active epoch and any existing epoch directories on disk, writes the new epoch's config-snapshot.json
 // atomically first, resets generation counters and step records, updates ScopeHash, increments
 // EpochResetCount, and persists manifest.json atomically second. Prior epoch directories and
-// artifacts (including prior config.json) are left untouched.
+// artifacts (including prior config-snapshot.json) are left untouched.
 func (s *StateStore) AdvanceEpoch(jobID string, scope JobScope, tuning JobTuningSnapshot) (JobManifest, error) {
 	if s == nil {
 		return JobManifest{}, ErrStoreClosed

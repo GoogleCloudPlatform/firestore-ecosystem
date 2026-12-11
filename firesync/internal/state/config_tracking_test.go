@@ -580,7 +580,7 @@ func TestEpochConfigSnapshot_PersistsWithoutCredentialsAndDetectsTamperOnDrift(t
 	rawJSON := string(mustReadFile(t, configPath))
 	for _, forbidden := range []string{secretPass, secretToken, "connectionString", "password"} {
 		if strings.Contains(rawJSON, forbidden) {
-			t.Errorf("config.json leaked forbidden string %q", forbidden)
+			t.Errorf("config-snapshot.json leaked forbidden string %q", forbidden)
 		}
 	}
 
@@ -611,7 +611,7 @@ func TestEpochConfigSnapshot_PersistsWithoutCredentialsAndDetectsTamperOnDrift(t
 		t.Errorf("driftErr.Error() = %q, want field diff", driftErr.Error())
 	}
 
-	// Tampered config.json (scope mutated while scopeHash left stale) fails closed on both LoadEpochConfig and VerifyJobScope.
+	// Tampered config-snapshot.json (scope mutated while scopeHash left stale) fails closed on both LoadEpochConfig and VerifyJobScope.
 	var tampered map[string]any
 	if err := json.Unmarshal([]byte(rawJSON), &tampered); err != nil {
 		t.Fatalf("json.Unmarshal(rawJSON) error = %v", err)
@@ -652,7 +652,7 @@ func TestEpochConfigSnapshot_PersistsWithoutCredentialsAndDetectsTamperOnDrift(t
 	assertNoSentinels(t, corruptDrift.ConfigErr, rawLeakSentinel)
 	assertNoSentinels(t, corruptDrift, rawLeakSentinel)
 
-	// Symlinked config.json fails closed on both LoadEpochConfig and VerifyJobScope.
+	// Symlinked config-snapshot.json fails closed on both LoadEpochConfig and VerifyJobScope.
 	targetPath := filepath.Join(t.TempDir(), "real-config.json")
 	mustWriteFile(t, targetPath, []byte(rawJSON), FilePerm)
 	if err := os.Remove(configPath); err != nil {

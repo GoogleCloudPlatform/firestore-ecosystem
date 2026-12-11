@@ -992,24 +992,24 @@ func TestAdvanceEpoch_ArchivesConfigPreservesHistoryAndSkipsCrashOrphans(t *test
 		t.Fatalf("expected epoch dir %q to exist: err=%v", e5Dir, err)
 	}
 
-	// Prior e0001/config.json and sentinel are untouched.
+	// Prior e0001/config-snapshot.json and sentinel are untouched.
 	if got := mustReadFile(t, e1ConfigPath); string(got) != string(e1ConfigBefore) {
-		t.Errorf("e0001/config.json altered by AdvanceEpoch")
+		t.Errorf("e0001/config-snapshot.json altered by AdvanceEpoch")
 	}
 	if got := mustReadFile(t, e1Sentinel); string(got) != string(sentinelPayload) {
 		t.Errorf("prior epoch artifact altered: content=%q, want %q", got, sentinelPayload)
 	}
 
-	// New e0005/config.json records preserved Identity, updated Scope/ScopeHash, and new InitialTuning.
+	// New e0005/config-snapshot.json records preserved Identity, updated Scope/ScopeHash, and new InitialTuning.
 	e5Cfg, ok, err := store.LoadEpochConfig(jobID, 5)
 	if err != nil || !ok {
 		t.Fatalf("LoadEpochConfig(%q, 5) = (%+v, %v, %v), want ok=true, err=nil", jobID, e5Cfg, ok, err)
 	}
 	if diff := cmp.Diff(initial.Identity, e5Cfg.Identity); diff != "" {
-		t.Errorf("e0005/config.json Identity mismatch (-want +got):\n%s", diff)
+		t.Errorf("e0005/config-snapshot.json Identity mismatch (-want +got):\n%s", diff)
 	}
 	if e5Cfg.ScopeHash != wantNewHash || !e5Cfg.Scope.UpsertMode || e5Cfg.InitialTuning.InitialMigrationWorkers != 16 {
-		t.Errorf("e0005/config.json unexpected contents: %+v", e5Cfg)
+		t.Errorf("e0005/config-snapshot.json unexpected contents: %+v", e5Cfg)
 	}
 	assertPOSIXPerm(t, filepath.Join(e5Dir, EpochConfigFileName), FilePerm)
 
