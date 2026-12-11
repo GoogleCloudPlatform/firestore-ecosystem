@@ -39,25 +39,25 @@ func diffWithDecimal128(want, got any) string {
 	}))
 }
 
-func assertBackfillOpsClosed(t *testing.T, store *StateStore, pairIndex int) {
+func assertBackfillOpsClosed(t *testing.T, store *StateStore, jobID string) {
 	t.Helper()
-	if _, err := store.SaveBackfillPlan(pairIndex, BackfillPlan{}); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed SaveBackfillPlan(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{}); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed SaveBackfillPlan(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
-	if _, _, err := store.LoadBackfillPlan(pairIndex); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed LoadBackfillPlan(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if _, _, err := store.LoadBackfillPlan(jobID); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed LoadBackfillPlan(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
-	if err := store.AppendBackfillProgress(pairIndex, ProgressEntry{Database: "app", Collection: "c", PartitionIndex: 0}); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed AppendBackfillProgress(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{Database: "app", Collection: "c", PartitionIndex: 0}); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed AppendBackfillProgress(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
-	if err := store.SyncBackfillProgress(pairIndex); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed SyncBackfillProgress(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if err := store.SyncBackfillProgress(jobID); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed SyncBackfillProgress(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
-	if _, err := store.LoadBackfillProgress(pairIndex); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed LoadBackfillProgress(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if _, err := store.LoadBackfillProgress(jobID); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed LoadBackfillProgress(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
-	if _, err := store.CompactBackfillProgress(pairIndex); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("closed CompactBackfillProgress(%d) error = %v, want ErrStoreClosed", pairIndex, err)
+	if _, err := store.CompactBackfillProgress(jobID); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("closed CompactBackfillProgress(%q) error = %v, want ErrStoreClosed", jobID, err)
 	}
 }
 
@@ -128,6 +128,7 @@ func TestBSONType_IsValid(t *testing.T) {
 func TestBackfillPlan_RoundTripCanonicalExtJSONAndOrdering(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	oid := mustParseObjectID(t, "65f0c1a2b3d4e5f60718293a")
 	dec := mustParseDecimal128(t, "12345678901234567890.00123")
@@ -189,9 +190,9 @@ func TestBackfillPlan_RoundTripCanonicalExtJSONAndOrdering(t *testing.T) {
 		},
 	}
 
-	saved, err := store.SaveBackfillPlan(0, input)
+	saved, err := store.SaveBackfillPlan(jobID, input)
 	if err != nil {
-		t.Fatalf("SaveBackfillPlan(0) error = %v", err)
+		t.Fatalf("SaveBackfillPlan(%q) error = %v", jobID, err)
 	}
 	if saved.Generation != 1 {
 		t.Fatalf("saved.Generation = %d, want 1", saved.Generation)
@@ -209,7 +210,7 @@ func TestBackfillPlan_RoundTripCanonicalExtJSONAndOrdering(t *testing.T) {
 	// Verify caller-slice isolation by mutating input after saving.
 	input.Collections[1].Splits[1].PartitionIndex = 777
 
-	epochDir := mustEpochDir(t, store, 0, 1)
+	epochDir := mustEpochDir(t, store, jobID, 1)
 	assertNoTempFiles(t, epochDir)
 	rawBytes := mustReadFile(t, filepath.Join(epochDir, "plan-g0001.json"))
 	raw := string(rawBytes)
@@ -220,12 +221,12 @@ func TestBackfillPlan_RoundTripCanonicalExtJSONAndOrdering(t *testing.T) {
 	}
 
 	reopened := openTestStore(t, stateDir, WithReadOnly(true))
-	loaded, found, err := reopened.LoadBackfillPlan(0)
+	loaded, found, err := reopened.LoadBackfillPlan(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillPlan(0) error = %v", err)
+		t.Fatalf("LoadBackfillPlan(%q) error = %v", jobID, err)
 	}
 	if !found {
-		t.Fatal("LoadBackfillPlan(0) found = false, want true")
+		t.Fatalf("LoadBackfillPlan(%q) found = false, want true", jobID)
 	}
 
 	want := BackfillPlan{
@@ -308,22 +309,23 @@ func TestBackfillPlan_RoundTripCanonicalExtJSONAndOrdering(t *testing.T) {
 	}
 
 	// Empty Collections saves and reloads as a non-nil slice at generation 2.
-	savedEmpty, err := store.SaveBackfillPlan(0, BackfillPlan{})
+	savedEmpty, err := store.SaveBackfillPlan(jobID, BackfillPlan{})
 	if err != nil {
-		t.Fatalf("SaveBackfillPlan(0, empty) error = %v", err)
+		t.Fatalf("SaveBackfillPlan(%q, empty) error = %v", jobID, err)
 	}
 	if savedEmpty.Generation != 2 || savedEmpty.Collections == nil || len(savedEmpty.Collections) != 0 {
 		t.Fatalf("savedEmpty = %#v, want gen=2 and non-nil empty Collections", savedEmpty)
 	}
-	loadedEmpty, found, err := store.LoadBackfillPlan(0)
+	loadedEmpty, found, err := store.LoadBackfillPlan(jobID)
 	if err != nil || !found || loadedEmpty.Generation != 2 || loadedEmpty.Collections == nil || len(loadedEmpty.Collections) != 0 {
-		t.Fatalf("LoadBackfillPlan(0) after gen 2 = (%#v, %v, %v), want gen=2 non-nil empty Collections", loadedEmpty, found, err)
+		t.Fatalf("LoadBackfillPlan(%q) after gen 2 = (%#v, %v, %v), want gen=2 non-nil empty Collections", jobID, loadedEmpty, found, err)
 	}
 }
 
 func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	oid := mustParseObjectID(t, "65f0c1a2b3d4e5f60718293b")
 	dec := mustParseDecimal128(t, "987654321.500")
@@ -355,8 +357,8 @@ func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 		{Database: "app", Collection: "docs", PartitionIndex: 15, BSONType: BSONTypeObject, LastID: nestedDoc, ApproximateDocsMigrated: 16, UpdatedAt: baseTime},
 	}
 	for i, entry := range entries {
-		if err := store.AppendBackfillProgress(0, entry); err != nil {
-			t.Fatalf("AppendBackfillProgress(0) entry[%d] error = %v", i, err)
+		if err := store.AppendBackfillProgress(jobID, entry); err != nil {
+			t.Fatalf("AppendBackfillProgress(%q) entry[%d] error = %v", jobID, i, err)
 		}
 	}
 
@@ -381,18 +383,18 @@ func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 		{Database: "app", Collection: "docs", PartitionIndex: 15, TypeProgress: []TypeRangeBoundary{{BSONType: BSONTypeObject, SavedLastID: nestedDoc}}, ApproximateDocsMigrated: 16, UpdatedAt: wantTime},
 	}
 
-	loadedGen1, err := store.LoadBackfillProgress(0)
+	loadedGen1, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillProgress(0) gen 1 error = %v", err)
+		t.Fatalf("LoadBackfillProgress(%q) gen 1 error = %v", jobID, err)
 	}
 	wantGen1 := ProgressSnapshot{Generation: 1, UpdatedAt: wantTime, Splits: wantSplits}
 	if diff := diffWithDecimal128(wantGen1, loadedGen1); diff != "" {
 		t.Errorf("gen 1 snapshot mismatch (-want +got):\n%s", diff)
 	}
 
-	compacted, err := store.CompactBackfillProgress(0)
+	compacted, err := store.CompactBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+		t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if compacted.Generation != 2 {
 		t.Fatalf("compacted.Generation = %d, want 2", compacted.Generation)
@@ -401,12 +403,12 @@ func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 		t.Errorf("compacted splits mismatch (-want +got):\n%s", diff)
 	}
 
-	pair, ok := store.PairManifest(0)
-	if !ok || pair.ActiveBackfillProgressGen != 2 {
-		t.Fatalf("PairManifest(0) = (%+v, %v), want ActiveBackfillProgressGen=2", pair, ok)
+	job, ok := store.JobManifest(jobID)
+	if !ok || job.ActiveBackfillProgressGen != 2 {
+		t.Fatalf("JobManifest(%q) = (%+v, %v), want ActiveBackfillProgressGen=2", jobID, job, ok)
 	}
 
-	epochDir := mustEpochDir(t, store, 0, 1)
+	epochDir := mustEpochDir(t, store, jobID, 1)
 	assertNoTempFiles(t, epochDir)
 	if _, err := os.Stat(filepath.Join(epochDir, "progress-g0001.jsonl")); err != nil {
 		t.Errorf("prior generation journal progress-g0001.jsonl stat error = %v", err)
@@ -416,9 +418,9 @@ func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 	}
 
 	reopened := openTestStore(t, stateDir, WithReadOnly(true))
-	loadedGen2, err := reopened.LoadBackfillProgress(0)
+	loadedGen2, err := reopened.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("reopened.LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("reopened.LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if diff := diffWithDecimal128(compacted, loadedGen2); diff != "" {
 		t.Errorf("reloaded gen 2 snapshot mismatch (-want +got):\n%s", diff)
@@ -428,14 +430,26 @@ func TestBackfillProgress_RoundTripAllBSONTypesAndCompaction(t *testing.T) {
 func TestBackfillProgress_ImmediateVisibilityLargeLineAndSync(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	unregisteredID := testJobUUID(99)
 
-	if err := store.SyncBackfillProgress(0); err != nil {
-		t.Fatalf("SyncBackfillProgress(0) before append error = %v, want nil", err)
+	if err := store.SyncBackfillProgress(unregisteredID); err != nil {
+		t.Fatalf("SyncBackfillProgress(%q) before append error = %v, want nil", unregisteredID, err)
+	}
+	if got := len(store.progressWriters); got != 0 {
+		t.Errorf("len(progressWriters) after SyncBackfillProgress(unregistered) = %d, want 0", got)
 	}
 	assertNotExist(t, stateDir)
 
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
+	if err := store.SyncBackfillProgress(jobID); err != nil {
+		t.Fatalf("SyncBackfillProgress(%q) before append error = %v, want nil", jobID, err)
+	}
+	if got := len(store.progressWriters); got != 0 {
+		t.Errorf("len(progressWriters) after SyncBackfillProgress(no handle) = %d, want 0", got)
+	}
+
 	largeID := strings.Repeat("k", 160*1024)
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "blobs",
 		PartitionIndex:          0,
@@ -447,9 +461,9 @@ func TestBackfillProgress_ImmediateVisibilityLargeLineAndSync(t *testing.T) {
 	}
 
 	// Visible immediately without Close() or Sync().
-	snap, err := store.LoadBackfillProgress(0)
+	snap, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if len(snap.Splits) != 1 || len(snap.Splits[0].TypeProgress) != 1 {
 		t.Fatalf("unexpected snapshot shape: %+v", snap)
@@ -462,21 +476,21 @@ func TestBackfillProgress_ImmediateVisibilityLargeLineAndSync(t *testing.T) {
 		t.Error("expected default non-zero UpdatedAt when caller omits UpdatedAt")
 	}
 
-	if err := store.SyncBackfillProgress(0); err != nil {
-		t.Fatalf("SyncBackfillProgress(0) with open handle error = %v", err)
+	if err := store.SyncBackfillProgress(jobID); err != nil {
+		t.Fatalf("SyncBackfillProgress(%q) with open handle error = %v", jobID, err)
 	}
-	if _, err := store.CompactBackfillProgress(0); err != nil {
-		t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+	if _, err := store.CompactBackfillProgress(jobID); err != nil {
+		t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 	}
-	if err := store.SyncBackfillProgress(0); err != nil {
-		t.Fatalf("SyncBackfillProgress(0) after compact closed handle error = %v, want nil", err)
+	if err := store.SyncBackfillProgress(jobID); err != nil {
+		t.Fatalf("SyncBackfillProgress(%q) after compact closed handle error = %v, want nil", jobID, err)
 	}
 }
 
 func TestBackfillProgress_ReplayMergeSemantics(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
-	mustEnsurePairEpoch(t, store, 0)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
 	t1 := time.Date(2026, 7, 1, 10, 1, 0, 0, time.UTC)
@@ -510,7 +524,7 @@ func TestBackfillProgress_ReplayMergeSemantics(t *testing.T) {
 			},
 		},
 	}
-	epochDir := mustEpochDir(t, store, 0, 1)
+	epochDir := mustEpochDir(t, store, jobID, 1)
 	mustWriteFile(t, filepath.Join(epochDir, "progress-g0001.snapshot.json"), mustMarshalCanonicalFile(t, seed), FilePerm)
 
 	updates := []ProgressEntry{
@@ -529,14 +543,14 @@ func TestBackfillProgress_ReplayMergeSemantics(t *testing.T) {
 		{Database: "db_a", Collection: "accounts", PartitionIndex: 0, BSONType: BSONTypeNumber, LastID: int64(2), ApproximateDocsMigrated: 2, UpdatedAt: t1},
 	}
 	for i, u := range updates {
-		if err := store.AppendBackfillProgress(0, u); err != nil {
+		if err := store.AppendBackfillProgress(jobID, u); err != nil {
 			t.Fatalf("AppendBackfillProgress(update %d) error = %v", i, err)
 		}
 	}
 
-	got, err := store.LoadBackfillProgress(0)
+	got, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	want := ProgressSnapshot{
 		Generation: 1,
@@ -579,38 +593,49 @@ func TestBackfillProgress_ReplayMergeSemantics(t *testing.T) {
 }
 
 func TestBackfillProgress_SnapshotAndJournalPresenceRules(t *testing.T) {
-	t.Run("gen1_pair_absent_returns_empty_without_disk_writes", func(t *testing.T) {
-		stateDir := filepath.Join(t.TempDir(), "state")
-		store := openTestStore(t, stateDir)
-		got, err := store.LoadBackfillProgress(0)
-		if err != nil {
-			t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+	t.Run("gen1_job_absent_returns_empty_without_disk_writes_or_map_growth", func(t *testing.T) {
+		unregisteredID := testJobUUID(99)
+		for _, ro := range []bool{false, true} {
+			t.Run(fmt.Sprintf("readOnly=%v", ro), func(t *testing.T) {
+				stateDir := filepath.Join(t.TempDir(), "state")
+				store := openTestStore(t, stateDir, WithReadOnly(ro))
+				got, err := store.LoadBackfillProgress(unregisteredID)
+				if err != nil {
+					t.Fatalf("LoadBackfillProgress(%q) error = %v", unregisteredID, err)
+				}
+				want := ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
+				}
+				if gotLen := len(store.progressWriters); gotLen != 0 {
+					t.Errorf("len(progressWriters) = %d, want 0", gotLen)
+				}
+				assertNotExist(t, stateDir)
+			})
 		}
-		want := ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
-		}
-		assertNotExist(t, stateDir)
 	})
 
-	t.Run("gen1_pair_present_missing_snapshot_and_journal", func(t *testing.T) {
+	t.Run("gen1_job_present_missing_snapshot_and_journal", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
-		mustEnsurePairEpoch(t, store, 0)
-		got, err := store.LoadBackfillProgress(0)
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		got, err := store.LoadBackfillProgress(jobID)
 		if err != nil {
-			t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+			t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 		}
 		want := ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
+		}
+		if gotLen := len(store.progressWriters); gotLen != 0 {
+			t.Errorf("len(progressWriters) = %d, want 0", gotLen)
 		}
 	})
 
 	t.Run("gen1_applies_existing_snapshot_without_journal", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
-		mustEnsurePairEpoch(t, store, 0)
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
 		ts := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
 		seed := ProgressSnapshot{
 			Generation: 1,
@@ -626,11 +651,11 @@ func TestBackfillProgress_SnapshotAndJournalPresenceRules(t *testing.T) {
 				},
 			},
 		}
-		epochDir := mustEpochDir(t, store, 0, 1)
+		epochDir := mustEpochDir(t, store, jobID, 1)
 		mustWriteFile(t, filepath.Join(epochDir, "progress-g0001.snapshot.json"), mustMarshalCanonicalFile(t, seed), FilePerm)
-		got, err := store.LoadBackfillProgress(0)
+		got, err := store.LoadBackfillProgress(jobID)
 		if err != nil {
-			t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+			t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 		}
 		if diff := cmp.Diff(seed, got); diff != "" {
 			t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
@@ -640,29 +665,31 @@ func TestBackfillProgress_SnapshotAndJournalPresenceRules(t *testing.T) {
 	t.Run("gen2_missing_snapshot_fails_closed", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
-		if _, err := store.CompactBackfillProgress(0); err != nil {
-			t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		if _, err := store.CompactBackfillProgress(jobID); err != nil {
+			t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 		}
-		epochDir := mustEpochDir(t, store, 0, 1)
+		epochDir := mustEpochDir(t, store, jobID, 1)
 		if err := os.Remove(filepath.Join(epochDir, "progress-g0002.snapshot.json")); err != nil {
 			t.Fatalf("remove snapshot error = %v", err)
 		}
-		_, err := store.LoadBackfillProgress(0)
+		_, err := store.LoadBackfillProgress(jobID)
 		if !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("LoadBackfillProgress(0) error = %v, want os.ErrNotExist", err)
+			t.Fatalf("LoadBackfillProgress(%q) error = %v, want os.ErrNotExist", jobID, err)
 		}
 	})
 
 	t.Run("gen2_snapshot_present_missing_journal_succeeds", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
-		compacted, err := store.CompactBackfillProgress(0)
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		compacted, err := store.CompactBackfillProgress(jobID)
 		if err != nil {
-			t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+			t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 		}
-		got, err := store.LoadBackfillProgress(0)
+		got, err := store.LoadBackfillProgress(jobID)
 		if err != nil {
-			t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+			t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 		}
 		if diff := cmp.Diff(compacted, got); diff != "" {
 			t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
@@ -749,12 +776,12 @@ func TestBackfillProgress_JournalEOFToleranceAndMidFileCorruption(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			mustEnsurePairEpoch(t, store, 0)
-			journalPath := filepath.Join(mustEpochDir(t, store, 0, 1), "progress-g0001.jsonl")
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			journalPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "progress-g0001.jsonl")
 			mustWriteFile(t, journalPath, []byte(tc.content), FilePerm)
-			got, err := store.LoadBackfillProgress(0)
+			got, err := store.LoadBackfillProgress(jobID)
 			if err != nil {
-				t.Fatalf("LoadBackfillProgress(0) error = %v, want nil", err)
+				t.Fatalf("LoadBackfillProgress(%q) error = %v, want nil", jobID, err)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("snapshot mismatch (-want +got):\n%s", diff)
@@ -798,12 +825,12 @@ func TestBackfillProgress_JournalEOFToleranceAndMidFileCorruption(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			mustEnsurePairEpoch(t, store, 0)
-			journalPath := filepath.Join(mustEpochDir(t, store, 0, 1), "progress-g0001.jsonl")
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			journalPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "progress-g0001.jsonl")
 			mustWriteFile(t, journalPath, []byte(tc.content), FilePerm)
-			_, err := store.LoadBackfillProgress(0)
+			_, err := store.LoadBackfillProgress(jobID)
 			if err == nil {
-				t.Fatal("LoadBackfillProgress(0) error = nil, want error")
+				t.Fatalf("LoadBackfillProgress(%q) error = nil, want error", jobID)
 			}
 			if !strings.Contains(err.Error(), tc.wantLine) {
 				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantLine)
@@ -816,7 +843,7 @@ func TestBackfillProgress_JournalEOFToleranceAndMidFileCorruption(t *testing.T) 
 func TestBackfillProgress_CompactAfterTruncatedTailThenAppendNextGen(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
-	mustEnsurePairEpoch(t, store, 0)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	t1 := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 	validLine := mustMarshalCanonicalLine(t, ProgressEntry{
@@ -828,20 +855,20 @@ func TestBackfillProgress_CompactAfterTruncatedTailThenAppendNextGen(t *testing.
 		ApproximateDocsMigrated: 10,
 		UpdatedAt:               t1,
 	})
-	journalPath := filepath.Join(mustEpochDir(t, store, 0, 1), "progress-g0001.jsonl")
+	journalPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "progress-g0001.jsonl")
 	seeded := string(validLine) + `{"database":"app","collection":"events","lastId":"truncated`
 	mustWriteFile(t, journalPath, []byte(seeded), FilePerm)
 
-	compacted, err := store.CompactBackfillProgress(0)
+	compacted, err := store.CompactBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+		t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if compacted.Generation != 2 {
 		t.Fatalf("compacted.Generation = %d, want 2", compacted.Generation)
 	}
 
 	t2 := compacted.UpdatedAt.Add(time.Second)
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "events",
 		PartitionIndex:          0,
@@ -851,12 +878,12 @@ func TestBackfillProgress_CompactAfterTruncatedTailThenAppendNextGen(t *testing.
 		Completed:               true,
 		UpdatedAt:               t2,
 	}); err != nil {
-		t.Fatalf("AppendBackfillProgress(0) onto gen 2 error = %v", err)
+		t.Fatalf("AppendBackfillProgress(%q) onto gen 2 error = %v", jobID, err)
 	}
 
-	got, err := store.LoadBackfillProgress(0)
+	got, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	want := ProgressSnapshot{
 		Generation: 2,
@@ -884,9 +911,10 @@ func TestBackfillProgress_CompactAfterTruncatedTailThenAppendNextGen(t *testing.
 func TestBackfillProgress_CompactPreservesFutureUpdatedAt(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	futureTime := time.Now().UTC().Add(time.Hour).Truncate(time.Millisecond)
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "events",
 		PartitionIndex:          0,
@@ -895,20 +923,20 @@ func TestBackfillProgress_CompactPreservesFutureUpdatedAt(t *testing.T) {
 		ApproximateDocsMigrated: 5,
 		UpdatedAt:               futureTime,
 	}); err != nil {
-		t.Fatalf("AppendBackfillProgress(0) error = %v", err)
+		t.Fatalf("AppendBackfillProgress(%q) error = %v", jobID, err)
 	}
 
-	compacted, err := store.CompactBackfillProgress(0)
+	compacted, err := store.CompactBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("CompactBackfillProgress(0) error = %v", err)
+		t.Fatalf("CompactBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if !compacted.UpdatedAt.Equal(futureTime) {
 		t.Errorf("compacted.UpdatedAt = %v, want %v", compacted.UpdatedAt, futureTime)
 	}
 
-	loaded, err := store.LoadBackfillProgress(0)
+	loaded, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if diff := cmp.Diff(compacted, loaded); diff != "" {
 		t.Errorf("reloaded snapshot mismatch after future-timestamp compaction (-want +got):\n%s", diff)
@@ -918,16 +946,17 @@ func TestBackfillProgress_CompactPreservesFutureUpdatedAt(t *testing.T) {
 func TestBackfillState_CrashRecoveryIgnoresAndOverwritesOrphanNextGen(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
-	plan1, err := store.SaveBackfillPlan(0, BackfillPlan{
+	plan1, err := store.SaveBackfillPlan(jobID, BackfillPlan{
 		Collections: []CollectionPlan{
 			{Database: "app", Collection: "c1", TotalSplits: 0, Splits: []SplitSpec{}},
 		},
 	})
 	if err != nil {
-		t.Fatalf("SaveBackfillPlan(0) gen 1 error = %v", err)
+		t.Fatalf("SaveBackfillPlan(%q) gen 1 error = %v", jobID, err)
 	}
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "c1",
 		PartitionIndex:          0,
@@ -935,57 +964,58 @@ func TestBackfillState_CrashRecoveryIgnoresAndOverwritesOrphanNextGen(t *testing
 		LastID:                  "doc-1",
 		ApproximateDocsMigrated: 1,
 	}); err != nil {
-		t.Fatalf("AppendBackfillProgress(0) error = %v", err)
+		t.Fatalf("AppendBackfillProgress(%q) error = %v", jobID, err)
 	}
 
-	epochDir := mustEpochDir(t, store, 0, 1)
+	epochDir := mustEpochDir(t, store, jobID, 1)
 	mustWriteFile(t, filepath.Join(epochDir, "plan-g0002.json"), []byte("{orphan-plan-SECRET}"), FilePerm)
 	mustWriteFile(t, filepath.Join(epochDir, "progress-g0002.snapshot.json"), []byte("{orphan-snapshot-SECRET}"), FilePerm)
 
-	gotPlan, found, err := store.LoadBackfillPlan(0)
+	gotPlan, found, err := store.LoadBackfillPlan(jobID)
 	if err != nil || !found || cmp.Diff(plan1, gotPlan) != "" {
-		t.Fatalf("LoadBackfillPlan(0) = (%+v, %v, %v), want %+v", gotPlan, found, err, plan1)
+		t.Fatalf("LoadBackfillPlan(%q) = (%+v, %v, %v), want %+v", jobID, gotPlan, found, err, plan1)
 	}
-	gotProgress, err := store.LoadBackfillProgress(0)
+	gotProgress, err := store.LoadBackfillProgress(jobID)
 	if err != nil || gotProgress.Generation != 1 || len(gotProgress.Splits) != 1 {
-		t.Fatalf("LoadBackfillProgress(0) = (%+v, %v), want gen=1 with 1 split", gotProgress, err)
+		t.Fatalf("LoadBackfillProgress(%q) = (%+v, %v), want gen=1 with 1 split", jobID, gotProgress, err)
 	}
 
-	plan2, err := store.SaveBackfillPlan(0, BackfillPlan{
+	plan2, err := store.SaveBackfillPlan(jobID, BackfillPlan{
 		Collections: []CollectionPlan{
 			{Database: "app", Collection: "c2", TotalSplits: 0, Splits: []SplitSpec{}},
 		},
 	})
 	if err != nil {
-		t.Fatalf("SaveBackfillPlan(0) gen 2 error = %v", err)
+		t.Fatalf("SaveBackfillPlan(%q) gen 2 error = %v", jobID, err)
 	}
-	gotPlan2, found, err := store.LoadBackfillPlan(0)
+	gotPlan2, found, err := store.LoadBackfillPlan(jobID)
 	if err != nil || !found || cmp.Diff(plan2, gotPlan2) != "" {
-		t.Fatalf("LoadBackfillPlan(0) gen 2 = (%+v, %v, %v), want %+v", gotPlan2, found, err, plan2)
+		t.Fatalf("LoadBackfillPlan(%q) gen 2 = (%+v, %v, %v), want %+v", jobID, gotPlan2, found, err, plan2)
 	}
 
-	compacted2, err := store.CompactBackfillProgress(0)
+	compacted2, err := store.CompactBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("CompactBackfillProgress(0) gen 2 error = %v", err)
+		t.Fatalf("CompactBackfillProgress(%q) gen 2 error = %v", jobID, err)
 	}
-	gotProgress2, err := store.LoadBackfillProgress(0)
+	gotProgress2, err := store.LoadBackfillProgress(jobID)
 	if err != nil || cmp.Diff(compacted2, gotProgress2) != "" {
-		t.Fatalf("LoadBackfillProgress(0) gen 2 = (%+v, %v), want %+v", gotProgress2, err, compacted2)
+		t.Fatalf("LoadBackfillProgress(%q) gen 2 = (%+v, %v), want %+v", jobID, gotProgress2, err, compacted2)
 	}
 }
 
 func TestBackfillState_EpochIsolationAcrossAdvanceEpoch(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
-	if _, err := store.SaveBackfillPlan(0, BackfillPlan{
+	if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{
 		Collections: []CollectionPlan{
 			{Database: "app", Collection: "epoch1", TotalSplits: 0, Splits: []SplitSpec{}},
 		},
 	}); err != nil {
 		t.Fatalf("SaveBackfillPlan(epoch 1) error = %v", err)
 	}
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "epoch1",
 		PartitionIndex:          0,
@@ -995,11 +1025,11 @@ func TestBackfillState_EpochIsolationAcrossAdvanceEpoch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AppendBackfillProgress(epoch 1) error = %v", err)
 	}
-	if _, err := store.CompactBackfillProgress(0); err != nil {
+	if _, err := store.CompactBackfillProgress(jobID); err != nil {
 		t.Fatalf("CompactBackfillProgress(epoch 1) error = %v", err)
 	}
 	// Keep an open journal handle on epoch 1 generation 2 right before AdvanceEpoch.
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "epoch1",
 		PartitionIndex:          0,
@@ -1010,7 +1040,7 @@ func TestBackfillState_EpochIsolationAcrossAdvanceEpoch(t *testing.T) {
 		t.Fatalf("AppendBackfillProgress(epoch 1 gen 2) error = %v", err)
 	}
 
-	epoch1Dir := mustEpochDir(t, store, 0, 1)
+	epoch1Dir := mustEpochDir(t, store, jobID, 1)
 	dirEntries, err := os.ReadDir(epoch1Dir)
 	if err != nil {
 		t.Fatalf("os.ReadDir(epoch1Dir) error = %v", err)
@@ -1020,30 +1050,30 @@ func TestBackfillState_EpochIsolationAcrossAdvanceEpoch(t *testing.T) {
 		beforeFiles[entry.Name()] = mustReadFile(t, filepath.Join(epoch1Dir, entry.Name()))
 	}
 
-	pair, err := store.AdvanceEpoch(0)
+	job, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning())
 	if err != nil {
-		t.Fatalf("AdvanceEpoch(0) error = %v", err)
+		t.Fatalf("AdvanceEpoch(%q) error = %v", jobID, err)
 	}
-	if pair.ActiveEpoch != 2 {
-		t.Fatalf("pair.ActiveEpoch = %d, want 2", pair.ActiveEpoch)
+	if job.ActiveEpoch != 2 {
+		t.Fatalf("job.ActiveEpoch = %d, want 2", job.ActiveEpoch)
 	}
 
-	if _, found, err := store.LoadBackfillPlan(0); err != nil || found {
-		t.Fatalf("LoadBackfillPlan(0) in empty epoch 2 = (_, %v, %v), want (false, nil)", found, err)
+	if _, found, err := store.LoadBackfillPlan(jobID); err != nil || found {
+		t.Fatalf("LoadBackfillPlan(%q) in empty epoch 2 = (_, %v, %v), want (false, nil)", jobID, found, err)
 	}
-	emptySnap, err := store.LoadBackfillProgress(0)
+	emptySnap, err := store.LoadBackfillProgress(jobID)
 	if err != nil || cmp.Diff(ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}, emptySnap) != "" {
-		t.Fatalf("LoadBackfillProgress(0) in empty epoch 2 = (%+v, %v), want empty gen 1", emptySnap, err)
+		t.Fatalf("LoadBackfillProgress(%q) in empty epoch 2 = (%+v, %v), want empty gen 1", jobID, emptySnap, err)
 	}
 
-	if _, err := store.SaveBackfillPlan(0, BackfillPlan{
+	if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{
 		Collections: []CollectionPlan{
 			{Database: "app", Collection: "epoch2", TotalSplits: 0, Splits: []SplitSpec{}},
 		},
 	}); err != nil {
 		t.Fatalf("SaveBackfillPlan(epoch 2) error = %v", err)
 	}
-	if err := store.AppendBackfillProgress(0, ProgressEntry{
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 		Database:                "app",
 		Collection:              "epoch2",
 		PartitionIndex:          0,
@@ -1069,73 +1099,216 @@ func TestBackfillState_EpochIsolationAcrossAdvanceEpoch(t *testing.T) {
 	}
 }
 
-func TestBackfillState_NilReadOnlyClosedAndNegativePairGuards(t *testing.T) {
+func TestBackfillProgress_RejectedAdvanceEpochPreservesOpenJournalHandle(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
+
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
+		Database:                "app",
+		Collection:              "events",
+		PartitionIndex:          0,
+		BSONType:                BSONTypeNumber,
+		LastID:                  int64(10),
+		ApproximateDocsMigrated: 10,
+	}); err != nil {
+		t.Fatalf("AppendBackfillProgress(1) error = %v", err)
+	}
+
+	pw := store.progressWriters[jobID]
+	if pw == nil || pw.file == nil {
+		t.Fatalf("expected open journal handle before rejected AdvanceEpoch, got pw=%v", pw)
+	}
+	handleBefore := pw.file
+
+	badScope := testJobScope()
+	badScope.FullDocumentMode = "invalidMode"
+	if _, err := store.AdvanceEpoch(jobID, badScope, testJobTuning()); err == nil {
+		t.Fatal("AdvanceEpoch(badScope) error = nil, want validation error")
+	}
+
+	if pw.file != handleBefore {
+		t.Fatalf("rejected AdvanceEpoch closed or replaced active journal handle: got %p, want %p", pw.file, handleBefore)
+	}
+
+	if err := store.AppendBackfillProgress(jobID, ProgressEntry{
+		Database:                "app",
+		Collection:              "events",
+		PartitionIndex:          0,
+		BSONType:                BSONTypeNumber,
+		LastID:                  int64(20),
+		ApproximateDocsMigrated: 20,
+	}); err != nil {
+		t.Fatalf("AppendBackfillProgress(2) after rejected AdvanceEpoch error = %v", err)
+	}
+	if err := store.SyncBackfillProgress(jobID); err != nil {
+		t.Fatalf("SyncBackfillProgress after rejected AdvanceEpoch error = %v", err)
+	}
+	snap, err := store.LoadBackfillProgress(jobID)
+	if err != nil {
+		t.Fatalf("LoadBackfillProgress after rejected AdvanceEpoch error = %v", err)
+	}
+	if snap.Generation != 1 || len(snap.Splits) != 1 || snap.Splits[0].ApproximateDocsMigrated != 20 {
+		t.Errorf("LoadBackfillProgress = %+v, want gen=1 split docs=20", snap)
+	}
+}
+
+func TestBackfillState_UnregisteredJobRejectsMutatorsWithoutDiskOrMapGrowth(t *testing.T) {
+	validEntry := ProgressEntry{
+		Database:                "app",
+		Collection:              "events",
+		PartitionIndex:          0,
+		BSONType:                BSONTypeNumber,
+		LastID:                  int64(1),
+		ApproximateDocsMigrated: 1,
+	}
+
+	t.Run("uninitialized_store", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "uninit-state")
+		store := openTestStore(t, stateDir)
+		unregisteredID := testJobUUID(0)
+
+		if _, err := store.SaveBackfillPlan(unregisteredID, BackfillPlan{}); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("SaveBackfillPlan(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if err := store.AppendBackfillProgress(unregisteredID, validEntry); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("AppendBackfillProgress(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if _, err := store.CompactBackfillProgress(unregisteredID); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("CompactBackfillProgress(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if err := store.SyncBackfillProgress(unregisteredID); err != nil {
+			t.Errorf("SyncBackfillProgress(unregistered) error = %v, want nil", err)
+		}
+		if snap, err := store.LoadBackfillProgress(unregisteredID); err != nil || cmp.Diff(ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}, snap) != "" {
+			t.Errorf("LoadBackfillProgress(unregistered) = (%+v, %v), want empty gen 1", snap, err)
+		}
+		if got := len(store.progressWriters); got != 0 {
+			t.Errorf("len(progressWriters) = %d, want 0", got)
+		}
+		if _, ok := store.JobManifest(unregisteredID); ok {
+			t.Errorf("JobManifest(%q) ok = true, want false", unregisteredID)
+		}
+		assertNotExist(t, stateDir)
+	})
+
+	t.Run("initialized_store_with_sibling_job", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "init-state")
+		store := openTestStore(t, stateDir)
+		_, _ = mustEnsureJobEpoch(t, store, 0)
+		unregisteredID := testJobUUID(1)
+		before := store.Manifest()
+
+		if _, err := store.SaveBackfillPlan(unregisteredID, BackfillPlan{}); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("SaveBackfillPlan(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if err := store.AppendBackfillProgress(unregisteredID, validEntry); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("AppendBackfillProgress(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if _, err := store.CompactBackfillProgress(unregisteredID); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("CompactBackfillProgress(unregistered) error = %v, want ErrJobNotFound", err)
+		}
+		if snap, err := store.LoadBackfillProgress(unregisteredID); err != nil || cmp.Diff(ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}, snap) != "" {
+			t.Errorf("LoadBackfillProgress(unregistered) = (%+v, %v), want empty gen 1", snap, err)
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() mutated after unregistered backfill ops (-want +got):\n%s", diff)
+		}
+		if got := len(store.progressWriters); got != 0 {
+			t.Errorf("len(progressWriters) = %d, want 0", got)
+		}
+		assertNotExist(t, filepath.Join(stateDir, jobsDirName, unregisteredID))
+	})
+}
+
+func TestBackfillState_NilReadOnlyClosedAndInvalidUUIDGuards(t *testing.T) {
 	validEntry := ProgressEntry{Database: "app", Collection: "c", PartitionIndex: 0}
+	validID := testJobUUID(0)
+	invalidIDs := []struct {
+		name string
+		id   string
+	}{
+		{name: "empty", id: ""},
+		{name: "path_traversal", id: "../pair0"},
+		{name: "nil_uuid", id: "00000000-0000-0000-0000-000000000000"},
+		{name: "uppercase", id: "00000000-0000-4000-8000-00000000000A"},
+		{name: "non_uuid", id: "not-a-uuid"},
+	}
 
 	t.Run("nil_store", func(t *testing.T) {
 		var nilStore *StateStore
-		assertBackfillOpsClosed(t, nilStore, 0)
+		assertBackfillOpsClosed(t, nilStore, validID)
 	})
 
 	t.Run("read_only_nonexistent_dir", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "missing")
 		store := openTestStore(t, stateDir, WithReadOnly(true))
 
-		if _, found, err := store.LoadBackfillPlan(0); err != nil || found {
-			t.Errorf("LoadBackfillPlan(0) = (_, %v, %v), want (false, nil)", found, err)
+		if _, found, err := store.LoadBackfillPlan(validID); err != nil || found {
+			t.Errorf("LoadBackfillPlan(%q) = (_, %v, %v), want (false, nil)", validID, found, err)
 		}
-		if snap, err := store.LoadBackfillProgress(0); err != nil || cmp.Diff(ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}, snap) != "" {
-			t.Errorf("LoadBackfillProgress(0) = (%+v, %v), want empty gen 1", snap, err)
+		if snap, err := store.LoadBackfillProgress(validID); err != nil || cmp.Diff(ProgressSnapshot{Generation: 1, Splits: []SplitProgressState{}}, snap) != "" {
+			t.Errorf("LoadBackfillProgress(%q) = (%+v, %v), want empty gen 1", validID, snap, err)
 		}
-		if _, _, err := store.LoadBackfillPlan(-1); err == nil || errors.Is(err, ErrReadOnly) {
-			t.Errorf("LoadBackfillPlan(-1) error = %v, want invalid pair index error", err)
+		if _, _, err := store.LoadBackfillPlan("not-a-uuid"); err == nil || errors.Is(err, ErrReadOnly) || errors.Is(err, ErrJobNotFound) {
+			t.Errorf("LoadBackfillPlan(invalid) error = %v, want invalid UUID error", err)
 		}
-		if _, err := store.LoadBackfillProgress(-1); err == nil || errors.Is(err, ErrReadOnly) {
-			t.Errorf("LoadBackfillProgress(-1) error = %v, want invalid pair index error", err)
+		if _, err := store.LoadBackfillProgress("not-a-uuid"); err == nil || errors.Is(err, ErrReadOnly) || errors.Is(err, ErrJobNotFound) {
+			t.Errorf("LoadBackfillProgress(invalid) error = %v, want invalid UUID error", err)
 		}
-		if _, err := store.SaveBackfillPlan(-1, BackfillPlan{}); !errors.Is(err, ErrReadOnly) {
-			t.Errorf("SaveBackfillPlan(-1) error = %v, want ErrReadOnly", err)
+		if _, err := store.SaveBackfillPlan("not-a-uuid", BackfillPlan{}); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("SaveBackfillPlan(invalid) error = %v, want ErrReadOnly", err)
 		}
-		if err := store.AppendBackfillProgress(-1, validEntry); !errors.Is(err, ErrReadOnly) {
-			t.Errorf("AppendBackfillProgress(-1) error = %v, want ErrReadOnly", err)
+		if err := store.AppendBackfillProgress("not-a-uuid", validEntry); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("AppendBackfillProgress(invalid) error = %v, want ErrReadOnly", err)
 		}
-		if err := store.SyncBackfillProgress(-1); !errors.Is(err, ErrReadOnly) {
-			t.Errorf("SyncBackfillProgress(-1) error = %v, want ErrReadOnly", err)
+		if err := store.SyncBackfillProgress("not-a-uuid"); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("SyncBackfillProgress(invalid) error = %v, want ErrReadOnly", err)
 		}
-		if _, err := store.CompactBackfillProgress(-1); !errors.Is(err, ErrReadOnly) {
-			t.Errorf("CompactBackfillProgress(-1) error = %v, want ErrReadOnly", err)
+		if _, err := store.CompactBackfillProgress("not-a-uuid"); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("CompactBackfillProgress(invalid) error = %v, want ErrReadOnly", err)
+		}
+		if got := len(store.progressWriters); got != 0 {
+			t.Errorf("len(progressWriters) = %d, want 0", got)
 		}
 		assertNotExist(t, stateDir)
 	})
 
-	t.Run("negative_pair_index_and_closed_store", func(t *testing.T) {
+	t.Run("invalid_uuids_and_closed_store", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
 
-		if _, err := store.SaveBackfillPlan(-1, BackfillPlan{}); err == nil {
-			t.Error("SaveBackfillPlan(-1) error = nil, want error")
+		for _, tc := range invalidIDs {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := store.SaveBackfillPlan(tc.id, BackfillPlan{}); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("SaveBackfillPlan(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+				if _, _, err := store.LoadBackfillPlan(tc.id); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("LoadBackfillPlan(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+				if err := store.AppendBackfillProgress(tc.id, validEntry); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("AppendBackfillProgress(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+				if err := store.SyncBackfillProgress(tc.id); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("SyncBackfillProgress(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+				if _, err := store.LoadBackfillProgress(tc.id); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("LoadBackfillProgress(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+				if _, err := store.CompactBackfillProgress(tc.id); err == nil || errors.Is(err, ErrJobNotFound) {
+					t.Errorf("CompactBackfillProgress(%q) error = %v, want UUID validation error", tc.id, err)
+				}
+			})
 		}
-		if _, _, err := store.LoadBackfillPlan(-1); err == nil {
-			t.Error("LoadBackfillPlan(-1) error = nil, want error")
-		}
-		if err := store.AppendBackfillProgress(-1, validEntry); err == nil {
-			t.Error("AppendBackfillProgress(-1) error = nil, want error")
-		}
-		if err := store.SyncBackfillProgress(-1); err == nil {
-			t.Error("SyncBackfillProgress(-1) error = nil, want error")
-		}
-		if _, err := store.LoadBackfillProgress(-1); err == nil {
-			t.Error("LoadBackfillProgress(-1) error = nil, want error")
-		}
-		if _, err := store.CompactBackfillProgress(-1); err == nil {
-			t.Error("CompactBackfillProgress(-1) error = nil, want error")
+		if got := len(store.progressWriters); got != 0 {
+			t.Errorf("len(progressWriters) after invalid UUIDs = %d, want 0", got)
 		}
 		assertNotExist(t, stateDir)
 
 		if err := store.Close(); err != nil {
 			t.Fatalf("store.Close() error = %v", err)
 		}
-		assertBackfillOpsClosed(t, store, -1)
+		assertBackfillOpsClosed(t, store, "not-a-uuid")
 	})
 }
 
@@ -1209,12 +1382,17 @@ func TestBackfillState_ValidationGenerationMismatchRelaxedExtJSONOverflowAndReda
 		t.Run("invalid_plan_"+tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			_, err := store.SaveBackfillPlan(0, tc.plan)
-			if err == nil {
-				t.Fatal("SaveBackfillPlan(0) error = nil, want error")
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			before := store.Manifest()
+			_, err := store.SaveBackfillPlan(jobID, tc.plan)
+			if err == nil || errors.Is(err, ErrJobNotFound) {
+				t.Fatalf("SaveBackfillPlan(%q) error = %v, want validation error", jobID, err)
 			}
 			assertNoSentinels(t, err, sentinelDB, sentinelColl, sentinelType, sentinelID)
-			assertNotExist(t, stateDir)
+			if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+				t.Errorf("Manifest() mutated after invalid plan (-want +got):\n%s", diff)
+			}
+			assertNotExist(t, filepath.Join(mustEpochDir(t, store, jobID, 1), "plan-g0001.json"))
 		})
 	}
 
@@ -1235,12 +1413,17 @@ func TestBackfillState_ValidationGenerationMismatchRelaxedExtJSONOverflowAndReda
 		t.Run("invalid_entry_"+tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			err := store.AppendBackfillProgress(0, tc.entry)
-			if err == nil {
-				t.Fatal("AppendBackfillProgress(0) error = nil, want error")
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			before := store.Manifest()
+			err := store.AppendBackfillProgress(jobID, tc.entry)
+			if err == nil || errors.Is(err, ErrJobNotFound) {
+				t.Fatalf("AppendBackfillProgress(%q) error = %v, want validation error", jobID, err)
 			}
 			assertNoSentinels(t, err, sentinelDB, sentinelColl, sentinelType, sentinelID)
-			assertNotExist(t, stateDir)
+			if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+				t.Errorf("Manifest() mutated after invalid entry (-want +got):\n%s", diff)
+			}
+			assertNotExist(t, filepath.Join(mustEpochDir(t, store, jobID, 1), "progress-g0001.jsonl"))
 		})
 	}
 
@@ -1278,14 +1461,15 @@ func TestBackfillState_ValidationGenerationMismatchRelaxedExtJSONOverflowAndReda
 		t.Run("bad_plan_file_"+tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			if _, err := store.SaveBackfillPlan(0, BackfillPlan{}); err != nil {
-				t.Fatalf("SaveBackfillPlan(0) error = %v", err)
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{}); err != nil {
+				t.Fatalf("SaveBackfillPlan(%q) error = %v", jobID, err)
 			}
-			planPath := filepath.Join(mustEpochDir(t, store, 0, 1), "plan-g0001.json")
+			planPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "plan-g0001.json")
 			mustWriteFile(t, planPath, []byte(tc.content), FilePerm)
-			_, found, err := store.LoadBackfillPlan(0)
+			_, found, err := store.LoadBackfillPlan(jobID)
 			if err == nil || found {
-				t.Fatalf("LoadBackfillPlan(0) = (_, %v, %v), want (false, error)", found, err)
+				t.Fatalf("LoadBackfillPlan(%q) = (_, %v, %v), want (false, error)", jobID, found, err)
 			}
 			assertNoSentinels(t, err, sentinelDB, sentinelColl, sentinelType, sentinelID)
 		})
@@ -1321,12 +1505,12 @@ func TestBackfillState_ValidationGenerationMismatchRelaxedExtJSONOverflowAndReda
 		t.Run("bad_snapshot_file_"+tc.name, func(t *testing.T) {
 			stateDir := filepath.Join(t.TempDir(), "state")
 			store := openTestStore(t, stateDir)
-			mustEnsurePairEpoch(t, store, 0)
-			snapPath := filepath.Join(mustEpochDir(t, store, 0, 1), "progress-g0001.snapshot.json")
+			jobID, _ := mustEnsureJobEpoch(t, store, 0)
+			snapPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "progress-g0001.snapshot.json")
 			mustWriteFile(t, snapPath, []byte(tc.content), FilePerm)
-			_, err := store.LoadBackfillProgress(0)
+			_, err := store.LoadBackfillProgress(jobID)
 			if err == nil {
-				t.Fatal("LoadBackfillProgress(0) error = nil, want error")
+				t.Fatalf("LoadBackfillProgress(%q) error = nil, want error", jobID)
 			}
 			assertNoSentinels(t, err, sentinelDB, sentinelColl, sentinelType, sentinelID)
 		})
@@ -1334,19 +1518,20 @@ func TestBackfillState_ValidationGenerationMismatchRelaxedExtJSONOverflowAndReda
 
 	t.Run("generation_overflow_rejected_before_disk_write", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "state")
-		seedPairManifest(t, stateDir, 0, func(pair *PairManifest) {
-			pair.ActiveBackfillPlanGen = math.MaxInt
-			pair.ActiveBackfillProgressGen = math.MaxInt
+		jobID := testJobUUID(0)
+		seedJobManifest(t, stateDir, jobID, testJobIdentity(0), testJobScope(), func(job *JobManifest) {
+			job.ActiveBackfillPlanGen = math.MaxInt
+			job.ActiveBackfillProgressGen = math.MaxInt
 		})
 
 		store := openTestStore(t, stateDir)
-		if _, err := store.SaveBackfillPlan(0, BackfillPlan{}); err == nil {
+		if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{}); err == nil {
 			t.Error("SaveBackfillPlan(math.MaxInt) error = nil, want overflow error")
 		}
-		if _, err := store.CompactBackfillProgress(0); err == nil {
+		if _, err := store.CompactBackfillProgress(jobID); err == nil {
 			t.Error("CompactBackfillProgress(math.MaxInt) error = nil, want overflow error")
 		}
-		epochDir := mustEpochDir(t, store, 0, 1)
+		epochDir := mustEpochDir(t, store, jobID, 1)
 		assertNotExist(t, epochDir)
 	})
 }
@@ -1368,17 +1553,18 @@ func TestBackfillState_SymlinksFailClosedAndPOSIXPermsTightened(t *testing.T) {
 					mustWriteFile(t, target, outsideOriginal, 0o644)
 				}
 				store := openTestStore(t, stateDir)
-				if _, err := store.SaveBackfillPlan(0, BackfillPlan{}); err != nil {
-					t.Fatalf("SaveBackfillPlan(0) error = %v", err)
+				jobID, _ := mustEnsureJobEpoch(t, store, 0)
+				if _, err := store.SaveBackfillPlan(jobID, BackfillPlan{}); err != nil {
+					t.Fatalf("SaveBackfillPlan(%q) error = %v", jobID, err)
 				}
-				planPath := filepath.Join(mustEpochDir(t, store, 0, 1), "plan-g0001.json")
+				planPath := filepath.Join(mustEpochDir(t, store, jobID, 1), "plan-g0001.json")
 				if err := os.Remove(planPath); err != nil {
 					t.Fatalf("remove plan error = %v", err)
 				}
 				createTestSymlink(t, target, planPath)
 
-				if _, found, err := store.LoadBackfillPlan(0); err == nil || found {
-					t.Fatalf("LoadBackfillPlan(0) = (_, %v, %v), want (false, error)", found, err)
+				if _, found, err := store.LoadBackfillPlan(jobID); err == nil || found {
+					t.Fatalf("LoadBackfillPlan(%q) = (_, %v, %v), want (false, error)", jobID, found, err)
 				}
 				if !dangling {
 					got := mustReadFile(t, target)
@@ -1416,22 +1602,22 @@ func TestBackfillState_SymlinksFailClosedAndPOSIXPermsTightened(t *testing.T) {
 						targetModeBefore = info.Mode().Perm()
 					}
 					store := openTestStore(t, stateDir)
-					mustEnsurePairEpoch(t, store, 0)
-					linkPath := filepath.Join(mustEpochDir(t, store, 0, 1), fc.filename)
+					jobID, _ := mustEnsureJobEpoch(t, store, 0)
+					linkPath := filepath.Join(mustEpochDir(t, store, jobID, 1), fc.filename)
 					createTestSymlink(t, target, linkPath)
 
 					if fc.appendOp {
-						err := store.AppendBackfillProgress(0, ProgressEntry{
+						err := store.AppendBackfillProgress(jobID, ProgressEntry{
 							Database:       "app",
 							Collection:     "c",
 							PartitionIndex: 0,
 						})
 						if err == nil {
-							t.Fatal("AppendBackfillProgress(0) on symlink error = nil, want error")
+							t.Fatalf("AppendBackfillProgress(%q) on symlink error = nil, want error", jobID)
 						}
 					} else {
-						if _, err := store.LoadBackfillProgress(0); err == nil {
-							t.Fatal("LoadBackfillProgress(0) on symlink error = nil, want error")
+						if _, err := store.LoadBackfillProgress(jobID); err == nil {
+							t.Fatalf("LoadBackfillProgress(%q) on symlink error = nil, want error", jobID)
 						}
 					}
 
@@ -1459,19 +1645,19 @@ func TestBackfillState_SymlinksFailClosedAndPOSIXPermsTightened(t *testing.T) {
 		requirePOSIXPerms(t)
 		stateDir := filepath.Join(t.TempDir(), "state")
 		store := openTestStore(t, stateDir)
-		mustEnsurePairEpoch(t, store, 0)
-		epochDir := mustEpochDir(t, store, 0, 1)
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		epochDir := mustEpochDir(t, store, jobID, 1)
 		journalPath := filepath.Join(epochDir, "progress-g0001.jsonl")
 		mustWriteFile(t, journalPath, nil, 0o644)
 		mustChmod(t, 0o644, journalPath)
 		mustChmod(t, 0o755, epochDir, stateDir)
 
-		if err := store.AppendBackfillProgress(0, ProgressEntry{
+		if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 			Database:       "app",
 			Collection:     "c",
 			PartitionIndex: 0,
 		}); err != nil {
-			t.Fatalf("AppendBackfillProgress(0) error = %v", err)
+			t.Fatalf("AppendBackfillProgress(%q) error = %v", jobID, err)
 		}
 
 		for _, dir := range []string{stateDir, epochDir} {
@@ -1484,6 +1670,7 @@ func TestBackfillState_SymlinksFailClosedAndPOSIXPermsTightened(t *testing.T) {
 func TestBackfillProgress_ConcurrentAppendCompactLoadNoLostEntries(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
 
 	const (
 		numWorkers       = 4
@@ -1502,7 +1689,7 @@ func TestBackfillProgress_ConcurrentAppendCompactLoadNoLostEntries(t *testing.T)
 			defer wg.Done()
 			<-start
 			for seq := 1; seq <= entriesPerWorker; seq++ {
-				if err := store.AppendBackfillProgress(0, ProgressEntry{
+				if err := store.AppendBackfillProgress(jobID, ProgressEntry{
 					Database:                "app",
 					Collection:              "records",
 					PartitionIndex:          partition,
@@ -1523,7 +1710,7 @@ func TestBackfillProgress_ConcurrentAppendCompactLoadNoLostEntries(t *testing.T)
 		defer wg.Done()
 		<-start
 		for i := range numCompactions {
-			if _, err := store.CompactBackfillProgress(0); err != nil {
+			if _, err := store.CompactBackfillProgress(jobID); err != nil {
 				errCh <- fmt.Errorf("compact %d: %w", i, err)
 				return
 			}
@@ -1535,7 +1722,7 @@ func TestBackfillProgress_ConcurrentAppendCompactLoadNoLostEntries(t *testing.T)
 		defer wg.Done()
 		<-start
 		for i := range numLoads {
-			if _, err := store.LoadBackfillProgress(0); err != nil {
+			if _, err := store.LoadBackfillProgress(jobID); err != nil {
 				errCh <- fmt.Errorf("load %d: %w", i, err)
 				return
 			}
@@ -1550,9 +1737,9 @@ func TestBackfillProgress_ConcurrentAppendCompactLoadNoLostEntries(t *testing.T)
 		t.Fatal(err)
 	}
 
-	finalSnap, err := store.LoadBackfillProgress(0)
+	finalSnap, err := store.LoadBackfillProgress(jobID)
 	if err != nil {
-		t.Fatalf("final LoadBackfillProgress(0) error = %v", err)
+		t.Fatalf("final LoadBackfillProgress(%q) error = %v", jobID, err)
 	}
 	if finalSnap.Generation != numCompactions+1 {
 		t.Errorf("finalSnap.Generation = %d, want %d", finalSnap.Generation, numCompactions+1)
@@ -1582,30 +1769,35 @@ func TestBackfillProgress_ConcurrentLifecycleWithAdvanceEpochAndClose(t *testing
 	store := openTestStore(t, stateDir)
 
 	const (
-		numPairs   = 3
+		numJobs    = 3
 		iterations = 15
 		numClosers = 3
 	)
 
+	jobIDs := make([]string, numJobs)
+	for i := range numJobs {
+		jobIDs[i], _ = mustEnsureJobEpoch(t, store, i)
+	}
+
 	start := make(chan struct{})
-	errCh := make(chan error, numPairs*5+numClosers)
+	errCh := make(chan error, numJobs*5+numClosers)
 	var wg sync.WaitGroup
 
-	checkErr := func(op string, pairIndex int, err error) bool {
+	checkErr := func(op, jobID string, err error) bool {
 		if err == nil || errors.Is(err, ErrStoreClosed) {
 			return false
 		}
-		errCh <- fmt.Errorf("%s(pair %d): unexpected error: %w", op, pairIndex, err)
+		errCh <- fmt.Errorf("%s(job %s): unexpected error: %w", op, jobID, err)
 		return true
 	}
 
-	for pairIndex := range numPairs {
+	for _, id := range jobIDs {
 		wg.Add(5)
-		go func(p int) {
+		go func(jobID string) {
 			defer wg.Done()
 			<-start
 			for seq := 1; seq <= iterations; seq++ {
-				err := store.AppendBackfillProgress(p, ProgressEntry{
+				err := store.AppendBackfillProgress(jobID, ProgressEntry{
 					Database:                "app",
 					Collection:              "items",
 					PartitionIndex:          0,
@@ -1613,47 +1805,47 @@ func TestBackfillProgress_ConcurrentLifecycleWithAdvanceEpochAndClose(t *testing
 					LastID:                  int64(seq),
 					ApproximateDocsMigrated: int64(seq),
 				})
-				if checkErr("AppendBackfillProgress", p, err) {
+				if checkErr("AppendBackfillProgress", jobID, err) {
 					return
 				}
 			}
-		}(pairIndex)
-		go func(p int) {
+		}(id)
+		go func(jobID string) {
 			defer wg.Done()
 			<-start
 			for range iterations {
-				if checkErr("SyncBackfillProgress", p, store.SyncBackfillProgress(p)) {
+				if checkErr("SyncBackfillProgress", jobID, store.SyncBackfillProgress(jobID)) {
 					return
 				}
 			}
-		}(pairIndex)
-		go func(p int) {
+		}(id)
+		go func(jobID string) {
 			defer wg.Done()
 			<-start
 			for range iterations {
-				if _, err := store.CompactBackfillProgress(p); checkErr("CompactBackfillProgress", p, err) {
+				if _, err := store.CompactBackfillProgress(jobID); checkErr("CompactBackfillProgress", jobID, err) {
 					return
 				}
 			}
-		}(pairIndex)
-		go func(p int) {
+		}(id)
+		go func(jobID string) {
 			defer wg.Done()
 			<-start
 			for range iterations {
-				if _, err := store.LoadBackfillProgress(p); checkErr("LoadBackfillProgress", p, err) {
+				if _, err := store.LoadBackfillProgress(jobID); checkErr("LoadBackfillProgress", jobID, err) {
 					return
 				}
 			}
-		}(pairIndex)
-		go func(p int) {
+		}(id)
+		go func(jobID string) {
 			defer wg.Done()
 			<-start
 			for range iterations {
-				if _, err := store.AdvanceEpoch(p); checkErr("AdvanceEpoch", p, err) {
+				if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); checkErr("AdvanceEpoch", jobID, err) {
 					return
 				}
 			}
-		}(pairIndex)
+		}(id)
 	}
 
 	for range numClosers {
@@ -1675,7 +1867,7 @@ func TestBackfillProgress_ConcurrentLifecycleWithAdvanceEpochAndClose(t *testing
 		t.Fatal(err)
 	}
 
-	for pairIndex := range numPairs {
-		assertBackfillOpsClosed(t, store, pairIndex)
+	for _, id := range jobIDs {
+		assertBackfillOpsClosed(t, store, id)
 	}
 }

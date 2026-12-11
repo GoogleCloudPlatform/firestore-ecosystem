@@ -39,7 +39,7 @@ const (
 	ResumeTokenSourceCDCCheckpoint = "cdc_checkpoint"
 
 	// DefaultRetainedCheckpointGens bounds how many consolidated checkpoint generations
-	// are kept inside a pair's active epoch directory after a successful commit.
+	// are kept inside a job's active epoch directory after a successful commit.
 	DefaultRetainedCheckpointGens = 10
 
 	checkpointFilePrefix = "cdc-checkpoints-"
@@ -47,7 +47,7 @@ const (
 )
 
 // PartitionResumeToken stores the change stream resume token and origin metadata for
-// a single partition within a database pair.
+// a single partition within a migration job.
 type PartitionResumeToken struct {
 	PartitionIndex int       `json:"partitionIndex"`
 	Data           string    `json:"_data"`
@@ -56,7 +56,7 @@ type PartitionResumeToken struct {
 }
 
 // CDCCheckpointSet stores a generation-versioned consolidated CDC checkpoint across
-// all partitions of a database pair.
+// all partitions of a migration job.
 type CDCCheckpointSet struct {
 	Generation      int                    `json:"generation"`
 	HashVersion     string                 `json:"hashVersion"`
@@ -65,16 +65,16 @@ type CDCCheckpointSet struct {
 	Partitions      []PartitionResumeToken `json:"partitions"`
 }
 
-// CheckpointPath returns the consolidated CDC checkpoint file path for pairIndex,
+// CheckpointPath returns the consolidated CDC checkpoint file path for jobID,
 // epoch, and gen without creating directories or modifying disk.
-func (s *StateStore) CheckpointPath(pairIndex, epoch, gen int) (string, error) {
+func (s *StateStore) CheckpointPath(jobID string, epoch, gen int) (string, error) {
 	if s == nil {
 		return "", ErrStoreClosed
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, false); err != nil {
+	if err := s.checkJobLocked(jobID, false); err != nil {
 		return "", err
 	}
 	if epoch < 1 {
@@ -83,23 +83,29 @@ func (s *StateStore) CheckpointPath(pairIndex, epoch, gen int) (string, error) {
 	if gen < 1 {
 		return "", fmt.Errorf("invalid checkpoint generation %d: must be >= 1", gen)
 	}
-	return s.checkpointFilePath(pairIndex, epoch, gen), nil
+	return s.checkpointFilePath(jobID, epoch, gen), nil
 }
 
 // CommitCDCCheckpoints atomically persists a consolidated CDC checkpoint set for
-// pairIndex using a two-phase commit: first writing the next generation checkpoint file
-// inside the active epoch directory, then updating PairManifest.ActiveCheckpointGen in
+// jobID using a two-phase commit: first writing the next generation checkpoint file
+// inside the active epoch directory, then updating JobManifest.ActiveCheckpointGen in
 // manifest.json, and finally best-effort pruning expired generations in the active epoch.
+// It fails closed with ErrJobNotFound if jobID is not registered in the manifest.
 // Caller-supplied Generation and UpdatedAt are overwritten with authoritative values.
-func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (CDCCheckpointSet, error) {
+func (s *StateStore) CommitCDCCheckpoints(jobID string, set CDCCheckpointSet) (CDCCheckpointSet, error) {
 	if s == nil {
 		return CDCCheckpointSet{}, ErrStoreClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
+	if err := s.checkJobLocked(jobID, true); err != nil {
 		return CDCCheckpointSet{}, err
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return CDCCheckpointSet{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
 	ordered, err := validateAndSortCheckpointPartitions(set.HashVersion, set.TotalPartitions, set.Partitions)
@@ -108,12 +114,11 @@ func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (
 	}
 
 	now := time.Now().UTC().Round(0)
-	key := PairKey(pairIndex)
-	nextPair, _ := s.pairForUpdateLocked(key, now)
-	activeEpoch := nextPair.ActiveEpoch
-	activeGen := nextPair.ActiveCheckpointGen
+	nextJob := cloneJobManifest(existing)
+	activeEpoch := nextJob.ActiveEpoch
+	activeGen := nextJob.ActiveCheckpointGen
 	if activeGen == math.MaxInt {
-		return CDCCheckpointSet{}, fmt.Errorf("pair %q checkpoint generation overflow", key)
+		return CDCCheckpointSet{}, fmt.Errorf("job %q checkpoint generation overflow", jobID)
 	}
 	nextGen := activeGen + 1
 
@@ -131,81 +136,83 @@ func (s *StateStore) CommitCDCCheckpoints(pairIndex int, set CDCCheckpointSet) (
 	}
 	encoded = append(encoded, '\n')
 
-	if err := s.ensureEpochDirHierarchy(pairIndex, activeEpoch); err != nil {
+	if err := s.ensureEpochDirHierarchy(jobID, activeEpoch); err != nil {
 		return CDCCheckpointSet{}, err
 	}
 
 	// Phase 1: write the candidate generation file atomically before updating manifest.json.
-	checkpointPath := s.checkpointFilePath(pairIndex, activeEpoch, nextGen)
+	checkpointPath := s.checkpointFilePath(jobID, activeEpoch, nextGen)
 	if err := writeFileAtomic(checkpointPath, encoded); err != nil {
 		return CDCCheckpointSet{}, err
 	}
 
 	// Phase 2: flip the manifest pointer atomically; a crash before this completes leaves
 	// the prior active generation authoritative and lets the next commit replace nextGen.
-	nextPair.ActiveCheckpointGen = nextGen
-	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
+	nextJob.ActiveCheckpointGen = nextGen
+	nextJob.UpdatedAt = now
+	if err := s.commitJobManifestLocked(jobID, nextJob, now); err != nil {
 		return CDCCheckpointSet{}, err
 	}
 
-	epochDir := s.epochDirPath(pairIndex, activeEpoch)
+	epochDir := s.epochDirPath(jobID, activeEpoch)
 	pruneExpiredCheckpointFiles(epochDir, nextGen, DefaultRetainedCheckpointGens)
 
 	return committed, nil
 }
 
 // LoadCDCCheckpoints loads and strictly validates the active consolidated CDC checkpoint
-// for pairIndex. It returns (zero, false, nil) when pairIndex has no committed checkpoint
-// yet, and fails closed on non-regular files, malformed JSON, or invariant violations.
-func (s *StateStore) LoadCDCCheckpoints(pairIndex int) (CDCCheckpointSet, bool, error) {
+// for jobID. It returns (zero, false, nil) when jobID is not yet registered or has no
+// committed checkpoint yet, and fails closed on non-regular files, malformed JSON, or
+// invariant violations.
+func (s *StateStore) LoadCDCCheckpoints(jobID string) (CDCCheckpointSet, bool, error) {
 	if s == nil {
 		return CDCCheckpointSet{}, false, ErrStoreClosed
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, false); err != nil {
+	if err := s.checkJobLocked(jobID, false); err != nil {
 		return CDCCheckpointSet{}, false, err
 	}
 
-	pair, ok := s.manifest.Pairs[PairKey(pairIndex)]
-	if !ok || pair.ActiveCheckpointGen == 0 {
+	job, ok := s.manifest.Jobs[jobID]
+	if !ok || job.ActiveCheckpointGen == 0 {
 		return CDCCheckpointSet{}, false, nil
 	}
 
-	path := s.checkpointFilePath(pairIndex, pair.ActiveEpoch, pair.ActiveCheckpointGen)
-	data, err := readRegularFile(path, fmt.Sprintf("CDC checkpoint %s (%q)", FormatGen(pair.ActiveCheckpointGen), filepath.Base(path)))
+	path := s.checkpointFilePath(jobID, job.ActiveEpoch, job.ActiveCheckpointGen)
+	data, err := readRegularFile(path, fmt.Sprintf("CDC checkpoint %s (%q)", FormatGen(job.ActiveCheckpointGen), filepath.Base(path)))
 	if err != nil {
 		return CDCCheckpointSet{}, false, err
 	}
 
 	var loaded CDCCheckpointSet
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		return CDCCheckpointSet{}, false, formatCheckpointParseError(path, pair.ActiveCheckpointGen, err)
+		return CDCCheckpointSet{}, false, formatCheckpointParseError(path, job.ActiveCheckpointGen, err)
 	}
 
-	validated, err := validateLoadedCheckpointSet(loaded, pair.ActiveCheckpointGen)
+	validated, err := validateLoadedCheckpointSet(loaded, job.ActiveCheckpointGen)
 	if err != nil {
 		return CDCCheckpointSet{}, false, err
 	}
 	return validated, true, nil
 }
 
-// HasValidResumeToken reports whether pairIndex has a readable, valid consolidated
+// HasValidResumeToken reports whether jobID has a readable, valid consolidated
 // checkpoint in its active epoch.
-func (s *StateStore) HasValidResumeToken(pairIndex int) (bool, error) {
-	_, ok, err := s.LoadCDCCheckpoints(pairIndex)
+func (s *StateStore) HasValidResumeToken(jobID string) (bool, error) {
+	_, ok, err := s.LoadCDCCheckpoints(jobID)
 	if err != nil {
 		return false, err
 	}
 	return ok, nil
 }
 
-// HasCDCAdvanced reports whether any partition in pairIndex's active consolidated
+// HasCDCAdvanced reports whether any partition in jobID's active consolidated
 // checkpoint has recorded post-initial CDC progress (source == "cdc_checkpoint"),
 // returning a sanitized reason string naming the first matching partition.
-func (s *StateStore) HasCDCAdvanced(pairIndex int) (bool, string, error) {
-	set, ok, err := s.LoadCDCCheckpoints(pairIndex)
+func (s *StateStore) HasCDCAdvanced(jobID string) (bool, string, error) {
+	set, ok, err := s.LoadCDCCheckpoints(jobID)
 	if err != nil || !ok {
 		return false, "", err
 	}
@@ -231,8 +238,8 @@ func (s *StateStore) HasCDCAdvanced(pairIndex int) (bool, string, error) {
 	return false, "", nil
 }
 
-func (s *StateStore) checkpointFilePath(pairIndex, epoch, gen int) string {
-	return filepath.Join(s.epochDirPath(pairIndex, epoch), formatCheckpointFileName(gen))
+func (s *StateStore) checkpointFilePath(jobID string, epoch, gen int) string {
+	return filepath.Join(s.epochDirPath(jobID, epoch), formatCheckpointFileName(gen))
 }
 
 func formatCheckpointFileName(gen int) string {
