@@ -358,6 +358,13 @@ func (id JobIdentity) CanonicalKey() string {
 	return string(encoded)
 }
 
+func cloneJobIdentity(src JobIdentity) JobIdentity {
+	dst := src
+	dst.SourceHosts = slices.Clone(src.SourceHosts)
+	dst.TargetHosts = slices.Clone(src.TargetHosts)
+	return dst
+}
+
 // CollectionScope defines a single collection mapping within Bucket 2 JobScope.
 type CollectionScope struct {
 	SourceCollection string `json:"sourceCollection"`
@@ -714,4 +721,101 @@ func (e *ScopeDriftError) Error() string {
 // Unwrap returns ErrScopeDrift for errors.Is matching.
 func (e *ScopeDriftError) Unwrap() error {
 	return ErrScopeDrift
+}
+
+func writeEpochConfigAtomic(path string, snap EpochConfigSnapshot) error {
+	normID, err := snap.Identity.Normalized()
+	if err != nil {
+		return fmt.Errorf("invalid epoch config identity: %w", err)
+	}
+	normScope, err := snap.Scope.Normalized()
+	if err != nil {
+		return fmt.Errorf("invalid epoch config scope: %w", err)
+	}
+	computedHash, err := normScope.Hash()
+	if err != nil {
+		return fmt.Errorf("compute epoch config scope hash: %w", err)
+	}
+	if snap.ScopeHash != "" && snap.ScopeHash != computedHash {
+		return errors.New("epoch config scopeHash does not match normalized scope")
+	}
+
+	if snap.CapturedAt.IsZero() {
+		snap.CapturedAt = time.Now().UTC().Round(0)
+	} else {
+		snap.CapturedAt = snap.CapturedAt.UTC().Round(0)
+	}
+	snap.Identity = normID
+	snap.Scope = normScope
+	snap.ScopeHash = computedHash
+
+	encoded, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal epoch config snapshot: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomic(path, encoded)
+}
+
+func loadEpochConfigSnapshot(path string) (EpochConfigSnapshot, bool, error) {
+	data, ok, err := readRegularFileOrNotExist(path, "epoch config file")
+	if err != nil || !ok {
+		return EpochConfigSnapshot{}, ok, err
+	}
+
+	var snap EpochConfigSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return EpochConfigSnapshot{}, true, errors.New("parse epoch config file: malformed JSON")
+	}
+
+	normID, err := snap.Identity.Normalized()
+	if err != nil {
+		return EpochConfigSnapshot{}, true, fmt.Errorf("invalid epoch config file: %w", err)
+	}
+	normScope, err := snap.Scope.Normalized()
+	if err != nil {
+		return EpochConfigSnapshot{}, true, fmt.Errorf("invalid epoch config file: %w", err)
+	}
+	if err := ValidateScopeHash(snap.ScopeHash); err != nil {
+		return EpochConfigSnapshot{}, true, fmt.Errorf("invalid epoch config file: %w", err)
+	}
+	computedHash, err := normScope.Hash()
+	if err != nil {
+		return EpochConfigSnapshot{}, true, fmt.Errorf("invalid epoch config file: %w", err)
+	}
+	if snap.ScopeHash != computedHash {
+		return EpochConfigSnapshot{}, true, errors.New("epoch config file scopeHash does not match stored scope")
+	}
+
+	snap.Identity = normID
+	snap.Scope = normScope
+	return snap, true, nil
+}
+
+func buildScopeDriftError(configPath, jobID string, epoch int, oldHash, newHash string, newScope JobScope) *ScopeDriftError {
+	driftErr := &ScopeDriftError{
+		JobID:   jobID,
+		Epoch:   epoch,
+		OldHash: oldHash,
+		NewHash: newHash,
+	}
+
+	loaded, ok, err := loadEpochConfigSnapshot(configPath)
+	if err != nil {
+		driftErr.ConfigErr = err
+		return driftErr
+	}
+	if !ok {
+		driftErr.ConfigErr = errors.New("epoch config file not found")
+		return driftErr
+	}
+
+	recomputedHash, hashErr := loaded.Scope.Hash()
+	if hashErr != nil || loaded.ScopeHash != oldHash || recomputedHash != oldHash {
+		driftErr.ConfigErr = errors.New("epoch config file scope hash does not match manifest scopeHash")
+		return driftErr
+	}
+
+	driftErr.Diffs = DiffJobScopes(loaded.Scope, newScope)
+	return driftErr
 }
