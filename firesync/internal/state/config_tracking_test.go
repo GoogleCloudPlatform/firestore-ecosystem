@@ -15,6 +15,10 @@
 package state
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -618,5 +622,140 @@ func TestValidateScopeHash_RejectsInvalidFormats(t *testing.T) {
 				t.Errorf("ValidateScopeHash(%q) error = nil, want non-nil error", tc.hash)
 			}
 		})
+	}
+}
+
+func TestEpochConfigSnapshot_PersistsWithoutCredentialsAndDetectsTamperOnDrift(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := openTestStore(t, stateDir)
+
+	const (
+		secretPass  = "super_secret_password"
+		secretToken = "secret_query_token"
+	)
+
+	identity, err := BuildJobIdentity(
+		"mongodb://admin:"+secretPass+"@src.example.com:27017/app?authMechanismProperties=TOKEN:"+secretToken,
+		"app",
+		DefaultReplicationMethod,
+		"mongodb+srv://dstuser:"+secretPass+"@dst.example.com/app?tls=true",
+		"app",
+	)
+	if err != nil {
+		t.Fatalf("BuildJobIdentity() error = %v", err)
+	}
+
+	oldScope := testJobScope()
+	oldHash, err := oldScope.Hash()
+	if err != nil {
+		t.Fatalf("oldScope.Hash() error = %v", err)
+	}
+
+	jobID, _, err := store.EnsureJobEpoch(identity, oldScope, testJobTuning())
+	if err != nil {
+		t.Fatalf("EnsureJobEpoch() error = %v", err)
+	}
+
+	configPath, err := store.EpochConfigPath(jobID, 1)
+	if err != nil {
+		t.Fatalf("EpochConfigPath() error = %v", err)
+	}
+	assertPOSIXPerm(t, configPath, FilePerm)
+	assertNoTempFiles(t, filepath.Dir(configPath))
+
+	rawJSON := string(mustReadFile(t, configPath))
+	for _, forbidden := range []string{secretPass, secretToken, "connectionString", "password"} {
+		if strings.Contains(rawJSON, forbidden) {
+			t.Errorf("config.json leaked forbidden string %q", forbidden)
+		}
+	}
+
+	loaded, ok, err := store.LoadEpochConfig(jobID, 1)
+	if err != nil || !ok {
+		t.Fatalf("LoadEpochConfig() = (%+v, %v, %v), want ok=true, err=nil", loaded, ok, err)
+	}
+	if loaded.ScopeHash != oldHash || !loaded.Identity.Equal(identity) {
+		t.Errorf("loaded snapshot mismatch: got hash=%q identity=%+v", loaded.ScopeHash, loaded.Identity)
+	}
+
+	// Happy-path drift error includes field-level diffs and wraps ErrScopeDrift.
+	newScope := oldScope
+	newScope.UpsertMode = true
+
+	err = store.VerifyJobScope(jobID, newScope)
+	var driftErr *ScopeDriftError
+	if !errors.As(err, &driftErr) || !errors.Is(err, ErrScopeDrift) {
+		t.Fatalf("VerifyJobScope(drifted) error = %v, want *ScopeDriftError wrapping ErrScopeDrift", err)
+	}
+	if driftErr.ConfigErr != nil {
+		t.Fatalf("driftErr.ConfigErr = %v, want nil", driftErr.ConfigErr)
+	}
+	if len(driftErr.Diffs) != 1 || driftErr.Diffs[0].Field != "upsertMode" {
+		t.Errorf("driftErr.Diffs = %+v, want single upsertMode diff", driftErr.Diffs)
+	}
+	if !strings.Contains(driftErr.Error(), "upsertMode: false -> true") {
+		t.Errorf("driftErr.Error() = %q, want field diff", driftErr.Error())
+	}
+
+	// Tampered config.json (scope mutated while scopeHash left stale) fails closed on both LoadEpochConfig and VerifyJobScope.
+	var tampered map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &tampered); err != nil {
+		t.Fatalf("json.Unmarshal(rawJSON) error = %v", err)
+	}
+	tamperedScope := tampered["scope"].(map[string]any)
+	tamperedScope["upsertMode"] = true
+	tamperedBytes, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatalf("json.Marshal(tampered) error = %v", err)
+	}
+	mustWriteFile(t, configPath, tamperedBytes, FilePerm)
+
+	if _, _, err := store.LoadEpochConfig(jobID, 1); err == nil {
+		t.Fatalf("LoadEpochConfig(tampered) error = nil, want non-nil error")
+	}
+
+	err = store.VerifyJobScope(jobID, newScope)
+	var tamperDrift *ScopeDriftError
+	if !errors.As(err, &tamperDrift) || !errors.Is(err, ErrScopeDrift) {
+		t.Fatalf("VerifyJobScope(tampered) error = %v, want *ScopeDriftError wrapping ErrScopeDrift", err)
+	}
+	if tamperDrift.ConfigErr == nil {
+		t.Fatalf("tamperDrift.ConfigErr = nil, want non-nil tamper error")
+	}
+
+	// Malformed JSON fails closed without echoing raw file contents on both LoadEpochConfig and VerifyJobScope.
+	const rawLeakSentinel = "RAW_JSON_SECRET_SENTINEL_XYZ"
+	mustWriteFile(t, configPath, []byte("{broken:"+rawLeakSentinel), FilePerm)
+
+	_, _, loadCorruptErr := store.LoadEpochConfig(jobID, 1)
+	assertNoSentinels(t, loadCorruptErr, rawLeakSentinel)
+
+	err = store.VerifyJobScope(jobID, newScope)
+	var corruptDrift *ScopeDriftError
+	if !errors.As(err, &corruptDrift) || !errors.Is(err, ErrScopeDrift) {
+		t.Fatalf("VerifyJobScope(corrupt) error = %v, want *ScopeDriftError wrapping ErrScopeDrift", err)
+	}
+	assertNoSentinels(t, corruptDrift.ConfigErr, rawLeakSentinel)
+	assertNoSentinels(t, corruptDrift, rawLeakSentinel)
+
+	// Symlinked config.json fails closed on both LoadEpochConfig and VerifyJobScope.
+	targetPath := filepath.Join(t.TempDir(), "real-config.json")
+	mustWriteFile(t, targetPath, []byte(rawJSON), FilePerm)
+	if err := os.Remove(configPath); err != nil {
+		t.Fatalf("os.Remove(%q) error = %v", configPath, err)
+	}
+	createTestSymlink(t, targetPath, configPath)
+
+	if _, _, err := store.LoadEpochConfig(jobID, 1); err == nil {
+		t.Fatalf("LoadEpochConfig(symlink) error = nil, want non-nil error")
+	}
+
+	err = store.VerifyJobScope(jobID, newScope)
+	var symlinkDrift *ScopeDriftError
+	if !errors.As(err, &symlinkDrift) || !errors.Is(err, ErrScopeDrift) {
+		t.Fatalf("VerifyJobScope(symlink) error = %v, want *ScopeDriftError wrapping ErrScopeDrift", err)
+	}
+	if symlinkDrift.ConfigErr == nil {
+		t.Fatalf("symlinkDrift.ConfigErr = nil, want non-nil error for symlink")
 	}
 }

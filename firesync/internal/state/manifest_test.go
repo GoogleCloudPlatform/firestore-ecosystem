@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,6 +373,17 @@ func TestEnsureJobEpoch_InitializesRoundTripBucket3IgnoreAndIdempotency(t *testi
 		}
 	}
 
+	loadedCfg, ok, err := store.LoadEpochConfig(jobID, 1)
+	if err != nil || !ok {
+		t.Fatalf("LoadEpochConfig(%q, 1) = (%+v, %v, %v), want ok=true, err=nil", jobID, loadedCfg, ok, err)
+	}
+	if loadedCfg.ScopeHash != job.ScopeHash {
+		t.Errorf("loadedCfg.ScopeHash = %q, want %q", loadedCfg.ScopeHash, job.ScopeHash)
+	}
+	if loadedCfg.InitialTuning.InitialMigrationWorkers != 8 {
+		t.Errorf("loadedCfg.InitialTuning.InitialMigrationWorkers = %d, want 8", loadedCfg.InitialTuning.InitialMigrationWorkers)
+	}
+
 	// Second call with changed Bucket 3 tuning (and non-canonical host order/casing) must return the
 	// same UUID without rewriting e0001/config.json or manifest.json.
 	tuning2 := testJobTuning()
@@ -526,7 +538,7 @@ func TestEnsureJobEpoch_ConcurrentIdenticalAndDistinctIdentities(t *testing.T) {
 	})
 }
 
-func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
+func TestScopeDrift_EnsureJobEpochAndVerifyJobScope(t *testing.T) {
 	t.Run("bucket2_drift_returns_field_diffs_without_mutating_disk", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "drift-state")
 		store := openTestStore(t, stateDir)
@@ -581,6 +593,22 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 		msg := driftErr.Error()
 		if !strings.Contains(msg, "upsertMode: false -> true") || !strings.Contains(msg, "incrementalStreamPartitions: 1 -> 4") {
 			t.Errorf("ScopeDriftError.Error() = %q, want field: old -> new entries", msg)
+		}
+
+		// VerifyJobScope returns matching *ScopeDriftError and succeeds on original scope.
+		if err := store.VerifyJobScope(jobID, scope1); err != nil {
+			t.Errorf("VerifyJobScope(matching scope) error = %v, want nil", err)
+		}
+		err = store.VerifyJobScope(jobID, scope2)
+		if !errors.Is(err, ErrScopeDrift) {
+			t.Fatalf("VerifyJobScope(drifted scope) error = %v, want ErrScopeDrift", err)
+		}
+		var verifyDrift *ScopeDriftError
+		if !errors.As(err, &verifyDrift) {
+			t.Fatalf("VerifyJobScope error = %T, want *ScopeDriftError", err)
+		}
+		if diff := cmp.Diff(wantDiffs, verifyDrift.Diffs); diff != "" {
+			t.Errorf("VerifyJobScope.Diffs mismatch (-want +got):\n%s", diff)
 		}
 
 		// Neither manifest.json nor e0001/config.json was modified.
@@ -692,6 +720,12 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 							return err
 						},
 					},
+					{
+						label: "VerifyJobScope",
+						fn: func() error {
+							return store.VerifyJobScope(jobID, scope2)
+						},
+					},
 				} {
 					err := check.fn()
 					if !errors.Is(err, ErrScopeDrift) {
@@ -712,6 +746,60 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestUnregisteredAndInvalidUUID_FailClosed(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := openTestStore(t, stateDir)
+	unregisteredID := testJobUUID(42)
+
+	if err := store.VerifyJobScope(unregisteredID, testJobScope()); !errors.Is(err, ErrJobNotFound) {
+		t.Errorf("VerifyJobScope(unregistered) error = %v, want ErrJobNotFound", err)
+	}
+	if err := store.RecordStep(unregisteredID, "backfill", StepRecord{State: StepPending}); !errors.Is(err, ErrJobNotFound) {
+		t.Errorf("RecordStep(unregistered) error = %v, want ErrJobNotFound", err)
+	}
+	if _, err := store.AdvanceEpoch(unregisteredID, testJobScope(), testJobTuning()); !errors.Is(err, ErrJobNotFound) {
+		t.Errorf("AdvanceEpoch(unregistered) error = %v, want ErrJobNotFound", err)
+	}
+	assertNotExist(t, stateDir)
+
+	invalidIDs := []struct {
+		name string
+		id   string
+	}{
+		{name: "empty", id: ""},
+		{name: "legacy_pair_key", id: "pair0"},
+		{name: "nil_uuid", id: "00000000-0000-0000-0000-000000000000"},
+		{name: "uppercase_hex", id: "00000000-0000-4000-8000-00000000000A"},
+		{name: "path_traversal", id: "../pair0"},
+	}
+	for _, tc := range invalidIDs {
+		t.Run("invalid_uuid_"+tc.name, func(t *testing.T) {
+			badID := tc.id
+			if err := store.VerifyJobScope(badID, testJobScope()); err == nil || errors.Is(err, ErrJobNotFound) {
+				t.Errorf("VerifyJobScope(%q) error = %v, want UUID validation error", badID, err)
+			}
+			if err := store.RecordStep(badID, "backfill", StepRecord{State: StepPending}); err == nil || errors.Is(err, ErrJobNotFound) {
+				t.Errorf("RecordStep(%q) error = %v, want UUID validation error", badID, err)
+			}
+			if _, err := store.AdvanceEpoch(badID, testJobScope(), testJobTuning()); err == nil || errors.Is(err, ErrJobNotFound) {
+				t.Errorf("AdvanceEpoch(%q) error = %v, want UUID validation error", badID, err)
+			}
+			if _, err := store.EpochDir(badID, 1); err == nil {
+				t.Errorf("EpochDir(%q, 1) error = nil, want error", badID)
+			}
+			if _, err := store.EpochConfigPath(badID, 1); err == nil {
+				t.Errorf("EpochConfigPath(%q, 1) error = nil, want error", badID)
+			}
+			if _, _, err := store.LoadEpochConfig(badID, 1); err == nil {
+				t.Errorf("LoadEpochConfig(%q, 1) error = nil, want error", badID)
+			}
+			if _, err := store.DLQPath(badID, DLQPhaseBackfill); err == nil {
+				t.Errorf("DLQPath(%q, backfill) error = nil, want error", badID)
+			}
+		})
+	}
 }
 
 func TestResolveJob_ZeroDiskIOAndValidation(t *testing.T) {
@@ -771,6 +859,167 @@ func TestResolveJob_ZeroDiskIOAndValidation(t *testing.T) {
 	})
 }
 
+func TestRecordStep_TimestampsAndValidation(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := openTestStore(t, stateDir)
+	jobID, _ := mustEnsureJobEpoch(t, store, 1)
+
+	if err := store.RecordStep(jobID, "backfill", StepRecord{State: StepInProgress}); err != nil {
+		t.Fatalf("RecordStep(in_progress) error = %v", err)
+	}
+	jm, ok := store.JobManifest(jobID)
+	if !ok {
+		t.Fatalf("JobManifest(%q) ok = false, want true", jobID)
+	}
+	if !jm.Steps["backfill"].CompletedAt.IsZero() {
+		t.Errorf("in_progress step CompletedAt = %v, want zero", jm.Steps["backfill"].CompletedAt)
+	}
+
+	// Non-UTC timestamp is normalized to UTC, and CompletedAt defaults to UpdatedAt on terminal states.
+	est := time.FixedZone("EST", -5*3600)
+	customTime := time.Date(2026, 6, 15, 10, 30, 0, 0, est)
+	err := store.RecordStep(jobID, "backfill", StepRecord{
+		State:       StepCompletedWithFailures,
+		UpdatedAt:   customTime,
+		FailedCount: 3,
+		Reason:      "3 documents failed validation",
+	})
+	if err != nil {
+		t.Fatalf("RecordStep(completed_with_failures) error = %v", err)
+	}
+
+	jm, _ = store.JobManifest(jobID)
+	gotStep := jm.Steps["backfill"]
+	wantTime := customTime.UTC().Round(0)
+	if !gotStep.UpdatedAt.Equal(wantTime) || gotStep.UpdatedAt.Location() != time.UTC {
+		t.Errorf("UpdatedAt = %v, want %v UTC", gotStep.UpdatedAt, wantTime)
+	}
+	if !gotStep.CompletedAt.Equal(wantTime) || gotStep.CompletedAt.Location() != time.UTC {
+		t.Errorf("CompletedAt = %v, want %v UTC", gotStep.CompletedAt, wantTime)
+	}
+	if gotStep.FailedCount != 3 || gotStep.Reason != "3 documents failed validation" {
+		t.Errorf("step metadata = (%d, %q), want (3, %q)", gotStep.FailedCount, gotStep.Reason, "3 documents failed validation")
+	}
+
+	// Invalid arguments fail closed without mutating manifest.
+	beforeInvalid := store.Manifest()
+	invalidCalls := []struct {
+		name     string
+		jobID    string
+		stepName string
+		rec      StepRecord
+	}{
+		{name: "invalid_uuid", jobID: "pair1", stepName: "backfill", rec: StepRecord{State: StepPending}},
+		{name: "unregistered_uuid", jobID: testJobUUID(99), stepName: "backfill", rec: StepRecord{State: StepPending}},
+		{name: "blank_step", jobID: jobID, stepName: "  \t ", rec: StepRecord{State: StepPending}},
+		{name: "invalid_state", jobID: jobID, stepName: "cdc", rec: StepRecord{State: StepState("bogus")}},
+		{name: "negative_failed_count", jobID: jobID, stepName: "cdc", rec: StepRecord{State: StepCompletedWithFailures, FailedCount: -2}},
+	}
+	for _, tc := range invalidCalls {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.RecordStep(tc.jobID, tc.stepName, tc.rec); err == nil {
+				t.Errorf("RecordStep(%q, %q, %+v) error = nil, want error", tc.jobID, tc.stepName, tc.rec)
+			}
+		})
+	}
+	if diff := cmp.Diff(beforeInvalid, store.Manifest()); diff != "" {
+		t.Errorf("invalid RecordStep calls mutated manifest (-want +got):\n%s", diff)
+	}
+}
+
+func TestAdvanceEpoch_ArchivesConfigPreservesHistoryAndSkipsCrashOrphans(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	store := openTestStore(t, stateDir)
+
+	jobID, initial := mustEnsureJobEpoch(t, store, 0)
+	if err := store.RecordStep(jobID, "backfill", StepRecord{State: StepCompleted}); err != nil {
+		t.Fatalf("RecordStep error = %v", err)
+	}
+
+	e1ConfigPath, err := store.EpochConfigPath(jobID, 1)
+	if err != nil {
+		t.Fatalf("EpochConfigPath(1) error = %v", err)
+	}
+	e1ConfigBefore := mustReadFile(t, e1ConfigPath)
+
+	e1Sentinel := filepath.Join(stateDir, "jobs", jobID, "epochs", "e0001", "dlq-backfill-g0001.jsonl")
+	sentinelPayload := []byte(`{"id":"doc1"}` + "\n")
+	mustWriteFile(t, e1Sentinel, sentinelPayload, FilePerm)
+
+	// Simulate crash-orphan epoch dirs and ignored non-epoch entries in epochs/.
+	epochsRoot := filepath.Join(stateDir, "jobs", jobID, "epochs")
+	for _, orphanDir := range []string{"e0002", "e0004", "tmp", "e0000", "e2", "e0003.bak"} {
+		mustMkdirAll(t, filepath.Join(epochsRoot, orphanDir), DirPerm)
+	}
+	// Regular file named e0009 must be ignored when computing maxOnDiskEpochDir.
+	mustWriteFile(t, filepath.Join(epochsRoot, "e0009"), []byte("not-a-dir"), FilePerm)
+
+	newScope := testJobScope()
+	newScope.UpsertMode = true
+	wantNewHash, err := newScope.Hash()
+	if err != nil {
+		t.Fatalf("newScope.Hash() error = %v", err)
+	}
+	newTuning := testJobTuning()
+	newTuning.InitialMigrationWorkers = 16
+
+	advanced, err := store.AdvanceEpoch(jobID, newScope, newTuning)
+	if err != nil {
+		t.Fatalf("AdvanceEpoch error = %v", err)
+	}
+	if advanced.ActiveEpoch != 5 {
+		t.Errorf("ActiveEpoch = %d, want 5 (max(1, 4) + 1)", advanced.ActiveEpoch)
+	}
+	if advanced.EpochResetCount != 1 {
+		t.Errorf("EpochResetCount = %d, want 1", advanced.EpochResetCount)
+	}
+	if advanced.ScopeHash != wantNewHash {
+		t.Errorf("ScopeHash = %q, want %q", advanced.ScopeHash, wantNewHash)
+	}
+	if diff := cmp.Diff(initial.Identity, advanced.Identity); diff != "" {
+		t.Errorf("Identity changed across AdvanceEpoch (-want +got):\n%s", diff)
+	}
+	if len(advanced.Steps) != 0 {
+		t.Errorf("Steps after AdvanceEpoch = %#v, want empty", advanced.Steps)
+	}
+	if advanced.ActiveCheckpointGen != 0 || advanced.ActiveBackfillPlanGen != 0 ||
+		advanced.ActiveBackfillProgressGen != 1 || advanced.ActiveBackfillDLQGen != 1 || advanced.ActiveCDCDLQGen != 1 {
+		t.Errorf("unexpected generation counters after AdvanceEpoch: %+v", advanced)
+	}
+
+	e5Dir := filepath.Join(epochsRoot, "e0005")
+	if info, err := os.Stat(e5Dir); err != nil || !info.IsDir() {
+		t.Fatalf("expected epoch dir %q to exist: err=%v", e5Dir, err)
+	}
+
+	// Prior e0001/config.json and sentinel are untouched.
+	if got := mustReadFile(t, e1ConfigPath); string(got) != string(e1ConfigBefore) {
+		t.Errorf("e0001/config.json altered by AdvanceEpoch")
+	}
+	if got := mustReadFile(t, e1Sentinel); string(got) != string(sentinelPayload) {
+		t.Errorf("prior epoch artifact altered: content=%q, want %q", got, sentinelPayload)
+	}
+
+	// New e0005/config.json records preserved Identity, updated Scope/ScopeHash, and new InitialTuning.
+	e5Cfg, ok, err := store.LoadEpochConfig(jobID, 5)
+	if err != nil || !ok {
+		t.Fatalf("LoadEpochConfig(%q, 5) = (%+v, %v, %v), want ok=true, err=nil", jobID, e5Cfg, ok, err)
+	}
+	if diff := cmp.Diff(initial.Identity, e5Cfg.Identity); diff != "" {
+		t.Errorf("e0005/config.json Identity mismatch (-want +got):\n%s", diff)
+	}
+	if e5Cfg.ScopeHash != wantNewHash || !e5Cfg.Scope.UpsertMode || e5Cfg.InitialTuning.InitialMigrationWorkers != 16 {
+		t.Errorf("e0005/config.json unexpected contents: %+v", e5Cfg)
+	}
+	assertPOSIXPerm(t, filepath.Join(e5Dir, EpochConfigFileName), FilePerm)
+
+	for _, preserved := range []string{"e0002", "e0004", "e0009"} {
+		if _, err := os.Stat(filepath.Join(epochsRoot, preserved)); err != nil {
+			t.Errorf("expected %q to remain untouched: err=%v", preserved, err)
+		}
+	}
+}
+
 func TestEpochDirConfigPathAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	store := openTestStore(t, stateDir)
@@ -791,6 +1040,10 @@ func TestEpochDirConfigPathAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 	}
 	if wantCfgPath := filepath.Join(wantEpochDir, EpochConfigFileName); gotCfgPath != wantCfgPath {
 		t.Errorf("EpochConfigPath = %q, want %q", gotCfgPath, wantCfgPath)
+	}
+
+	if _, ok, err := store.LoadEpochConfig(unregisteredID, 1); err != nil || ok {
+		t.Errorf("LoadEpochConfig(missing) = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 
 	// Uninitialized job defaults to epoch 1, gen 1 without writing to disk.
@@ -814,7 +1067,19 @@ func TestEpochDirConfigPathAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 
 	assertNotExist(t, stateDir)
 
+	// Initializing epoch 1 then advancing epoch updates DLQPath to e0002.
 	jobID, _ := mustEnsureJobEpoch(t, store, 0)
+	if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err != nil {
+		t.Fatalf("AdvanceEpoch error = %v", err)
+	}
+	gotEpoch2DLQ, err := store.DLQPath(jobID, DLQPhaseBackfill)
+	if err != nil {
+		t.Fatalf("DLQPath(backfill) after AdvanceEpoch error = %v", err)
+	}
+	wantEpoch2DLQ := filepath.Join(stateDir, "jobs", jobID, "epochs", "e0002", "dlq-backfill-g0001.jsonl")
+	if gotEpoch2DLQ != wantEpoch2DLQ {
+		t.Errorf("DLQPath(backfill) after AdvanceEpoch = %q, want %q", gotEpoch2DLQ, wantEpoch2DLQ)
+	}
 
 	// Invalid arguments fail closed.
 	if _, err := store.EpochDir("bad-id", 1); err == nil {
@@ -825,6 +1090,9 @@ func TestEpochDirConfigPathAndDLQPath_ValidAndInvalidCases(t *testing.T) {
 	}
 	if _, err := store.EpochConfigPath(jobID, 0); err == nil {
 		t.Errorf("EpochConfigPath(jobID, 0) error = nil, want error")
+	}
+	if _, _, err := store.LoadEpochConfig(jobID, 0); err == nil {
+		t.Errorf("LoadEpochConfig(jobID, 0) error = nil, want error")
 	}
 	if _, err := store.DLQPath("bad-id", DLQPhaseBackfill); err == nil {
 		t.Errorf("DLQPath(bad-id, backfill) error = nil, want error")
@@ -846,9 +1114,21 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 		if _, _, err := store.EnsureJobEpoch(testJobIdentity(0), testJobScope(), testJobTuning()); !errors.Is(err, ErrReadOnly) {
 			t.Errorf("EnsureJobEpoch error = %v, want ErrReadOnly", err)
 		}
+		if err := store.RecordStep(validID, "backfill", StepRecord{State: StepPending}); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("RecordStep error = %v, want ErrReadOnly", err)
+		}
+		if _, err := store.AdvanceEpoch(validID, testJobScope(), testJobTuning()); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("AdvanceEpoch error = %v, want ErrReadOnly", err)
+		}
 		// Read-only guard takes precedence over invalid arguments.
 		if _, _, err := store.EnsureJobEpoch(JobIdentity{}, JobScope{}, JobTuningSnapshot{}); !errors.Is(err, ErrReadOnly) {
 			t.Errorf("EnsureJobEpoch(invalid) on read-only store error = %v, want ErrReadOnly", err)
+		}
+		if err := store.RecordStep("bad", "", StepRecord{}); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("RecordStep(bad, ...) on read-only store error = %v, want ErrReadOnly", err)
+		}
+		if _, err := store.AdvanceEpoch("bad", JobScope{}, JobTuningSnapshot{}); !errors.Is(err, ErrReadOnly) {
+			t.Errorf("AdvanceEpoch(bad) on read-only store error = %v, want ErrReadOnly", err)
 		}
 		assertNotExist(t, stateDir)
 	})
@@ -870,14 +1150,26 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 			if _, _, _, err := store.ResolveJob(testJobIdentity(0)); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("ResolveJob (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
+			if err := store.VerifyJobScope(validID, testJobScope()); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("VerifyJobScope (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
 			if _, _, err := store.EnsureJobEpoch(testJobIdentity(0), testJobScope(), testJobTuning()); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("EnsureJobEpoch (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
+			if err := store.RecordStep(validID, "backfill", StepRecord{State: StepPending}); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("RecordStep (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
+			if _, err := store.AdvanceEpoch(validID, testJobScope(), testJobTuning()); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("AdvanceEpoch (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
 			if _, err := store.EpochDir(validID, 1); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("EpochDir (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
 			if _, err := store.EpochConfigPath(validID, 1); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("EpochConfigPath (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
+			if _, _, err := store.LoadEpochConfig(validID, 1); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("LoadEpochConfig (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
 			if _, err := store.DLQPath(validID, DLQPhaseBackfill); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("DLQPath (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
@@ -886,8 +1178,17 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 			if _, _, _, err := store.ResolveJob(JobIdentity{}); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("ResolveJob(invalid) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
+			if err := store.VerifyJobScope("bad", JobScope{}); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("VerifyJobScope(bad) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
 			if _, _, err := store.EnsureJobEpoch(JobIdentity{}, JobScope{}, JobTuningSnapshot{}); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("EnsureJobEpoch(invalid) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
+			if err := store.RecordStep("bad", "", StepRecord{}); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("RecordStep(bad, ...) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
+			}
+			if _, err := store.AdvanceEpoch("bad", JobScope{}, JobTuningSnapshot{}); !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("AdvanceEpoch(bad) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
 			}
 			if _, err := store.EpochDir("bad", 0); !errors.Is(err, ErrStoreClosed) {
 				t.Errorf("EpochDir(bad, 0) (readOnly=%v) error = %v, want ErrStoreClosed", readOnly, err)
@@ -918,14 +1219,26 @@ func TestGuards_ReadOnlyClosedAndNilSafety(t *testing.T) {
 		if _, _, _, err := nilStore.ResolveJob(testJobIdentity(0)); !errors.Is(err, ErrStoreClosed) {
 			t.Errorf("nilStore.ResolveJob error = %v, want ErrStoreClosed", err)
 		}
+		if err := nilStore.VerifyJobScope(validID, testJobScope()); !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("nilStore.VerifyJobScope error = %v, want ErrStoreClosed", err)
+		}
 		if _, _, err := nilStore.EnsureJobEpoch(testJobIdentity(0), testJobScope(), testJobTuning()); !errors.Is(err, ErrStoreClosed) {
 			t.Errorf("nilStore.EnsureJobEpoch error = %v, want ErrStoreClosed", err)
+		}
+		if err := nilStore.RecordStep(validID, "backfill", StepRecord{State: StepPending}); !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("nilStore.RecordStep error = %v, want ErrStoreClosed", err)
+		}
+		if _, err := nilStore.AdvanceEpoch(validID, testJobScope(), testJobTuning()); !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("nilStore.AdvanceEpoch error = %v, want ErrStoreClosed", err)
 		}
 		if _, err := nilStore.EpochDir(validID, 1); !errors.Is(err, ErrStoreClosed) {
 			t.Errorf("nilStore.EpochDir error = %v, want ErrStoreClosed", err)
 		}
 		if _, err := nilStore.EpochConfigPath(validID, 1); !errors.Is(err, ErrStoreClosed) {
 			t.Errorf("nilStore.EpochConfigPath error = %v, want ErrStoreClosed", err)
+		}
+		if _, _, err := nilStore.LoadEpochConfig(validID, 1); !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("nilStore.LoadEpochConfig error = %v, want ErrStoreClosed", err)
 		}
 		if _, err := nilStore.DLQPath(validID, DLQPhaseBackfill); !errors.Is(err, ErrStoreClosed) {
 			t.Errorf("nilStore.DLQPath error = %v, want ErrStoreClosed", err)
@@ -948,6 +1261,202 @@ func TestPersistRollback_ManifestBlockedByDirectory(t *testing.T) {
 		}
 		assertNoTempFiles(t, stateDir)
 	})
+
+	t.Run("record_step_rollback", func(t *testing.T) {
+		stateDir := t.TempDir()
+		store := openTestStore(t, stateDir)
+
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		before := store.Manifest()
+
+		manifestPath := filepath.Join(stateDir, ManifestFileName)
+		if err := os.Remove(manifestPath); err != nil {
+			t.Fatalf("os.Remove(manifest.json) error = %v", err)
+		}
+		mustMkdirAll(t, manifestPath, DirPerm)
+
+		if err := store.RecordStep(jobID, "backfill", StepRecord{State: StepInProgress}); err == nil {
+			t.Fatalf("RecordStep error = nil, want error when manifest.json is blocked by directory")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() diverged after RecordStep failure (-want +got):\n%s", diff)
+		}
+		assertNoTempFiles(t, stateDir)
+	})
+
+	t.Run("advance_epoch_rollback", func(t *testing.T) {
+		stateDir := t.TempDir()
+		store := openTestStore(t, stateDir)
+
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		if err := store.RecordStep(jobID, "backfill", StepRecord{State: StepCompleted}); err != nil {
+			t.Fatalf("RecordStep error = %v", err)
+		}
+		before := store.Manifest()
+
+		manifestPath := filepath.Join(stateDir, ManifestFileName)
+		if err := os.Remove(manifestPath); err != nil {
+			t.Fatalf("os.Remove(manifest.json) error = %v", err)
+		}
+		mustMkdirAll(t, manifestPath, DirPerm)
+
+		if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err == nil {
+			t.Fatalf("AdvanceEpoch error = nil, want error when manifest.json is blocked by directory")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() diverged after AdvanceEpoch failure (-want +got):\n%s", diff)
+		}
+		assertNoTempFiles(t, stateDir)
+	})
+}
+
+func TestDeepCopyIsolation(t *testing.T) {
+	stateDir := t.TempDir()
+	store := openTestStore(t, stateDir)
+
+	jobID, _ := mustEnsureJobEpoch(t, store, 0)
+	if err := store.RecordStep(jobID, "backfill", StepRecord{State: StepCompleted}); err != nil {
+		t.Fatalf("RecordStep error = %v", err)
+	}
+
+	m := store.Manifest()
+	m.SchemaVersion = 99
+	j0 := m.Jobs[jobID]
+	j0.ActiveEpoch = 99
+	j0.Identity.SourceHosts[0] = "tampered-manifest-src:27017"
+	j0.Identity.TargetHosts[0] = "tampered-manifest-dst:27017"
+	j0.Steps["injected"] = StepRecord{State: StepPending}
+	m.Jobs[jobID] = j0
+	m.Jobs[testJobUUID(99)] = JobManifest{ActiveEpoch: 5}
+
+	jm, ok := store.JobManifest(jobID)
+	if !ok {
+		t.Fatalf("JobManifest(%q) ok = false, want true", jobID)
+	}
+	jm.ActiveEpoch = 77
+	jm.Identity.SourceHosts[0] = "tampered-job-src:27017"
+	jm.Identity.TargetHosts[0] = "tampered-job-dst:27017"
+	jm.Steps["backfill"] = StepRecord{State: StepPending}
+	jm.Steps["tampered"] = StepRecord{State: StepSkipped}
+
+	gotManifest := store.Manifest()
+	if gotManifest.SchemaVersion != ManifestSchemaVersion {
+		t.Errorf("SchemaVersion = %d, want %d", gotManifest.SchemaVersion, ManifestSchemaVersion)
+	}
+	if _, exists := gotManifest.Jobs[testJobUUID(99)]; exists {
+		t.Errorf("external map mutation leaked extra job into store")
+	}
+	gotJob := gotManifest.Jobs[jobID]
+	if gotJob.ActiveEpoch != 1 {
+		t.Errorf("ActiveEpoch = %d, want 1", gotJob.ActiveEpoch)
+	}
+	if diff := cmp.Diff(testJobIdentity(0), gotJob.Identity); diff != "" {
+		t.Errorf("external host slice mutation leaked into store (-want +got):\n%s", diff)
+	}
+	if gotJob.Steps["backfill"].State != StepCompleted {
+		t.Errorf("step backfill state = %q, want %q", gotJob.Steps["backfill"].State, StepCompleted)
+	}
+	if _, exists := gotJob.Steps["injected"]; exists {
+		t.Errorf("external Steps mutation leaked injected step into store")
+	}
+	if _, exists := gotJob.Steps["tampered"]; exists {
+		t.Errorf("external JobManifest mutation leaked tampered step into store")
+	}
+}
+
+func TestStateStore_ConcurrentAccess(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "concurrent-state")
+	store := openTestStore(t, stateDir)
+
+	const jobCount = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, jobCount*6)
+	jobIDs := make([]string, jobCount)
+
+	for j := range jobCount {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			id, _, err := store.EnsureJobEpoch(testJobIdentity(idx), testJobScope(), testJobTuning())
+			if err != nil {
+				errs <- err
+				return
+			}
+			jobIDs[idx] = id
+			if err := store.RecordStep(id, "backfill", StepRecord{State: StepInProgress}); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := store.AdvanceEpoch(id, testJobScope(), testJobTuning()); err != nil {
+				errs <- err
+				return
+			}
+			if err := store.RecordStep(id, "cdc", StepRecord{State: StepCompleted}); err != nil {
+				errs <- err
+				return
+			}
+		}(j)
+
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			identity := testJobIdentity(idx)
+			for range 10 {
+				_ = store.Manifest()
+				if id, _, found, err := store.ResolveJob(identity); err != nil {
+					errs <- err
+					return
+				} else if found {
+					_, _ = store.JobManifest(id)
+					if _, err := store.EpochDir(id, 1); err != nil {
+						errs <- err
+						return
+					}
+					if _, err := store.DLQPath(id, DLQPhaseCDC); err != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+		}(j)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Errorf("concurrent store operation error = %v", err)
+		}
+	}
+
+	finalManifest := store.Manifest()
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	reopened := openTestStore(t, stateDir, WithReadOnly(true))
+	if diff := cmp.Diff(finalManifest, reopened.Manifest()); diff != "" {
+		t.Errorf("persisted manifest mismatch after concurrent writes (-memory +disk):\n%s", diff)
+	}
+	for j := range jobCount {
+		jm, ok := reopened.JobManifest(jobIDs[j])
+		if !ok {
+			t.Errorf("job %d (%q) missing from reopened manifest", j, jobIDs[j])
+			continue
+		}
+		if jm.ActiveEpoch < 2 {
+			t.Errorf("job %d ActiveEpoch = %d, want >= 2", j, jm.ActiveEpoch)
+		}
+		if jm.Steps["cdc"].State != StepCompleted {
+			t.Errorf("job %d cdc step = %+v, want completed", j, jm.Steps["cdc"])
+		}
+	}
+	assertNoTempFiles(t, stateDir)
 }
 
 func TestDLQPath_UsesManifestActiveEpochAndDistinctGenerations(t *testing.T) {
@@ -1071,6 +1580,24 @@ func TestDirHierarchyTightening_POSIX(t *testing.T) {
 				return jobID
 			},
 		},
+		{
+			name:      "advance_epoch",
+			wantEpoch: 2,
+			setup: func(t *testing.T, parent, stateDir string) (*StateStore, string) {
+				mustMkdirAll(t, parent, 0o755)
+				store := openTestStore(t, stateDir)
+				jobID, _ := mustEnsureJobEpoch(t, store, 0)
+				dirs := epochHierarchyDirs(stateDir, jobID, 1)
+				mustChmod(t, 0o755, append([]string{parent}, dirs[:len(dirs)-1]...)...)
+				return store, jobID
+			},
+			act: func(t *testing.T, store *StateStore, jobID string) string {
+				if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err != nil {
+					t.Fatalf("AdvanceEpoch error = %v", err)
+				}
+				return jobID
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1171,6 +1698,104 @@ func TestOpen_SymlinkHandling(t *testing.T) {
 		jm, ok := reopened.JobManifest(jobID)
 		if !ok || jm.ActiveEpoch != 1 {
 			t.Errorf("reopened JobManifest(%q) = (%+v, %v), want ActiveEpoch=1, ok=true", jobID, jm, ok)
+		}
+	})
+}
+
+func TestAdvanceEpoch_EdgeCases(t *testing.T) {
+	t.Run("consecutive_advances_increment_reset_count", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+		store := openTestStore(t, stateDir)
+
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+
+		first, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning())
+		if err != nil {
+			t.Fatalf("first AdvanceEpoch error = %v", err)
+		}
+		if first.ActiveEpoch != 2 || first.EpochResetCount != 1 {
+			t.Errorf("first AdvanceEpoch = (epoch=%d, resets=%d), want (2, 1)", first.ActiveEpoch, first.EpochResetCount)
+		}
+
+		second, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning())
+		if err != nil {
+			t.Fatalf("second AdvanceEpoch error = %v", err)
+		}
+		if second.ActiveEpoch != 3 || second.EpochResetCount != 2 {
+			t.Errorf("second AdvanceEpoch = (epoch=%d, resets=%d), want (3, 2)", second.ActiveEpoch, second.EpochResetCount)
+		}
+	})
+
+	t.Run("invalid_scope_fails_closed_without_mutation", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+		store := openTestStore(t, stateDir)
+
+		jobID, _ := mustEnsureJobEpoch(t, store, 0)
+		before := store.Manifest()
+
+		badScope := testJobScope()
+		badScope.FullDocumentMode = "bogus"
+		if _, err := store.AdvanceEpoch(jobID, badScope, testJobTuning()); err == nil {
+			t.Fatalf("AdvanceEpoch(badScope) error = nil, want error")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() mutated after AdvanceEpoch(badScope) (-want +got):\n%s", diff)
+		}
+		assertNotExist(t, filepath.Join(stateDir, "jobs", jobID, "epochs", "e0002"))
+	})
+
+	t.Run("epochs_path_is_regular_file_fails_closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		jobID := testJobUUID(0)
+		seedJobManifest(t, stateDir, jobID, testJobIdentity(0), testJobScope(), nil)
+		store := openTestStore(t, stateDir)
+
+		jobDir := filepath.Join(stateDir, "jobs", jobID)
+		mustMkdirAll(t, jobDir, DirPerm)
+		mustWriteFile(t, filepath.Join(jobDir, "epochs"), []byte("not-a-dir"), FilePerm)
+
+		before := store.Manifest()
+		if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err == nil {
+			t.Fatalf("AdvanceEpoch error = nil, want error when epochs path is a regular file")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() mutated after AdvanceEpoch error (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("max_int_epoch_overflow_fails_closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		jobID := testJobUUID(0)
+		seedJobManifest(t, stateDir, jobID, testJobIdentity(0), testJobScope(), func(jm *JobManifest) {
+			jm.ActiveEpoch = math.MaxInt
+		})
+
+		store := openTestStore(t, stateDir)
+
+		before := store.Manifest()
+		if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err == nil {
+			t.Fatalf("AdvanceEpoch at math.MaxInt error = nil, want overflow error")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() mutated on epoch overflow (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("max_int_reset_count_overflow_fails_closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		jobID := testJobUUID(0)
+		seedJobManifest(t, stateDir, jobID, testJobIdentity(0), testJobScope(), func(jm *JobManifest) {
+			jm.EpochResetCount = math.MaxInt
+		})
+
+		store := openTestStore(t, stateDir)
+
+		before := store.Manifest()
+		if _, err := store.AdvanceEpoch(jobID, testJobScope(), testJobTuning()); err == nil {
+			t.Fatalf("AdvanceEpoch with math.MaxInt epochResetCount error = nil, want overflow error")
+		}
+		if diff := cmp.Diff(before, store.Manifest()); diff != "" {
+			t.Errorf("Manifest() mutated on reset count overflow (-want +got):\n%s", diff)
 		}
 	})
 }
