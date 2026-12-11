@@ -170,15 +170,22 @@ func WithReadOnly(readOnly bool) Option {
 }
 
 // StateStore manages epoch-scoped migration state under a FireSync state directory.
-// All methods are safe for concurrent use across goroutines via an internal sync.RWMutex.
+// All methods are safe for concurrent use across goroutines. When acquiring both a
+// per-job backfill progress writer mutex and StateStore.mu, callers must always
+// lock jobProgressWriter.mu before StateStore.mu (never the reverse) to keep lock
+// acquisition strictly acyclic. Close intentionally keeps progressWriters entries
+// populated after setting closed so concurrent Close callers also acquire each
+// jobProgressWriter.mu in lexicographical jobID order and wait until every journal
+// handle is closed before returning.
 // Cross-process exclusion is not handled by StateStore; callers must acquire a DirLock
 // on the state directory when coordinating multiple FireSync processes.
 type StateStore struct {
-	mu       sync.RWMutex
-	stateDir string
-	readOnly bool
-	closed   bool
-	manifest Manifest
+	mu              sync.RWMutex
+	stateDir        string
+	readOnly        bool
+	closed          bool
+	manifest        Manifest
+	progressWriters map[string]*jobProgressWriter
 }
 
 // FormatEpoch formats a 1-based epoch number into its zero-padded directory name (e.g., "e0001").
@@ -236,21 +243,72 @@ func Open(stateDir string, opts ...Option) (*StateStore, error) {
 	}
 
 	return &StateStore{
-		stateDir: cleanDir,
-		readOnly: cfg.readOnly,
-		manifest: manifest,
+		stateDir:        cleanDir,
+		readOnly:        cfg.readOnly,
+		manifest:        manifest,
+		progressWriters: make(map[string]*jobProgressWriter),
 	}, nil
 }
 
-// Close marks the StateStore as closed. It is nil-safe, thread-safe, and idempotent.
+// Close marks the StateStore as closed and closes any open backfill progress journal
+// handles. It is nil-safe, thread-safe, and idempotent.
 func (s *StateStore) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	return nil
+	jobIDs := slices.Sorted(maps.Keys(s.progressWriters))
+	writers := make([]*jobProgressWriter, 0, len(jobIDs))
+	for _, jobID := range jobIDs {
+		writers = append(writers, s.progressWriters[jobID])
+	}
+	s.mu.Unlock()
+
+	var closeErr error
+	for _, pw := range writers {
+		pw.mu.Lock()
+		pw.closed = true
+		closeErr = errors.Join(closeErr, pw.closeLocked())
+		pw.mu.Unlock()
+	}
+	return closeErr
+}
+
+// lookupProgressWriter returns the existing backfill progress writer for jobID without
+// allocating a map entry. It returns (nil, nil) if no writer exists yet.
+func (s *StateStore) lookupProgressWriter(jobID string, requireWritable bool) (*jobProgressWriter, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if err := s.checkJobLocked(jobID, requireWritable); err != nil {
+		return nil, err
+	}
+	return s.progressWriters[jobID], nil
+}
+
+// getOrCreateProgressWriter returns the per-job backfill progress writer for a registered
+// jobID, creating one if absent. It fails closed with ErrJobNotFound if jobID is not
+// registered in the manifest so invalid or unregistered calls never grow progressWriters.
+func (s *StateStore) getOrCreateProgressWriter(jobID string) (*jobProgressWriter, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkJobLocked(jobID, true); err != nil {
+		return nil, err
+	}
+	if _, ok := s.manifest.Jobs[jobID]; !ok {
+		return nil, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+	if s.progressWriters == nil {
+		s.progressWriters = make(map[string]*jobProgressWriter)
+	}
+	pw, ok := s.progressWriters[jobID]
+	if !ok {
+		pw = &jobProgressWriter{}
+		s.progressWriters[jobID] = pw
+	}
+	return pw, nil
 }
 
 // StateDir returns the cleaned root directory path of the store, or "" if s is nil.
@@ -382,14 +440,14 @@ func (s *StateStore) EnsureJobEpoch(identity JobIdentity, scope JobScope, tuning
 		return "", JobManifest{}, ErrStoreClosed
 	}
 
-	jobID, manifest, drift, err := s.ensureJobEpochLocked(identity, scope, tuning)
+	jobID, manifest, drift, err := s.ensureJobEpochWithLock(identity, scope, tuning)
 	if drift != nil {
 		return "", JobManifest{}, buildScopeDriftError(drift.configPath, drift.jobID, drift.epoch, drift.oldHash, drift.newHash, drift.newScope)
 	}
 	return jobID, manifest, err
 }
 
-func (s *StateStore) ensureJobEpochLocked(identity JobIdentity, scope JobScope, tuning JobTuningSnapshot) (string, JobManifest, *scopeDriftLookup, error) {
+func (s *StateStore) ensureJobEpochWithLock(identity JobIdentity, scope JobScope, tuning JobTuningSnapshot) (string, JobManifest, *scopeDriftLookup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -522,12 +580,15 @@ func (s *StateStore) AdvanceEpoch(jobID string, scope JobScope, tuning JobTuning
 	if s == nil {
 		return JobManifest{}, ErrStoreClosed
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
+	// Validate store state, jobID, and scope BEFORE acquiring or closing pw so
+	// rejected AdvanceEpoch calls never close an active progress journal handle.
+	s.mu.RLock()
 	if err := s.checkJobLocked(jobID, true); err != nil {
+		s.mu.RUnlock()
 		return JobManifest{}, err
 	}
+	s.mu.RUnlock()
 
 	normScope, err := scope.Normalized()
 	if err != nil {
@@ -536,6 +597,27 @@ func (s *StateStore) AdvanceEpoch(jobID string, scope JobScope, tuning JobTuning
 	scopeHash, err := normScope.Hash()
 	if err != nil {
 		return JobManifest{}, err
+	}
+
+	pw, err := s.getOrCreateProgressWriter(jobID)
+	if err != nil {
+		return JobManifest{}, err
+	}
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	if pw.closed {
+		return JobManifest{}, ErrStoreClosed
+	}
+	closeErr := pw.closeLocked()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkJobLocked(jobID, true); err != nil {
+		return JobManifest{}, err
+	}
+	if closeErr != nil {
+		return JobManifest{}, closeErr
 	}
 
 	existing, ok := s.manifest.Jobs[jobID]
