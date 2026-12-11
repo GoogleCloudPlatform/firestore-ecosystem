@@ -374,8 +374,8 @@ type scopeDriftLookup struct {
 
 // EnsureJobEpoch ensures a job matching identity is initialized in the manifest with a persisted
 // RFC 9562 UUID v4, its active epoch directory exists with owner-only permissions, and its
-// immutable e<NNNN>/config.json is written once. If the identity already exists and its Bucket 2
-// scope matches, EnsureJobEpoch ensures the epoch directory exists without rewriting config.json
+// immutable e<NNNN>/config-snapshot.json is written once. If the identity already exists and its Bucket 2
+// scope matches, EnsureJobEpoch ensures the epoch directory exists without rewriting config-snapshot.json
 // or manifest.json. If the Bucket 2 scope differs, it fails closed with *ScopeDriftError.
 func (s *StateStore) EnsureJobEpoch(identity JobIdentity, scope JobScope, tuning JobTuningSnapshot) (jobID string, manifest JobManifest, err error) {
 	if s == nil {
@@ -599,7 +599,7 @@ func (s *StateStore) EpochDir(jobID string, epoch int) (string, error) {
 	return s.epochDirPath(jobID, epoch), nil
 }
 
-// EpochConfigPath returns the path to e<NNNN>/config.json for jobID and epoch without touching disk.
+// EpochConfigPath returns the path to e<NNNN>/config-snapshot.json for jobID and epoch without touching disk.
 func (s *StateStore) EpochConfigPath(jobID string, epoch int) (string, error) {
 	epochDir, err := s.EpochDir(jobID, epoch)
 	if err != nil {
