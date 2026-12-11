@@ -24,20 +24,20 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-func assertReporterStatePhase(t *testing.T, r Reporter, wantState ProcessState, wantPhase Phase, desc string) {
+func assertReporterStatePhase(t *testing.T, r Reporter, wantState LifecycleState, wantPhase Phase, desc string) {
 	t.Helper()
-	if got := r.ProcessState(); got != wantState {
-		t.Fatalf("%s: ProcessState() = %q, want %q", desc, got, wantState)
+	if got := r.LifecycleState(); got != wantState {
+		t.Fatalf("%s: LifecycleState() = %q, want %q", desc, got, wantState)
 	}
 	if got := r.Phase(); got != wantPhase {
 		t.Fatalf("%s: Phase() = %q, want %q", desc, got, wantPhase)
 	}
 }
 
-func assertJobStatePhase(t *testing.T, jr JobReporter, wantState ProcessState, wantPhase Phase, desc string) {
+func assertJobStatePhase(t *testing.T, jr JobReporter, wantState LifecycleState, wantPhase Phase, desc string) {
 	t.Helper()
-	if got := jr.ProcessState(); got != wantState {
-		t.Fatalf("%s: Job.ProcessState() = %q, want %q", desc, got, wantState)
+	if got := jr.LifecycleState(); got != wantState {
+		t.Fatalf("%s: Job.LifecycleState() = %q, want %q", desc, got, wantState)
 	}
 	if got := jr.Phase(); got != wantPhase {
 		t.Fatalf("%s: Job.Phase() = %q, want %q", desc, got, wantPhase)
@@ -70,41 +70,41 @@ func exerciseAllMutators(r Reporter) {
 	r.RecordFailure()
 }
 
-func TestProcessTrackerProcessStateAndPhaseLifecycle(t *testing.T) {
+func TestProcessTrackerLifecycleStateAndPhase(t *testing.T) {
 	t.Parallel()
 
 	tracker := NewProcessTracker("job-0", "job-1", "job-2")
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "initial process")
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "initial job-0")
-	assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInitializing, "", "initial job-1")
-	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "initial job-2")
+	assertReporterStatePhase(t, tracker, LifecycleStateInitializing, "", "initial process")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateInitializing, "", "initial job-0")
+	assertJobStatePhase(t, tracker.Job("job-1"), LifecycleStateInitializing, "", "initial job-1")
+	assertJobStatePhase(t, tracker.Job("job-2"), LifecycleStateInitializing, "", "initial job-2")
 
 	// Empty SetPhase on INITIALIZING clears phase without promoting to RUNNING.
 	tracker.SetPhase("")
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "SetPhase empty on INITIALIZING process")
+	assertReporterStatePhase(t, tracker, LifecycleStateInitializing, "", "SetPhase empty on INITIALIZING process")
 	tracker.Job("job-0").SetPhase("")
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "SetPhase empty on INITIALIZING job-0")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateInitializing, "", "SetPhase empty on INITIALIZING job-0")
 
 	// Job MarkRunning promotes an untouched INITIALIZING job to RUNNING with empty phase without affecting siblings or process state.
 	tracker.Job("job-1").MarkRunning()
-	assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateRunning, "", "job-1 MarkRunning from INITIALIZING")
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "job-0 unaffected by job-1 MarkRunning")
-	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "job-2 unaffected by job-1 MarkRunning")
-	assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "process unaffected by job-1 MarkRunning")
+	assertJobStatePhase(t, tracker.Job("job-1"), LifecycleStateRunning, "", "job-1 MarkRunning from INITIALIZING")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateInitializing, "", "job-0 unaffected by job-1 MarkRunning")
+	assertJobStatePhase(t, tracker.Job("job-2"), LifecycleStateInitializing, "", "job-2 unaffected by job-1 MarkRunning")
+	assertReporterStatePhase(t, tracker, LifecycleStateInitializing, "", "process unaffected by job-1 MarkRunning")
 
 	// Process-scoped execution phase promotes INITIALIZING -> RUNNING, MarkRunning preserves active phase, and SetPhase("") clears Phase while staying RUNNING.
 	tracker.SetPhase(PhasePreflight)
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "process SetPhase(PREFLIGHT)")
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "job-0 unaffected by process SetPhase")
+	assertReporterStatePhase(t, tracker, LifecycleStateRunning, PhasePreflight, "process SetPhase(PREFLIGHT)")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateInitializing, "", "job-0 unaffected by process SetPhase")
 
 	tracker.MarkRunning()
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, "process MarkRunning preserves active phase")
+	assertReporterStatePhase(t, tracker, LifecycleStateRunning, PhasePreflight, "process MarkRunning preserves active phase")
 
 	tracker.SetPhase("")
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process SetPhase empty clears active phase")
+	assertReporterStatePhase(t, tracker, LifecycleStateRunning, "", "process SetPhase empty clears active phase")
 
 	tracker.MarkRunning()
-	assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process MarkRunning")
+	assertReporterStatePhase(t, tracker, LifecycleStateRunning, "", "process MarkRunning")
 
 	// job-0 transitions through execution phases, rollover backward transition, custom phase, and clear.
 	for _, next := range []Phase{
@@ -115,48 +115,48 @@ func TestProcessTrackerProcessStateAndPhaseLifecycle(t *testing.T) {
 		PhaseStreamingCDC,
 	} {
 		tracker.Job("job-0").SetPhase(next)
-		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, next, fmt.Sprintf("job-0 forward SetPhase(%s)", next))
+		assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, next, fmt.Sprintf("job-0 forward SetPhase(%s)", next))
 	}
-	assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateInitializing, "", "job-2 remains INITIALIZING")
+	assertJobStatePhase(t, tracker.Job("job-2"), LifecycleStateInitializing, "", "job-2 remains INITIALIZING")
 
 	// Backward transition (recovery epoch rollover), MarkRunning phase preservation, and custom execution phase are accepted.
 	tracker.Job("job-0").SetPhase(PhaseCaptureResumeToken)
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseCaptureResumeToken, "job-0 backward rollover")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, PhaseCaptureResumeToken, "job-0 backward rollover")
 
 	tracker.Job("job-0").MarkRunning()
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseCaptureResumeToken, "job-0 MarkRunning preserves active phase")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, PhaseCaptureResumeToken, "job-0 MarkRunning preserves active phase")
 
 	custom := Phase("CUSTOM_LIVE_STEP")
 	tracker.Job("job-0").SetPhase(custom)
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, custom, "job-0 custom phase")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, custom, "job-0 custom phase")
 
 	tracker.Job("job-0").SetPhase("")
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, "", "job-0 SetPhase empty clears phase")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, "", "job-0 SetPhase empty clears phase")
 
 	// Legacy schema_version 1 lifecycle Phase constants are rejected by both process and job SetPhase.
 	tracker.SetPhase(PhasePreflight)
 	tracker.Job("job-0").SetPhase(PhaseBackfill)
 	for _, legacy := range []Phase{PhaseStarting, PhaseDraining, PhaseDone, PhaseInterrupted, PhaseFailed} {
 		tracker.SetPhase(legacy)
-		assertReporterStatePhase(t, tracker, ProcessStateRunning, PhasePreflight, fmt.Sprintf("process ignored legacy SetPhase(%q)", legacy))
+		assertReporterStatePhase(t, tracker, LifecycleStateRunning, PhasePreflight, fmt.Sprintf("process ignored legacy SetPhase(%q)", legacy))
 		tracker.Job("job-0").SetPhase(legacy)
-		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateRunning, PhaseBackfill, fmt.Sprintf("job-0 ignored legacy SetPhase(%q)", legacy))
+		assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateRunning, PhaseBackfill, fmt.Sprintf("job-0 ignored legacy SetPhase(%q)", legacy))
 	}
 
-	// FinalizeProcessState(DONE) clears active Phase on both job and process and locks out post-finalize SetPhase.
-	if got := tracker.Job("job-0").FinalizeProcessState(ProcessStateDone); got != ProcessStateDone {
-		t.Fatalf("Job(job-0).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateDone)
+	// FinalizeLifecycleState(DONE) clears active Phase on both job and process and locks out post-finalize SetPhase.
+	if got := tracker.Job("job-0").FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateDone {
+		t.Fatalf("Job(job-0).FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateDone)
 	}
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "job-0 after FinalizeProcessState(DONE)")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateDone, "", "job-0 after FinalizeLifecycleState(DONE)")
 	tracker.Job("job-0").SetPhase(PhaseStreamingCDC)
-	assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "job-0 post-finalize SetPhase ignored")
+	assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateDone, "", "job-0 post-finalize SetPhase ignored")
 
-	if got := tracker.FinalizeProcessState(ProcessStateDone); got != ProcessStateDone {
-		t.Fatalf("FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateDone)
+	if got := tracker.FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateDone {
+		t.Fatalf("FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateDone)
 	}
-	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "process after FinalizeProcessState(DONE)")
+	assertReporterStatePhase(t, tracker, LifecycleStateDone, "", "process after FinalizeLifecycleState(DONE)")
 	tracker.SetPhase(PhaseBackfill)
-	assertReporterStatePhase(t, tracker, ProcessStateDone, "", "process post-finalize SetPhase ignored")
+	assertReporterStatePhase(t, tracker, LifecycleStateDone, "", "process post-finalize SetPhase ignored")
 }
 
 func TestProcessTrackerRegisterSourceRejectsEmptyAndLegacyPhases(t *testing.T) {
@@ -324,11 +324,11 @@ func TestProcessTrackerMultiJobAggregationOrderAndClearSources(t *testing.T) {
 		t.Fatalf("second CollectJobCounters invocation order mismatch (-want +got):\n%s", diff)
 	}
 	wantAll := RawCounters{
-		ProcessState:  ProcessStateRunning,
-		Phase:         "",
-		DatabasePairs: 2,
-		DLQCount:      10,
-		DLQByCategory: DLQCategoryCounts{Transient: 4, Permanent: 4, Unknown: 2},
+		LifecycleState: LifecycleStateRunning,
+		Phase:          "",
+		DatabasePairs:  2,
+		DLQCount:       10,
+		DLQByCategory:  DLQCategoryCounts{Transient: 4, Permanent: 4, Unknown: 2},
 		Backfill: BackfillCounters{
 			TargetDocs:        300,
 			DocsRead:          230,
@@ -361,9 +361,9 @@ func TestProcessTrackerMultiJobAggregationOrderAndClearSources(t *testing.T) {
 		},
 		Jobs: []JobRawCounters{
 			{
-				JobID:        "job-a",
-				ProcessState: ProcessStateRunning,
-				Phase:        PhaseStreamingCDC,
+				JobID:          "job-a",
+				LifecycleState: LifecycleStateRunning,
+				Phase:          PhaseStreamingCDC,
 				Counters: JobCounters{
 					Backfill:      jobABackfill.Backfill,
 					CDC:           jobACDC.CDC,
@@ -373,9 +373,9 @@ func TestProcessTrackerMultiJobAggregationOrderAndClearSources(t *testing.T) {
 				},
 			},
 			{
-				JobID:        "job-b",
-				ProcessState: ProcessStateRunning,
-				Phase:        PhaseBackfill,
+				JobID:          "job-b",
+				LifecycleState: LifecycleStateRunning,
+				Phase:          PhaseBackfill,
 				Counters: JobCounters{
 					Backfill: BackfillCounters{
 						TargetDocs:        200,
@@ -419,22 +419,22 @@ func TestProcessTrackerMultiJobAggregationOrderAndClearSources(t *testing.T) {
 	tracker.Job("job-a").ClearSources()
 	gotAfterClear := tracker.CollectRawCounters()
 	wantAfterClear := RawCounters{
-		ProcessState:  ProcessStateRunning,
-		DatabasePairs: 2,
-		DLQCount:      3,
-		DLQByCategory: DLQCategoryCounts{Transient: 1, Permanent: 2, Unknown: 0},
-		CDC:           jobBCDC.CDC,
-		Lag:           jobBCDC.Lag,
+		LifecycleState: LifecycleStateRunning,
+		DatabasePairs:  2,
+		DLQCount:       3,
+		DLQByCategory:  DLQCategoryCounts{Transient: 1, Permanent: 2, Unknown: 0},
+		CDC:            jobBCDC.CDC,
+		Lag:            jobBCDC.Lag,
 		Jobs: []JobRawCounters{
 			{
-				JobID:        "job-a",
-				ProcessState: ProcessStateRunning,
-				Phase:        PhaseStreamingCDC,
+				JobID:          "job-a",
+				LifecycleState: LifecycleStateRunning,
+				Phase:          PhaseStreamingCDC,
 			},
 			{
-				JobID:        "job-b",
-				ProcessState: ProcessStateRunning,
-				Phase:        PhaseBackfill,
+				JobID:          "job-b",
+				LifecycleState: LifecycleStateRunning,
+				Phase:          PhaseBackfill,
 				Counters: JobCounters{
 					CDC:           jobBCDC.CDC,
 					DLQCount:      3,
@@ -658,33 +658,33 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 		drain             bool
 		fail              bool
 		failFirst         bool
-		candidate         ProcessState
-		wantLiveState     ProcessState
-		wantTerminalState ProcessState
+		candidate         LifecycleState
+		wantLiveState     LifecycleState
+		wantTerminalState LifecycleState
 		wantTerminalPhase Phase
 	}{
 		{
 			name:              "clean completion finalizes DONE and clears Phase",
-			candidate:         ProcessStateDone,
-			wantLiveState:     ProcessStateRunning,
-			wantTerminalState: ProcessStateDone,
+			candidate:         LifecycleStateDone,
+			wantLiveState:     LifecycleStateRunning,
+			wantTerminalState: LifecycleStateDone,
 			wantTerminalPhase: "",
 		},
 		{
 			name:              "draining overrides live state and INTERRUPTED preserves Phase",
 			drain:             true,
-			candidate:         ProcessStateInterrupted,
-			wantLiveState:     ProcessStateDraining,
-			wantTerminalState: ProcessStateInterrupted,
+			candidate:         LifecycleStateInterrupted,
+			wantLiveState:     LifecycleStateDraining,
+			wantTerminalState: LifecycleStateInterrupted,
 			wantTerminalPhase: PhaseBackfill,
 		},
 		{
 			name:              "failure beats draining and DONE candidate while preserving Phase",
 			drain:             true,
 			fail:              true,
-			candidate:         ProcessStateDone,
-			wantLiveState:     ProcessStateFailed,
-			wantTerminalState: ProcessStateFailed,
+			candidate:         LifecycleStateDone,
+			wantLiveState:     LifecycleStateFailed,
+			wantTerminalState: LifecycleStateFailed,
 			wantTerminalPhase: PhaseBackfill,
 		},
 		{
@@ -692,38 +692,38 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 			drain:             true,
 			fail:              true,
 			failFirst:         true,
-			candidate:         ProcessStateDone,
-			wantLiveState:     ProcessStateFailed,
-			wantTerminalState: ProcessStateFailed,
+			candidate:         LifecycleStateDone,
+			wantLiveState:     LifecycleStateFailed,
+			wantTerminalState: LifecycleStateFailed,
 			wantTerminalPhase: PhaseBackfill,
 		},
 		{
 			name:              "failure beats INTERRUPTED candidate and preserves Phase",
 			fail:              true,
-			candidate:         ProcessStateInterrupted,
-			wantLiveState:     ProcessStateFailed,
-			wantTerminalState: ProcessStateFailed,
+			candidate:         LifecycleStateInterrupted,
+			wantLiveState:     LifecycleStateFailed,
+			wantTerminalState: LifecycleStateFailed,
 			wantTerminalPhase: PhaseBackfill,
 		},
 		{
 			name:              "FAILED candidate wins without RecordFailure and preserves Phase",
-			candidate:         ProcessStateFailed,
-			wantLiveState:     ProcessStateRunning,
-			wantTerminalState: ProcessStateFailed,
+			candidate:         LifecycleStateFailed,
+			wantLiveState:     LifecycleStateRunning,
+			wantTerminalState: LifecycleStateFailed,
 			wantTerminalPhase: PhaseBackfill,
 		},
 		{
 			name:              "non-terminal candidate falls back to DONE and clears Phase",
-			candidate:         ProcessStateRunning,
-			wantLiveState:     ProcessStateRunning,
-			wantTerminalState: ProcessStateDone,
+			candidate:         LifecycleStateRunning,
+			wantLiveState:     LifecycleStateRunning,
+			wantTerminalState: LifecycleStateDone,
 			wantTerminalPhase: "",
 		},
 		{
 			name:              "empty candidate falls back to DONE and clears Phase",
 			candidate:         "",
-			wantLiveState:     ProcessStateRunning,
-			wantTerminalState: ProcessStateDone,
+			wantLiveState:     LifecycleStateRunning,
+			wantTerminalState: LifecycleStateDone,
 			wantTerminalPhase: "",
 		},
 	}
@@ -758,25 +758,25 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 			applyOutcome(tc.drain, tc.fail, tc.failFirst, tracker.MarkDraining, tracker.RecordFailure)
 
 			assertReporterStatePhase(t, tracker, tc.wantLiveState, PhaseBackfill, "live process")
-			if got := tracker.FinalizeProcessState(tc.candidate); got != tc.wantTerminalState {
-				t.Fatalf("FinalizeProcessState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
+			if got := tracker.FinalizeLifecycleState(tc.candidate); got != tc.wantTerminalState {
+				t.Fatalf("FinalizeLifecycleState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
 			}
 			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "finalized process")
 
-			// Post-finalize mutators (including SetPhase("")) and subsequent FinalizeProcessState are no-ops.
+			// Post-finalize mutators (including SetPhase("")) and subsequent FinalizeLifecycleState are no-ops.
 			exerciseAllMutators(tracker)
-			postCandidate := ProcessStateFailed
-			if tc.wantTerminalState == ProcessStateFailed {
-				postCandidate = ProcessStateDone
+			postCandidate := LifecycleStateFailed
+			if tc.wantTerminalState == LifecycleStateFailed {
+				postCandidate = LifecycleStateDone
 			}
-			if got := tracker.FinalizeProcessState(postCandidate); got != tc.wantTerminalState {
-				t.Fatalf("second FinalizeProcessState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
+			if got := tracker.FinalizeLifecycleState(postCandidate); got != tc.wantTerminalState {
+				t.Fatalf("second FinalizeLifecycleState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
 			}
 			assertReporterStatePhase(t, tracker, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize process")
 
 			raw := tracker.CollectRawCounters()
-			if raw.ProcessState != tc.wantTerminalState || raw.Phase != tc.wantTerminalPhase {
-				t.Fatalf("CollectRawCounters() state/phase = (%q, %q), want (%q, %q)", raw.ProcessState, raw.Phase, tc.wantTerminalState, tc.wantTerminalPhase)
+			if raw.LifecycleState != tc.wantTerminalState || raw.Phase != tc.wantTerminalPhase {
+				t.Fatalf("CollectRawCounters() state/phase = (%q, %q), want (%q, %q)", raw.LifecycleState, raw.Phase, tc.wantTerminalState, tc.wantTerminalPhase)
 			}
 			if raw.Backfill.DocsApplied != 42 || raw.CDC.EventsApplied != 0 {
 				t.Fatalf("post-finalize mutators altered sources: %+v", raw)
@@ -796,23 +796,23 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 			applyOutcome(tc.drain, tc.fail, tc.failFirst, j0.MarkDraining, j0.RecordFailure)
 
 			assertJobStatePhase(t, j0, tc.wantLiveState, PhaseBackfill, "live job-0")
-			if got := j0.FinalizeProcessState(tc.candidate); got != tc.wantTerminalState {
-				t.Fatalf("Job(job-0).FinalizeProcessState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
+			if got := j0.FinalizeLifecycleState(tc.candidate); got != tc.wantTerminalState {
+				t.Fatalf("Job(job-0).FinalizeLifecycleState(%q) = %q, want %q", tc.candidate, got, tc.wantTerminalState)
 			}
 			assertJobStatePhase(t, j0, tc.wantTerminalState, tc.wantTerminalPhase, "finalized job-0")
 
 			// Post-finalize job mutators are no-ops and never leak into sibling or process state.
 			exerciseAllJobMutators(j0)
-			postCandidate := ProcessStateFailed
-			if tc.wantTerminalState == ProcessStateFailed {
-				postCandidate = ProcessStateDone
+			postCandidate := LifecycleStateFailed
+			if tc.wantTerminalState == LifecycleStateFailed {
+				postCandidate = LifecycleStateDone
 			}
-			if got := j0.FinalizeProcessState(postCandidate); got != tc.wantTerminalState {
-				t.Fatalf("second Job(job-0).FinalizeProcessState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
+			if got := j0.FinalizeLifecycleState(postCandidate); got != tc.wantTerminalState {
+				t.Fatalf("second Job(job-0).FinalizeLifecycleState(%q) = %q, want %q", postCandidate, got, tc.wantTerminalState)
 			}
 			assertJobStatePhase(t, j0, tc.wantTerminalState, tc.wantTerminalPhase, "post-finalize job-0")
-			assertReporterStatePhase(t, tracker, ProcessStateRunning, "", "process unaffected by job-0")
-			assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInitializing, "", "job-1 unaffected by job-0")
+			assertReporterStatePhase(t, tracker, LifecycleStateRunning, "", "process unaffected by job-0")
+			assertJobStatePhase(t, tracker.Job("job-1"), LifecycleStateInitializing, "", "job-1 unaffected by job-0")
 
 			raw := tracker.CollectRawCounters()
 			if raw.Jobs[0].Counters.Backfill.DocsApplied != 42 || raw.Jobs[0].Counters.CDC.EventsApplied != 0 {
@@ -828,33 +828,33 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 		drainingProc.SetPhase(PhaseBackfill)
 		drainingProc.MarkDraining()
 		drainingProc.MarkRunning()
-		assertReporterStatePhase(t, drainingProc, ProcessStateDraining, PhaseBackfill, "process MarkRunning while draining")
+		assertReporterStatePhase(t, drainingProc, LifecycleStateDraining, PhaseBackfill, "process MarkRunning while draining")
 		drainingProc.SetPhase(PhaseStreamingCDC)
-		assertReporterStatePhase(t, drainingProc, ProcessStateDraining, PhaseStreamingCDC, "process SetPhase while draining")
+		assertReporterStatePhase(t, drainingProc, LifecycleStateDraining, PhaseStreamingCDC, "process SetPhase while draining")
 
 		failedProc := NewProcessTracker("job-0")
 		failedProc.SetPhase(PhaseBackfill)
 		failedProc.RecordFailure()
 		failedProc.MarkRunning()
-		assertReporterStatePhase(t, failedProc, ProcessStateFailed, PhaseBackfill, "process MarkRunning after RecordFailure")
+		assertReporterStatePhase(t, failedProc, LifecycleStateFailed, PhaseBackfill, "process MarkRunning after RecordFailure")
 		failedProc.SetPhase(PhaseStreamingCDC)
-		assertReporterStatePhase(t, failedProc, ProcessStateFailed, PhaseStreamingCDC, "process SetPhase after RecordFailure")
+		assertReporterStatePhase(t, failedProc, LifecycleStateFailed, PhaseStreamingCDC, "process SetPhase after RecordFailure")
 
 		drainingJob := NewProcessTracker("job-0")
 		drainingJob.Job("job-0").SetPhase(PhaseBackfill)
 		drainingJob.Job("job-0").MarkDraining()
 		drainingJob.Job("job-0").MarkRunning()
-		assertJobStatePhase(t, drainingJob.Job("job-0"), ProcessStateDraining, PhaseBackfill, "job MarkRunning while draining")
+		assertJobStatePhase(t, drainingJob.Job("job-0"), LifecycleStateDraining, PhaseBackfill, "job MarkRunning while draining")
 		drainingJob.Job("job-0").SetPhase(PhaseStreamingCDC)
-		assertJobStatePhase(t, drainingJob.Job("job-0"), ProcessStateDraining, PhaseStreamingCDC, "job SetPhase while draining")
+		assertJobStatePhase(t, drainingJob.Job("job-0"), LifecycleStateDraining, PhaseStreamingCDC, "job SetPhase while draining")
 
 		failedJob := NewProcessTracker("job-0")
 		failedJob.Job("job-0").SetPhase(PhaseBackfill)
 		failedJob.Job("job-0").RecordFailure()
 		failedJob.Job("job-0").MarkRunning()
-		assertJobStatePhase(t, failedJob.Job("job-0"), ProcessStateFailed, PhaseBackfill, "job MarkRunning after RecordFailure")
+		assertJobStatePhase(t, failedJob.Job("job-0"), LifecycleStateFailed, PhaseBackfill, "job MarkRunning after RecordFailure")
 		failedJob.Job("job-0").SetPhase(PhaseStreamingCDC)
-		assertJobStatePhase(t, failedJob.Job("job-0"), ProcessStateFailed, PhaseStreamingCDC, "job SetPhase after RecordFailure")
+		assertJobStatePhase(t, failedJob.Job("job-0"), LifecycleStateFailed, PhaseStreamingCDC, "job SetPhase after RecordFailure")
 	})
 
 	t.Run("process MarkDraining overlays live jobs and releases unstarted jobs on finalize", func(t *testing.T) {
@@ -865,7 +865,7 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 
 		// job-0 completed cleanly before drain.
 		tracker.Job("job-0").SetPhase(PhaseBackfill)
-		tracker.Job("job-0").FinalizeProcessState(ProcessStateDone)
+		tracker.Job("job-0").FinalizeLifecycleState(LifecycleStateDone)
 
 		// job-1 is live in STREAMING_CDC.
 		tracker.Job("job-1").SetPhase(PhaseStreamingCDC)
@@ -880,56 +880,56 @@ func TestProcessTrackerOverlaysInheritanceAndFinalizePrecedence(t *testing.T) {
 
 		tracker.MarkDraining()
 
-		assertReporterStatePhase(t, tracker, ProcessStateDraining, PhasePreflight, "draining process preserves process phase")
-		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateDone, "", "finalized job stays DONE")
-		assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateDraining, PhaseStreamingCDC, "live job inherits DRAINING and keeps phase")
-		assertJobStatePhase(t, tracker.Job("job-2"), ProcessStateFailed, PhaseBackfill, "failed job keeps FAILED > DRAINING")
-		assertJobStatePhase(t, tracker.Job("job-3"), ProcessStateDraining, "", "unstarted job inherits DRAINING while process is live")
-		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateDraining, PhaseBackfill, "live unfinalized job inherits DRAINING and keeps phase")
+		assertReporterStatePhase(t, tracker, LifecycleStateDraining, PhasePreflight, "draining process preserves process phase")
+		assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateDone, "", "finalized job stays DONE")
+		assertJobStatePhase(t, tracker.Job("job-1"), LifecycleStateDraining, PhaseStreamingCDC, "live job inherits DRAINING and keeps phase")
+		assertJobStatePhase(t, tracker.Job("job-2"), LifecycleStateFailed, PhaseBackfill, "failed job keeps FAILED > DRAINING")
+		assertJobStatePhase(t, tracker.Job("job-3"), LifecycleStateDraining, "", "unstarted job inherits DRAINING while process is live")
+		assertJobStatePhase(t, tracker.Job("job-4"), LifecycleStateDraining, PhaseBackfill, "live unfinalized job inherits DRAINING and keeps phase")
 
 		rawDraining := tracker.CollectRawCounters()
 		wantDrainingJobs := []JobRawCounters{
-			{JobID: "job-0", ProcessState: ProcessStateDone, Phase: ""},
-			{JobID: "job-1", ProcessState: ProcessStateDraining, Phase: PhaseStreamingCDC},
-			{JobID: "job-2", ProcessState: ProcessStateFailed, Phase: PhaseBackfill},
-			{JobID: "job-3", ProcessState: ProcessStateDraining, Phase: ""},
-			{JobID: "job-4", ProcessState: ProcessStateDraining, Phase: PhaseBackfill},
+			{JobID: "job-0", LifecycleState: LifecycleStateDone, Phase: ""},
+			{JobID: "job-1", LifecycleState: LifecycleStateDraining, Phase: PhaseStreamingCDC},
+			{JobID: "job-2", LifecycleState: LifecycleStateFailed, Phase: PhaseBackfill},
+			{JobID: "job-3", LifecycleState: LifecycleStateDraining, Phase: ""},
+			{JobID: "job-4", LifecycleState: LifecycleStateDraining, Phase: PhaseBackfill},
 		}
 		if diff := cmp.Diff(wantDrainingJobs, rawDraining.Jobs); diff != "" {
 			t.Fatalf("draining raw.Jobs mismatch (-want +got):\n%s", diff)
 		}
 
 		// Live jobs job-1 and job-2 finalize individually while job-3 remains unstarted and job-4 remains unfinalized.
-		if got := tracker.Job("job-1").FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
-			t.Fatalf("Job(job-1).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
+		if got := tracker.Job("job-1").FinalizeLifecycleState(LifecycleStateInterrupted); got != LifecycleStateInterrupted {
+			t.Fatalf("Job(job-1).FinalizeLifecycleState(INTERRUPTED) = %q, want %q", got, LifecycleStateInterrupted)
 		}
-		if got := tracker.Job("job-2").FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateFailed {
-			t.Fatalf("Job(job-2).FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateFailed)
+		if got := tracker.Job("job-2").FinalizeLifecycleState(LifecycleStateInterrupted); got != LifecycleStateFailed {
+			t.Fatalf("Job(job-2).FinalizeLifecycleState(INTERRUPTED) = %q, want %q", got, LifecycleStateFailed)
 		}
 
-		if got := tracker.FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
-			t.Fatalf("FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
+		if got := tracker.FinalizeLifecycleState(LifecycleStateInterrupted); got != LifecycleStateInterrupted {
+			t.Fatalf("FinalizeLifecycleState(INTERRUPTED) = %q, want %q", got, LifecycleStateInterrupted)
 		}
 
 		// Once process finalizes, unfinalized jobs release inherited DRAINING instead of staying stuck in DRAINING.
-		assertReporterStatePhase(t, tracker, ProcessStateInterrupted, PhasePreflight, "interrupted process preserves PREFLIGHT")
-		assertJobStatePhase(t, tracker.Job("job-3"), ProcessStateInitializing, "", "unstarted job released from DRAINING on process finalize")
-		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateRunning, PhaseBackfill, "live unfinalized job released from DRAINING on process finalize")
+		assertReporterStatePhase(t, tracker, LifecycleStateInterrupted, PhasePreflight, "interrupted process preserves PREFLIGHT")
+		assertJobStatePhase(t, tracker.Job("job-3"), LifecycleStateInitializing, "", "unstarted job released from DRAINING on process finalize")
+		assertJobStatePhase(t, tracker.Job("job-4"), LifecycleStateRunning, PhaseBackfill, "live unfinalized job released from DRAINING on process finalize")
 
-		// Post-process-finalize job mutators (including FinalizeProcessState on tracked and untouched jobs) are no-ops.
-		if got := tracker.Job("job-1").FinalizeProcessState(ProcessStateDone); got != ProcessStateInterrupted {
-			t.Fatalf("post-process-finalize Job(job-1).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInterrupted)
+		// Post-process-finalize job mutators (including FinalizeLifecycleState on tracked and untouched jobs) are no-ops.
+		if got := tracker.Job("job-1").FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateInterrupted {
+			t.Fatalf("post-process-finalize Job(job-1).FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateInterrupted)
 		}
-		assertJobStatePhase(t, tracker.Job("job-1"), ProcessStateInterrupted, PhaseStreamingCDC, "already-finalized job unchanged post-process-finalize")
-		if got := tracker.Job("job-4").FinalizeProcessState(ProcessStateDone); got != ProcessStateRunning {
-			t.Fatalf("post-process-finalize Job(job-4).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateRunning)
+		assertJobStatePhase(t, tracker.Job("job-1"), LifecycleStateInterrupted, PhaseStreamingCDC, "already-finalized job unchanged post-process-finalize")
+		if got := tracker.Job("job-4").FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateRunning {
+			t.Fatalf("post-process-finalize Job(job-4).FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateRunning)
 		}
-		assertJobStatePhase(t, tracker.Job("job-4"), ProcessStateRunning, PhaseBackfill, "live unfinalized job unchanged post-process-finalize")
-		if got := tracker.Job("job-3").FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
-			t.Fatalf("post-process-finalize Job(job-3).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
+		assertJobStatePhase(t, tracker.Job("job-4"), LifecycleStateRunning, PhaseBackfill, "live unfinalized job unchanged post-process-finalize")
+		if got := tracker.Job("job-3").FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateInitializing {
+			t.Fatalf("post-process-finalize Job(job-3).FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateInitializing)
 		}
-		if got := tracker.Job("job-6").FinalizeProcessState(ProcessStateDone); got != ProcessStateInitializing {
-			t.Fatalf("post-process-finalize Job(job-6).FinalizeProcessState(DONE) = %q, want %q", got, ProcessStateInitializing)
+		if got := tracker.Job("job-6").FinalizeLifecycleState(LifecycleStateDone); got != LifecycleStateInitializing {
+			t.Fatalf("post-process-finalize Job(job-6).FinalizeLifecycleState(DONE) = %q, want %q", got, LifecycleStateInitializing)
 		}
 		tracker.Job("job-3").MarkRunning()
 		tracker.Job("job-3").SetPhase(PhaseBackfill)
@@ -951,11 +951,11 @@ func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 		tracker := NewProcessTracker("job-2", "", "   ", "\t\n", "job-10", "job-2", "job-10")
 		raw := tracker.CollectRawCounters()
 		want := RawCounters{
-			ProcessState:  ProcessStateInitializing,
-			DatabasePairs: 2,
+			LifecycleState: LifecycleStateInitializing,
+			DatabasePairs:  2,
 			Jobs: []JobRawCounters{
-				{JobID: "job-10", ProcessState: ProcessStateInitializing},
-				{JobID: "job-2", ProcessState: ProcessStateInitializing},
+				{JobID: "job-10", LifecycleState: LifecycleStateInitializing},
+				{JobID: "job-2", LifecycleState: LifecycleStateInitializing},
 			},
 		}
 		if diff := cmp.Diff(want, raw); diff != "" {
@@ -963,7 +963,7 @@ func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 		}
 
 		// Read-only Job("job-5") and SetPhase("") / nil unregister / ClearSources on untouched dynamic job do not allocate.
-		assertJobStatePhase(t, tracker.Job("job-5"), ProcessStateInitializing, "", "read-only Job(job-5)")
+		assertJobStatePhase(t, tracker.Job("job-5"), LifecycleStateInitializing, "", "read-only Job(job-5)")
 		tracker.Job("job-5").SetPhase("")
 		tracker.Job("job-5").RegisterSource(PhaseBackfill, nil)
 		tracker.Job("job-5").ClearSources()
@@ -983,8 +983,8 @@ func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 		t.Parallel()
 
 		zero := &ProcessTracker{}
-		assertReporterStatePhase(t, zero, ProcessStateInitializing, "", "zero-value")
-		if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, zero.CollectRawCounters()); diff != "" {
+		assertReporterStatePhase(t, zero, LifecycleStateInitializing, "", "zero-value")
+		if diff := cmp.Diff(RawCounters{LifecycleState: LifecycleStateInitializing}, zero.CollectRawCounters()); diff != "" {
 			t.Fatalf("zero-value initial CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
 
@@ -1015,7 +1015,7 @@ func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 		if gotPersisted.DatabasePairs != 1 || len(gotPersisted.Jobs) != 1 {
 			t.Fatalf("lifecycle-mutated dynamic job pruned unexpectedly: %+v", gotPersisted)
 		}
-		if gotPersisted.Jobs[0].JobID != "job-3" || gotPersisted.Jobs[0].ProcessState != ProcessStateRunning || gotPersisted.Jobs[0].Phase != "" {
+		if gotPersisted.Jobs[0].JobID != "job-3" || gotPersisted.Jobs[0].LifecycleState != LifecycleStateRunning || gotPersisted.Jobs[0].Phase != "" {
 			t.Fatalf("unexpected persisted job-3 state: %+v", gotPersisted.Jobs[0])
 		}
 
@@ -1025,8 +1025,8 @@ func TestProcessTrackerPreRegisteredVsDynamicJobsAndPruning(t *testing.T) {
 		zero.Job("job-4").ClearSources()
 		gotMarkRunning := zero.CollectRawCounters()
 		wantPersisted := []JobRawCounters{
-			{JobID: "job-3", ProcessState: ProcessStateRunning, Phase: ""},
-			{JobID: "job-4", ProcessState: ProcessStateRunning, Phase: ""},
+			{JobID: "job-3", LifecycleState: LifecycleStateRunning, Phase: ""},
+			{JobID: "job-4", LifecycleState: LifecycleStateRunning, Phase: ""},
 		}
 		if gotMarkRunning.DatabasePairs != 2 {
 			t.Fatalf("DatabasePairs after MarkRunning dynamic ClearSources = %d, want 2", gotMarkRunning.DatabasePairs)
@@ -1058,16 +1058,16 @@ func TestProcessTrackerLockFreeCallbackInvocation(t *testing.T) {
 	defer gate.release()
 
 	var (
-		reentrantProcState ProcessState
+		reentrantProcState LifecycleState
 		reentrantProcPhase Phase
-		reentrantJobState  ProcessState
+		reentrantJobState  LifecycleState
 		reentrantJobPhase  Phase
 	)
 	tracker.Job("job-0").RegisterSource(PhaseBackfill, JobCounterFunc(func() JobCounters {
 		gate.enterOnce()
-		reentrantProcState = tracker.ProcessState()
+		reentrantProcState = tracker.LifecycleState()
 		reentrantProcPhase = tracker.Phase()
-		reentrantJobState = tracker.Job("job-0").ProcessState()
+		reentrantJobState = tracker.Job("job-0").LifecycleState()
 		reentrantJobPhase = tracker.Job("job-0").Phase()
 		return JobCounters{Backfill: BackfillCounters{DocsRead: 7}}
 	}))
@@ -1084,7 +1084,7 @@ func TestProcessTrackerLockFreeCallbackInvocation(t *testing.T) {
 	go func() {
 		tracker.SetPhase(PhasePreflight)
 		tracker.Job("job-0").SetPhase(PhaseBackfill)
-		_ = tracker.ProcessState()
+		_ = tracker.LifecycleState()
 		_ = tracker.Job("job-0").Phase()
 		close(mutatorDone)
 	}()
@@ -1097,10 +1097,10 @@ func TestProcessTrackerLockFreeCallbackInvocation(t *testing.T) {
 		if raw.Backfill.DocsRead != 7 {
 			t.Fatalf("CollectRawCounters().Backfill.DocsRead = %d, want 7", raw.Backfill.DocsRead)
 		}
-		if reentrantProcState != ProcessStateRunning || reentrantProcPhase != PhasePreflight {
+		if reentrantProcState != LifecycleStateRunning || reentrantProcPhase != PhasePreflight {
 			t.Fatalf("re-entrant process state/phase = (%q, %q), want (RUNNING, PREFLIGHT)", reentrantProcState, reentrantProcPhase)
 		}
-		if reentrantJobState != ProcessStateRunning || reentrantJobPhase != PhaseBackfill {
+		if reentrantJobState != LifecycleStateRunning || reentrantJobPhase != PhaseBackfill {
 			t.Fatalf("re-entrant job state/phase = (%q, %q), want (RUNNING, BACKFILL)", reentrantJobState, reentrantJobPhase)
 		}
 	case <-time.After(testSyncTimeout):
@@ -1117,13 +1117,13 @@ func TestProcessTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 		var tracker *ProcessTracker
 		exerciseAllMutators(tracker)
 
-		assertReporterStatePhase(t, tracker, ProcessStateInitializing, "", "nil ProcessTracker")
-		assertJobStatePhase(t, tracker.Job("job-0"), ProcessStateInitializing, "", "nil ProcessTracker.Job(job-0)")
-		if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, tracker.CollectRawCounters()); diff != "" {
+		assertReporterStatePhase(t, tracker, LifecycleStateInitializing, "", "nil ProcessTracker")
+		assertJobStatePhase(t, tracker.Job("job-0"), LifecycleStateInitializing, "", "nil ProcessTracker.Job(job-0)")
+		if diff := cmp.Diff(RawCounters{LifecycleState: LifecycleStateInitializing}, tracker.CollectRawCounters()); diff != "" {
 			t.Fatalf("nil CollectRawCounters() mismatch (-want +got):\n%s", diff)
 		}
-		if got := tracker.FinalizeProcessState(ProcessStateInterrupted); got != ProcessStateInterrupted {
-			t.Fatalf("nil FinalizeProcessState(INTERRUPTED) = %q, want %q", got, ProcessStateInterrupted)
+		if got := tracker.FinalizeLifecycleState(LifecycleStateInterrupted); got != LifecycleStateInterrupted {
+			t.Fatalf("nil FinalizeLifecycleState(INTERRUPTED) = %q, want %q", got, LifecycleStateInterrupted)
 		}
 
 		live := NewProcessTracker("job-0")
@@ -1133,9 +1133,9 @@ func TestProcessTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 				t.Fatalf("live.Job(%q) = %T, want NoopJobReporter{}", blank, blankJob)
 			}
 			exerciseAllJobMutators(blankJob)
-			assertJobStatePhase(t, blankJob, ProcessStateInitializing, "", fmt.Sprintf("blank Job(%q)", blank))
-			if got := blankJob.FinalizeProcessState(ProcessStateFailed); got != ProcessStateFailed {
-				t.Fatalf("Job(%q).FinalizeProcessState(FAILED) = %q, want %q", blank, got, ProcessStateFailed)
+			assertJobStatePhase(t, blankJob, LifecycleStateInitializing, "", fmt.Sprintf("blank Job(%q)", blank))
+			if got := blankJob.FinalizeLifecycleState(LifecycleStateFailed); got != LifecycleStateFailed {
+				t.Fatalf("Job(%q).FinalizeLifecycleState(FAILED) = %q, want %q", blank, got, LifecycleStateFailed)
 			}
 		}
 		if got := live.CollectRawCounters(); got.DatabasePairs != 1 || got.Jobs[0].JobID != "job-0" {
@@ -1159,24 +1159,24 @@ func TestProcessTrackerNilZeroValueNoopAndComparableHandles(t *testing.T) {
 
 		for _, r := range []Reporter{NoopReporter{}, &NoopReporter{}} {
 			exerciseAllMutators(r)
-			assertReporterStatePhase(t, r, ProcessStateInitializing, "", "NoopReporter")
-			assertJobStatePhase(t, r.Job("job-0"), ProcessStateInitializing, "", "NoopReporter.Job(job-0)")
-			if diff := cmp.Diff(RawCounters{ProcessState: ProcessStateInitializing}, r.CollectRawCounters()); diff != "" {
+			assertReporterStatePhase(t, r, LifecycleStateInitializing, "", "NoopReporter")
+			assertJobStatePhase(t, r.Job("job-0"), LifecycleStateInitializing, "", "NoopReporter.Job(job-0)")
+			if diff := cmp.Diff(RawCounters{LifecycleState: LifecycleStateInitializing}, r.CollectRawCounters()); diff != "" {
 				t.Fatalf("NoopReporter.CollectRawCounters() mismatch (-want +got):\n%s", diff)
 			}
-			for _, candidate := range []ProcessState{ProcessStateDone, ProcessStateInterrupted, ProcessStateFailed} {
-				if got := r.FinalizeProcessState(candidate); got != candidate {
-					t.Fatalf("NoopReporter.FinalizeProcessState(%q) = %q, want %q", candidate, got, candidate)
+			for _, candidate := range []LifecycleState{LifecycleStateDone, LifecycleStateInterrupted, LifecycleStateFailed} {
+				if got := r.FinalizeLifecycleState(candidate); got != candidate {
+					t.Fatalf("NoopReporter.FinalizeLifecycleState(%q) = %q, want %q", candidate, got, candidate)
 				}
 			}
 		}
 
 		for _, jr := range []JobReporter{NoopJobReporter{}, &NoopJobReporter{}} {
 			exerciseAllJobMutators(jr)
-			assertJobStatePhase(t, jr, ProcessStateInitializing, "", "NoopJobReporter")
-			for _, candidate := range []ProcessState{ProcessStateDone, ProcessStateInterrupted, ProcessStateFailed} {
-				if got := jr.FinalizeProcessState(candidate); got != candidate {
-					t.Fatalf("NoopJobReporter.FinalizeProcessState(%q) = %q, want %q", candidate, got, candidate)
+			assertJobStatePhase(t, jr, LifecycleStateInitializing, "", "NoopJobReporter")
+			for _, candidate := range []LifecycleState{LifecycleStateDone, LifecycleStateInterrupted, LifecycleStateFailed} {
+				if got := jr.FinalizeLifecycleState(candidate); got != candidate {
+					t.Fatalf("NoopJobReporter.FinalizeLifecycleState(%q) = %q, want %q", candidate, got, candidate)
 				}
 			}
 		}
@@ -1319,24 +1319,24 @@ func TestProcessTrackerConcurrentStress(t *testing.T) {
 					tracker.RecordFailure()
 					jr.RecordFailure()
 				}
-				_ = tracker.ProcessState()
+				_ = tracker.LifecycleState()
 				_ = tracker.Phase()
-				_ = jr.ProcessState()
+				_ = jr.LifecycleState()
 				_ = jr.Phase()
 				_ = tracker.CollectRawCounters()
 				if i == iterations-1 {
-					jr.FinalizeProcessState(ProcessStateDone)
-					tracker.FinalizeProcessState(ProcessStateDone)
+					jr.FinalizeLifecycleState(LifecycleStateDone)
+					tracker.FinalizeLifecycleState(LifecycleStateDone)
 				}
 			}
 		}(w)
 	}
 	wg.Wait()
 
-	final := tracker.ProcessState()
+	final := tracker.LifecycleState()
 	switch final {
-	case ProcessStateDone, ProcessStateInterrupted, ProcessStateFailed:
+	case LifecycleStateDone, LifecycleStateInterrupted, LifecycleStateFailed:
 	default:
-		t.Fatalf("final ProcessState() = %q, want terminal process state", final)
+		t.Fatalf("final LifecycleState() = %q, want terminal lifecycle state", final)
 	}
 }
