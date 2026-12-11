@@ -145,7 +145,7 @@ type SplitProgressState struct {
 }
 
 // ProgressSnapshot stores the merged, generation-scoped backfill progress across all
-// recorded splits in a pair's active epoch.
+// recorded splits in a job's active epoch.
 type ProgressSnapshot struct {
 	Generation int                  `bson:"generation" json:"generation"`
 	UpdatedAt  time.Time            `bson:"updatedAt,omitempty" json:"updatedAt,omitempty"`
@@ -163,7 +163,7 @@ type splitKey struct {
 	partitionIndex int
 }
 
-type pairProgressWriter struct {
+type jobProgressWriter struct {
 	mu     sync.Mutex
 	closed bool
 	epoch  int
@@ -173,7 +173,7 @@ type pairProgressWriter struct {
 
 // closeLocked clears handle metadata unconditionally before closing the descriptor so
 // a failed close is never retried against a stale file descriptor.
-func (w *pairProgressWriter) closeLocked() error {
+func (w *jobProgressWriter) closeLocked() error {
 	f := w.file
 	gen := w.gen
 	w.file = nil
@@ -199,19 +199,25 @@ type splitMergeState struct {
 }
 
 // SaveBackfillPlan atomically persists the next generation backfill split plan for
-// pairIndex using a two-phase commit: writing plan-g<NNNN>.json inside the active epoch
+// jobID using a two-phase commit: writing plan-g<NNNN>.json inside the active epoch
 // directory as indented Canonical Extended JSON v2, then advancing
-// PairManifest.ActiveBackfillPlanGen in manifest.json. Caller-supplied Generation and
-// CreatedAt are replaced with authoritative values.
-func (s *StateStore) SaveBackfillPlan(pairIndex int, plan BackfillPlan) (BackfillPlan, error) {
+// JobManifest.ActiveBackfillPlanGen in manifest.json. It fails closed with
+// ErrJobNotFound if jobID is not registered in the manifest. Caller-supplied Generation
+// and CreatedAt are replaced with authoritative values.
+func (s *StateStore) SaveBackfillPlan(jobID string, plan BackfillPlan) (BackfillPlan, error) {
 	if s == nil {
 		return BackfillPlan{}, ErrStoreClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
+	if err := s.checkJobLocked(jobID, true); err != nil {
 		return BackfillPlan{}, err
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return BackfillPlan{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
 	orderedCollections, err := validateAndSortCollections(plan.Collections)
@@ -219,15 +225,10 @@ func (s *StateStore) SaveBackfillPlan(pairIndex int, plan BackfillPlan) (Backfil
 		return BackfillPlan{}, fmt.Errorf("invalid %s: %w", backfillPlanLabel, err)
 	}
 
-	key := PairKey(pairIndex)
-	activeEpoch := 1
-	activeGen := 0
-	if existing, ok := s.manifest.Pairs[key]; ok {
-		activeEpoch = existing.ActiveEpoch
-		activeGen = existing.ActiveBackfillPlanGen
-	}
+	activeEpoch := existing.ActiveEpoch
+	activeGen := existing.ActiveBackfillPlanGen
 	if activeGen == math.MaxInt {
-		return BackfillPlan{}, fmt.Errorf("pair %q backfill plan generation overflow", key)
+		return BackfillPlan{}, fmt.Errorf("job %q backfill plan generation overflow", jobID)
 	}
 	nextGen := activeGen + 1
 
@@ -242,47 +243,48 @@ func (s *StateStore) SaveBackfillPlan(pairIndex int, plan BackfillPlan) (Backfil
 		return BackfillPlan{}, err
 	}
 
-	if err := s.ensureEpochDirHierarchy(pairIndex, activeEpoch); err != nil {
+	if err := s.ensureEpochDirHierarchy(jobID, activeEpoch); err != nil {
 		return BackfillPlan{}, err
 	}
 
 	// Phase 1: persist the candidate generation file atomically before flipping manifest.json.
-	planPath := backfillPlanFilePath(s.epochDirPath(pairIndex, activeEpoch), nextGen)
+	planPath := backfillPlanFilePath(s.epochDirPath(jobID, activeEpoch), nextGen)
 	if err := writeFileAtomic(planPath, encoded); err != nil {
 		return BackfillPlan{}, err
 	}
 
 	// Phase 2: commit ActiveBackfillPlanGen in manifest.json.
-	nextPair, _ := s.pairForUpdateLocked(key, now)
-	nextPair.ActiveBackfillPlanGen = nextGen
-	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
+	nextJob := cloneJobManifest(existing)
+	nextJob.ActiveBackfillPlanGen = nextGen
+	nextJob.UpdatedAt = now
+	if err := s.commitJobManifestLocked(jobID, nextJob, now); err != nil {
 		return BackfillPlan{}, err
 	}
 	return saved, nil
 }
 
 // LoadBackfillPlan loads and strictly validates the active backfill split plan for
-// pairIndex. It returns (zero, false, nil) when pairIndex is absent or has no saved
-// plan yet, and fails closed on non-regular files, malformed Canonical Extended JSON,
-// or schema invariant violations.
-func (s *StateStore) LoadBackfillPlan(pairIndex int) (BackfillPlan, bool, error) {
+// jobID. It returns (zero, false, nil) when jobID is absent or has no saved plan yet,
+// and fails closed on non-regular files, malformed Canonical Extended JSON, or schema
+// invariant violations.
+func (s *StateStore) LoadBackfillPlan(jobID string) (BackfillPlan, bool, error) {
 	if s == nil {
 		return BackfillPlan{}, false, ErrStoreClosed
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, false); err != nil {
+	if err := s.checkJobLocked(jobID, false); err != nil {
 		return BackfillPlan{}, false, err
 	}
 
-	pair, ok := s.manifest.Pairs[PairKey(pairIndex)]
-	if !ok || pair.ActiveBackfillPlanGen == 0 {
+	job, ok := s.manifest.Jobs[jobID]
+	if !ok || job.ActiveBackfillPlanGen == 0 {
 		return BackfillPlan{}, false, nil
 	}
 
-	gen := pair.ActiveBackfillPlanGen
-	path := backfillPlanFilePath(s.epochDirPath(pairIndex, pair.ActiveEpoch), gen)
+	gen := job.ActiveBackfillPlanGen
+	path := backfillPlanFilePath(s.epochDirPath(jobID, job.ActiveEpoch), gen)
 	data, err := readRegularFile(path, artifactDesc(backfillPlanLabel, gen, path))
 	if err != nil {
 		return BackfillPlan{}, false, err
@@ -301,19 +303,19 @@ func (s *StateStore) LoadBackfillPlan(pairIndex int) (BackfillPlan, bool, error)
 }
 
 // AppendBackfillProgress validates entry and appends it as a single Canonical Extended
-// JSON v2 line directly to pairIndex's active progress journal (progress-g<NNNN>.jsonl),
-// lazily initializing the pair at epoch 1 and generation 1 if absent.
+// JSON v2 line directly to jobID's active progress journal (progress-g<NNNN>.jsonl).
+// It fails closed with ErrJobNotFound if jobID is not registered in the manifest.
 //
 // Resume contract: LoadBackfillProgress tolerates at most one trailing truncated or
 // corrupt line at EOF. Callers resuming a previously written generation after an
-// unclean shutdown must call CompactBackfillProgress(pairIndex) before appending new
+// unclean shutdown must call CompactBackfillProgress(jobID) before appending new
 // entries so a prior truncated tail line cannot turn into fatal mid-file corruption on
 // subsequent replay.
-func (s *StateStore) AppendBackfillProgress(pairIndex int, entry ProgressEntry) error {
+func (s *StateStore) AppendBackfillProgress(jobID string, entry ProgressEntry) error {
 	if s == nil {
 		return ErrStoreClosed
 	}
-	pw, err := s.getOrCreateProgressWriter(pairIndex)
+	pw, err := s.getOrCreateProgressWriter(jobID)
 	if err != nil {
 		return err
 	}
@@ -336,7 +338,7 @@ func (s *StateStore) AppendBackfillProgress(pairIndex int, entry ProgressEntry) 
 		return ErrStoreClosed
 	}
 
-	activeEpoch, activeGen, epochDir, err := s.resolveOrInitProgressTarget(pairIndex)
+	activeEpoch, activeGen, epochDir, err := s.resolveProgressTarget(jobID)
 	if err != nil {
 		return err
 	}
@@ -346,7 +348,7 @@ func (s *StateStore) AppendBackfillProgress(pairIndex int, entry ProgressEntry) 
 		}
 	}
 	if pw.file == nil {
-		if err := s.ensureEpochDirHierarchy(pairIndex, activeEpoch); err != nil {
+		if err := s.ensureEpochDirHierarchy(jobID, activeEpoch); err != nil {
 			return err
 		}
 		journalPath := progressJournalFilePath(epochDir, activeGen)
@@ -371,21 +373,17 @@ func (s *StateStore) AppendBackfillProgress(pairIndex int, entry ProgressEntry) 
 	return nil
 }
 
-// SyncBackfillProgress flushes the currently open progress journal handle for pairIndex
-// to disk. If no journal handle is currently open for pairIndex, SyncBackfillProgress
+// SyncBackfillProgress flushes the currently open progress journal handle for jobID
+// to disk. If no journal handle is currently open for jobID, SyncBackfillProgress
 // returns nil without touching disk.
-func (s *StateStore) SyncBackfillProgress(pairIndex int) error {
+func (s *StateStore) SyncBackfillProgress(jobID string) error {
 	if s == nil {
 		return ErrStoreClosed
 	}
-	s.mu.RLock()
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
-		s.mu.RUnlock()
+	pw, err := s.lookupProgressWriter(jobID, true)
+	if err != nil {
 		return err
 	}
-	pw := s.progressWriters[pairIndex]
-	s.mu.RUnlock()
-
 	if pw == nil {
 		return nil
 	}
@@ -403,18 +401,19 @@ func (s *StateStore) SyncBackfillProgress(pairIndex int) error {
 	return nil
 }
 
-// LoadBackfillProgress replays pairIndex's active progress snapshot and journal into a
-// canonically sorted ProgressSnapshot. When pairIndex is not yet recorded in the
-// manifest, it returns an empty generation-1 snapshot without modifying disk.
-func (s *StateStore) LoadBackfillProgress(pairIndex int) (ProgressSnapshot, error) {
+// LoadBackfillProgress replays jobID's active progress snapshot and journal into a
+// canonically sorted ProgressSnapshot. When jobID is not yet recorded in the manifest,
+// it returns an empty generation-1 snapshot without modifying disk or allocating a
+// progress writer entry.
+func (s *StateStore) LoadBackfillProgress(jobID string) (ProgressSnapshot, error) {
 	if s == nil {
 		return ProgressSnapshot{}, ErrStoreClosed
 	}
-	pw, err := s.getOrCreateProgressWriter(pairIndex)
-	if err != nil && !errors.Is(err, ErrReadOnly) {
+	pw, err := s.lookupProgressWriter(jobID, false)
+	if err != nil {
 		return ProgressSnapshot{}, err
 	}
-	if err == nil {
+	if pw != nil {
 		pw.mu.Lock()
 		defer pw.mu.Unlock()
 		if pw.closed {
@@ -422,7 +421,7 @@ func (s *StateStore) LoadBackfillProgress(pairIndex int) (ProgressSnapshot, erro
 		}
 	}
 
-	existed, _, activeGen, epochDir, err := s.readProgressTarget(pairIndex, false)
+	existed, _, activeGen, epochDir, err := s.readProgressTarget(jobID, false)
 	if err != nil {
 		return ProgressSnapshot{}, err
 	}
@@ -432,15 +431,16 @@ func (s *StateStore) LoadBackfillProgress(pairIndex int) (ProgressSnapshot, erro
 	return replayProgressGeneration(epochDir, activeGen)
 }
 
-// CompactBackfillProgress replays pairIndex's active progress generation, closes any
-// open journal handle, atomically writes the compacted state to
-// progress-g<nextGen>.snapshot.json, and advances PairManifest.ActiveBackfillProgressGen
-// in manifest.json. Prior generation files are left intact.
-func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, error) {
+// CompactBackfillProgress replays jobID's active progress generation, closes any open
+// journal handle, atomically writes the compacted state to
+// progress-g<nextGen>.snapshot.json, and advances JobManifest.ActiveBackfillProgressGen
+// in manifest.json. Prior generation files are left intact. It fails closed with
+// ErrJobNotFound if jobID is not registered in the manifest.
+func (s *StateStore) CompactBackfillProgress(jobID string) (ProgressSnapshot, error) {
 	if s == nil {
 		return ProgressSnapshot{}, ErrStoreClosed
 	}
-	pw, err := s.getOrCreateProgressWriter(pairIndex)
+	pw, err := s.getOrCreateProgressWriter(jobID)
 	if err != nil {
 		return ProgressSnapshot{}, err
 	}
@@ -451,22 +451,18 @@ func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, e
 		return ProgressSnapshot{}, ErrStoreClosed
 	}
 
-	existed, activeEpoch, activeGen, epochDir, err := s.readProgressTarget(pairIndex, true)
+	activeEpoch, activeGen, epochDir, err := s.resolveProgressTarget(jobID)
 	if err != nil {
 		return ProgressSnapshot{}, err
 	}
-	key := PairKey(pairIndex)
 	if activeGen == math.MaxInt {
-		return ProgressSnapshot{}, fmt.Errorf("pair %q backfill progress generation overflow", key)
+		return ProgressSnapshot{}, fmt.Errorf("job %q backfill progress generation overflow", jobID)
 	}
 	nextGen := activeGen + 1
 
-	replayed := emptyProgressSnapshot(activeGen)
-	if existed {
-		replayed, err = replayProgressGeneration(epochDir, activeGen)
-		if err != nil {
-			return ProgressSnapshot{}, err
-		}
+	replayed, err := replayProgressGeneration(epochDir, activeGen)
+	if err != nil {
+		return ProgressSnapshot{}, err
 	}
 
 	if err := pw.closeLocked(); err != nil {
@@ -488,7 +484,7 @@ func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, e
 		return ProgressSnapshot{}, err
 	}
 
-	if err := s.ensureEpochDirHierarchy(pairIndex, activeEpoch); err != nil {
+	if err := s.ensureEpochDirHierarchy(jobID, activeEpoch); err != nil {
 		return ProgressSnapshot{}, err
 	}
 
@@ -501,27 +497,27 @@ func (s *StateStore) CompactBackfillProgress(pairIndex int) (ProgressSnapshot, e
 	// Phase 2: verify the active epoch/generation did not shift while unlocked and commit.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
+	if err := s.checkJobLocked(jobID, true); err != nil {
 		return ProgressSnapshot{}, err
 	}
-	nextPair, ok := s.pairForUpdateLocked(key, now)
-	gotEpoch, gotGen := 1, 1
-	if ok {
-		gotEpoch = nextPair.ActiveEpoch
-		gotGen = nextPair.ActiveBackfillProgressGen
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return ProgressSnapshot{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
-	if gotEpoch != activeEpoch || gotGen != activeGen {
+	if existing.ActiveEpoch != activeEpoch || existing.ActiveBackfillProgressGen != activeGen {
 		return ProgressSnapshot{}, fmt.Errorf(
-			"pair %q backfill progress modified concurrently during compaction: got %s/%s, want %s/%s",
-			key,
-			FormatEpoch(gotEpoch),
-			FormatGen(gotGen),
+			"job %q backfill progress modified concurrently during compaction: got %s/%s, want %s/%s",
+			jobID,
+			FormatEpoch(existing.ActiveEpoch),
+			FormatGen(existing.ActiveBackfillProgressGen),
 			FormatEpoch(activeEpoch),
 			FormatGen(activeGen),
 		)
 	}
-	nextPair.ActiveBackfillProgressGen = nextGen
-	if err := s.commitPairManifestLocked(key, nextPair, now); err != nil {
+	nextJob := cloneJobManifest(existing)
+	nextJob.ActiveBackfillProgressGen = nextGen
+	nextJob.UpdatedAt = now
+	if err := s.commitJobManifestLocked(jobID, nextJob, now); err != nil {
 		return ProgressSnapshot{}, err
 	}
 	return compacted, nil
@@ -533,54 +529,31 @@ func (s *StateStore) isClosed() bool {
 	return s.closed
 }
 
-func (s *StateStore) readProgressTarget(pairIndex int, requireWritable bool) (existed bool, activeEpoch, activeGen int, epochDir string, err error) {
+func (s *StateStore) readProgressTarget(jobID string, requireWritable bool) (existed bool, activeEpoch, activeGen int, epochDir string, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.checkPairLocked(pairIndex, requireWritable); err != nil {
+	if err := s.checkJobLocked(jobID, requireWritable); err != nil {
 		return false, 0, 0, "", err
 	}
-	if pair, ok := s.manifest.Pairs[PairKey(pairIndex)]; ok {
-		return true, pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
+	if job, ok := s.manifest.Jobs[jobID]; ok {
+		return true, job.ActiveEpoch, job.ActiveBackfillProgressGen, s.epochDirPath(jobID, job.ActiveEpoch), nil
 	}
-	return false, 1, 1, s.epochDirPath(pairIndex, 1), nil
+	return false, 1, 1, s.epochDirPath(jobID, 1), nil
 }
 
-func (s *StateStore) resolveOrInitProgressTarget(pairIndex int) (activeEpoch, activeGen int, epochDir string, err error) {
-	key := PairKey(pairIndex)
-
+func (s *StateStore) resolveProgressTarget(jobID string) (activeEpoch, activeGen int, epochDir string, err error) {
 	s.mu.RLock()
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
-		s.mu.RUnlock()
-		return 0, 0, "", err
-	}
-	if pair, ok := s.manifest.Pairs[key]; ok {
-		epoch := pair.ActiveEpoch
-		gen := pair.ActiveBackfillProgressGen
-		dir := s.epochDirPath(pairIndex, epoch)
-		s.mu.RUnlock()
-		return epoch, gen, dir, nil
-	}
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.checkPairLocked(pairIndex, true); err != nil {
+	if err := s.checkJobLocked(jobID, true); err != nil {
 		return 0, 0, "", err
 	}
-	if pair, ok := s.manifest.Pairs[key]; ok {
-		return pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
+	job, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return 0, 0, "", fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
-
-	now := normalizeBSONTime(time.Now())
-	pair, _ := s.pairForUpdateLocked(key, now)
-	if err := s.ensureEpochDirHierarchy(pairIndex, pair.ActiveEpoch); err != nil {
-		return 0, 0, "", err
-	}
-	if err := s.commitPairManifestLocked(key, pair, now); err != nil {
-		return 0, 0, "", err
-	}
-	return pair.ActiveEpoch, pair.ActiveBackfillProgressGen, s.epochDirPath(pairIndex, pair.ActiveEpoch), nil
+	return job.ActiveEpoch, job.ActiveBackfillProgressGen, s.epochDirPath(jobID, job.ActiveEpoch), nil
 }
 
 func backfillPlanFilePath(epochDir string, gen int) string {

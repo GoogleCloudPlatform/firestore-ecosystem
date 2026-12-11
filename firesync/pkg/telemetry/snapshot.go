@@ -19,7 +19,7 @@ import "time"
 // SchemaVersion is the version of the JSON telemetry Snapshot schema.
 const SchemaVersion = 1
 
-// ProcessState represents the process or pair lifecycle state of a FireSync migration.
+// ProcessState represents the process or job lifecycle state of a FireSync migration.
 type ProcessState string
 
 const (
@@ -198,70 +198,71 @@ type DLQRetryCounters struct {
 	RecordsSkipped      int64
 }
 
-// PairRawCounters holds the point-in-time lifecycle process state, active execution
-// phase, and aggregated raw counters for a single database pair.
-type PairRawCounters struct {
-	// PairIndex is the zero-based index identifying the database pair within the run.
-	PairIndex int
+// JobRawCounters holds the point-in-time lifecycle process state, active execution
+// phase, and aggregated raw counters for a single database job.
+type JobRawCounters struct {
+	// JobID is the unique identifier for the database job within the process.
+	JobID string
 
-	// ProcessState is the effective lifecycle state for this pair. While the run
-	// is live and draining, non-finalized, non-failed pairs inherit ProcessStateDraining.
+	// ProcessState is the effective lifecycle state for this job. While the process
+	// is live and draining, non-finalized, non-failed jobs inherit ProcessStateDraining.
 	ProcessState ProcessState
 
-	// Phase is the active pair-scoped execution phase. It is preserved on
+	// Phase is the active job-scoped execution phase. It is preserved on
 	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
 	// diagnostics, and is "" when idle or ProcessStateDone.
 	Phase Phase
 
 	// Counters holds point-in-time raw counters summed across all registered
-	// phase sources for this pair (DLQRetry is nil unless a source reports one).
-	Counters PairCounters
+	// phase sources for this job (DLQRetry is nil unless a source reports one).
+	Counters JobCounters
 }
 
 // RawCounters is the point-in-time counter input sampled by RateTracker and Sampler.
 type RawCounters struct {
-	// ProcessState is the effective run-level lifecycle state
+	// ProcessState is the effective process-level lifecycle state
 	// (ProcessStateInitializing by default, or "" in zero-value structs and
 	// legacy schema_version 1 pkg/migration snapshots).
 	ProcessState ProcessState
 
-	// Phase is the active global (run-scoped) execution phase, such as
-	// PhasePreflight. Some execution phases can be global (run-scoped) and are
-	// tracked here; Phase is "" once pair-scoped phases (such as
+	// Phase is the active global (process-scoped) execution phase, such as
+	// PhasePreflight. Some execution phases can be global (process-scoped) and are
+	// tracked here; Phase is "" once job-scoped phases (such as
 	// PhaseCaptureResumeToken, PhaseBackfill, PhaseRetryDLQ, and
-	// PhaseStreamingCDC) take over in Pairs[i].Phase, preserved on run-level
+	// PhaseStreamingCDC) take over in Jobs[i].Phase, preserved on process-level
 	// ProcessStateDraining, ProcessStateInterrupted, and ProcessStateFailed for
 	// diagnostics, cleared on ProcessStateDone, and still populated by legacy
 	// schema_version 1 pkg/migration snapshots until retired.
 	Phase Phase
 
-	// DatabasePairs is the total number of database pairs tracked in the run.
+	// DatabasePairs is the total number of database jobs tracked in the process
+	// (populated as len(Jobs) for schema_version 1 compatibility).
 	DatabasePairs int
 
-	// DLQCount is the active unresolved DLQ document count summed across all pairs.
+	// DLQCount is the active unresolved DLQ document count summed across all jobs.
 	DLQCount int64
 
 	// DLQByCategory holds active unresolved DLQ document counts summed across
-	// all pairs and grouped by error category.
+	// all jobs and grouped by error category.
 	DLQByCategory DLQCategoryCounts
 
-	// Backfill holds cumulative backfill counters summed across all pairs.
+	// Backfill holds cumulative backfill counters summed across all jobs.
 	Backfill BackfillCounters
 
-	// CDC holds cumulative change-stream CDC counters summed across all pairs.
+	// CDC holds cumulative change-stream CDC counters summed across all jobs.
 	CDC CDCCounters
 
-	// DLQRetry holds aggregated DLQ retry pass counters across all pairs, or
-	// nil when no pair reports a retry pass.
+	// DLQRetry holds aggregated DLQ retry pass counters across all jobs, or
+	// nil when no job reports a retry pass.
 	DLQRetry *DLQRetryCounters
 
-	// Lag holds cumulative CDC stage latency duration sums aggregated across all pairs.
+	// Lag holds cumulative CDC stage latency duration sums aggregated across all jobs.
 	Lag LagAccumulators
 
-	// Pairs holds per-pair state and aggregated raw counters sorted by PairIndex
-	// ascending, or nil when untracked (zero-pair RunTracker) or produced by
+	// Jobs holds per-job state and aggregated raw counters sorted by JobID
+	// ascending, or nil when untracked (zero-job ProcessTracker) or produced by
 	// legacy pkg/migration.
-	Pairs []PairRawCounters
+	Jobs []JobRawCounters
 }
 
 // Metadata holds static run-level attributes attached to every Snapshot.
