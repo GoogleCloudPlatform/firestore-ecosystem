@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -320,6 +322,47 @@ func (s *StateStore) ResolveJob(identity JobIdentity) (jobID string, manifest Jo
 	return id, cloneJobManifest(job), true, nil
 }
 
+// VerifyJobScope checks whether scope matches the persisted ScopeHash for jobID.
+// It returns ErrJobNotFound if jobID is absent and *ScopeDriftError (wrapping ErrScopeDrift)
+// on mismatch without mutating disk.
+func (s *StateStore) VerifyJobScope(jobID string, scope JobScope) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.mu.RLock()
+	if err := s.checkJobLocked(jobID, false); err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+	normScope, err := scope.Normalized()
+	if err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+	newHash, err := normScope.Hash()
+	if err != nil {
+		s.mu.RUnlock()
+		return err
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		s.mu.RUnlock()
+		return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+	if existing.ScopeHash == newHash {
+		s.mu.RUnlock()
+		return nil
+	}
+
+	epoch := existing.ActiveEpoch
+	oldHash := existing.ScopeHash
+	configPath := filepath.Join(s.epochDirPath(jobID, epoch), EpochConfigFileName)
+	s.mu.RUnlock()
+
+	return buildScopeDriftError(configPath, jobID, epoch, oldHash, newHash, normScope)
+}
+
 type scopeDriftLookup struct {
 	configPath string
 	jobID      string
@@ -424,6 +467,121 @@ func (s *StateStore) ensureJobEpochLocked(identity JobIdentity, scope JobScope, 
 	return newID, cloneJobManifest(job), nil, nil
 }
 
+// RecordStep records or updates stepName within jobID's active epoch and persists
+// manifest.json atomically. It fails closed with ErrJobNotFound if jobID is not
+// registered in the manifest.
+func (s *StateStore) RecordStep(jobID string, stepName string, rec StepRecord) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkJobLocked(jobID, true); err != nil {
+		return err
+	}
+	if strings.TrimSpace(stepName) == "" {
+		return errors.New("step name must not be empty")
+	}
+	if !rec.State.IsValid() {
+		return fmt.Errorf("invalid step state %q", rec.State)
+	}
+	if rec.FailedCount < 0 {
+		return fmt.Errorf("invalid failed count %d: must be >= 0", rec.FailedCount)
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+
+	now := time.Now().UTC().Round(0)
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = now
+	} else {
+		rec.UpdatedAt = rec.UpdatedAt.UTC().Round(0)
+	}
+	if !rec.CompletedAt.IsZero() {
+		rec.CompletedAt = rec.CompletedAt.UTC().Round(0)
+	} else if rec.State.IsCompleted() {
+		rec.CompletedAt = rec.UpdatedAt
+	}
+
+	job := cloneJobManifest(existing)
+	job.UpdatedAt = now
+	job.Steps[stepName] = rec
+	return s.commitJobManifestLocked(jobID, job, now)
+}
+
+// AdvanceEpoch creates a new immutable epoch directory for jobID above both the current
+// active epoch and any existing epoch directories on disk, writes the new epoch's config-snapshot.json
+// atomically first, resets generation counters and step records, updates ScopeHash, increments
+// EpochResetCount, and persists manifest.json atomically second. Prior epoch directories and
+// artifacts (including prior config-snapshot.json) are left untouched.
+func (s *StateStore) AdvanceEpoch(jobID string, scope JobScope, tuning JobTuningSnapshot) (JobManifest, error) {
+	if s == nil {
+		return JobManifest{}, ErrStoreClosed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkJobLocked(jobID, true); err != nil {
+		return JobManifest{}, err
+	}
+
+	normScope, err := scope.Normalized()
+	if err != nil {
+		return JobManifest{}, err
+	}
+	scopeHash, err := normScope.Hash()
+	if err != nil {
+		return JobManifest{}, err
+	}
+
+	existing, ok := s.manifest.Jobs[jobID]
+	if !ok {
+		return JobManifest{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+	if existing.EpochResetCount == math.MaxInt {
+		return JobManifest{}, fmt.Errorf("job %q epochResetCount overflow", jobID)
+	}
+
+	maxOnDisk, err := scanMaxEpochDir(filepath.Join(s.stateDir, jobsDirName, jobID, epochsDirName))
+	if err != nil {
+		return JobManifest{}, err
+	}
+
+	maxEpoch := max(existing.ActiveEpoch, maxOnDisk)
+	if maxEpoch == math.MaxInt {
+		return JobManifest{}, fmt.Errorf("job %q epoch number overflow", jobID)
+	}
+	nextEpoch := maxEpoch + 1
+	resetCount := existing.EpochResetCount + 1
+
+	if err := s.ensureEpochDirHierarchy(jobID, nextEpoch); err != nil {
+		return JobManifest{}, err
+	}
+
+	now := time.Now().UTC().Round(0)
+	configPath := filepath.Join(s.epochDirPath(jobID, nextEpoch), EpochConfigFileName)
+	snap := EpochConfigSnapshot{
+		CapturedAt:    now,
+		ScopeHash:     scopeHash,
+		Identity:      cloneJobIdentity(existing.Identity),
+		Scope:         normScope,
+		InitialTuning: tuning,
+	}
+	if err := writeEpochConfigAtomic(configPath, snap); err != nil {
+		return JobManifest{}, err
+	}
+
+	nextJob := newJobManifest(existing.Identity, scopeHash, nextEpoch, resetCount, now)
+	if err := s.commitJobManifestLocked(jobID, nextJob, now); err != nil {
+		return JobManifest{}, err
+	}
+	return cloneJobManifest(nextJob), nil
+}
+
 // EpochDir returns the directory path for jobID and epoch without creating directories.
 func (s *StateStore) EpochDir(jobID string, epoch int) (string, error) {
 	if s == nil {
@@ -448,6 +606,15 @@ func (s *StateStore) EpochConfigPath(jobID string, epoch int) (string, error) {
 		return "", err
 	}
 	return filepath.Join(epochDir, EpochConfigFileName), nil
+}
+
+// LoadEpochConfig loads and validates the immutable EpochConfigSnapshot for jobID and epoch.
+func (s *StateStore) LoadEpochConfig(jobID string, epoch int) (EpochConfigSnapshot, bool, error) {
+	configPath, err := s.EpochConfigPath(jobID, epoch)
+	if err != nil {
+		return EpochConfigSnapshot{}, false, err
+	}
+	return loadEpochConfigSnapshot(configPath)
 }
 
 // DLQPath returns the active epoch- and generation-scoped DLQ file path for jobID and
@@ -687,4 +854,41 @@ func validateAndInitManifestMaps(m *Manifest) error {
 		m.Jobs[jobID] = job
 	}
 	return nil
+}
+
+// parseCanonicalID parses a canonical <prefix><zero-padded-int><suffix> identifier of at least minDigits digits and value >= minVal.
+func parseCanonicalID(name, prefix, suffix string, minDigits, minVal int) (int, bool) {
+	rest, ok := strings.CutPrefix(name, prefix)
+	if !ok {
+		return 0, false
+	}
+	numStr, ok := strings.CutSuffix(rest, suffix)
+	if !ok || len(numStr) < minDigits {
+		return 0, false
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < minVal || name != fmt.Sprintf("%s%0*d%s", prefix, minDigits, n, suffix) {
+		return 0, false
+	}
+	return n, true
+}
+
+func scanMaxEpochDir(epochsDir string) (int, error) {
+	entries, err := os.ReadDir(epochsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read epochs directory %q: %w", epochsDir, err)
+	}
+	maxEpoch := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if n, ok := parseCanonicalID(entry.Name(), "e", "", 4, 1); ok && n > maxEpoch {
+			maxEpoch = n
+		}
+	}
+	return maxEpoch, nil
 }
