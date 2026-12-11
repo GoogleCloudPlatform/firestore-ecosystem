@@ -17,6 +17,7 @@ package phase_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -32,21 +33,50 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
+const (
+	testJobID0 = "00000000-0000-4000-8000-000000000001"
+	testJobID1 = "00000000-0000-4000-8000-000000000002"
+	testJobID2 = "00000000-0000-4000-8000-000000000003"
+)
+
 type stubDLQInspector struct {
-	count int64
+	count        int64
+	lastJobID    string
+	lastDLQPhase string
 }
 
 var _ phase.DLQInspector = (*stubDLQInspector)(nil)
 
-func (s *stubDLQInspector) CountUnresolved(_ context.Context, _ int, _ string) (int64, error) {
+func (s *stubDLQInspector) CountUnresolved(_ context.Context, jobID string, dlqPhase string) (int64, error) {
+	s.lastJobID = jobID
+	s.lastDLQPhase = dlqPhase
 	return s.count, nil
 }
 
-type nilPairReporter struct {
+type nilJobReporter struct {
 	telemetry.NoopReporter
 }
 
-func (nilPairReporter) Pair(int) telemetry.PairReporter { return nil }
+func (nilJobReporter) Job(string) telemetry.JobReporter { return nil }
+
+func TestDLQInspector_CountUnresolvedAcceptsJobIDAndPhase(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubDLQInspector{count: 7}
+	var inspector phase.DLQInspector = stub
+
+	got, err := inspector.CountUnresolved(context.Background(), testJobID1, state.DLQPhaseBackfill)
+	if err != nil {
+		t.Fatalf("CountUnresolved() error = %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("CountUnresolved() = %d, want 7", got)
+	}
+	if stub.lastJobID != testJobID1 || stub.lastDLQPhase != state.DLQPhaseBackfill {
+		t.Fatalf("recorded args = (%q, %q), want (%q, %q)",
+			stub.lastJobID, stub.lastDLQPhase, testJobID1, state.DLQPhaseBackfill)
+	}
+}
 
 func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 	t.Parallel()
@@ -82,7 +112,7 @@ func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 func TestExecutionEnv_Reporter_ReturnsConfiguredTracker(t *testing.T) {
 	t.Parallel()
 
-	tracker := telemetry.NewRunTracker(2)
+	tracker := telemetry.NewProcessTracker(testJobID0, testJobID1)
 	env := &phase.ExecutionEnv{Telemetry: tracker}
 
 	if got := env.Reporter(); got != tracker {
@@ -93,12 +123,12 @@ func TestExecutionEnv_Reporter_ReturnsConfiguredTracker(t *testing.T) {
 func TestExecutionEnv_Reporter_PreservesTypedNilTrackerSafely(t *testing.T) {
 	t.Parallel()
 
-	var typedNil *telemetry.RunTracker
+	var typedNil *telemetry.ProcessTracker
 	env := &phase.ExecutionEnv{Telemetry: typedNil}
 
 	got := env.Reporter()
 	if got != typedNil {
-		t.Fatalf("env.Reporter() = %T, want typed-nil *telemetry.RunTracker", got)
+		t.Fatalf("env.Reporter() = %T, want typed-nil *telemetry.ProcessTracker", got)
 	}
 	if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
 		t.Fatalf("typedNil.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
@@ -108,123 +138,123 @@ func TestExecutionEnv_Reporter_PreservesTypedNilTrackerSafely(t *testing.T) {
 	}
 }
 
-func TestExecutionEnv_PairReporter_DefaultsToNoopWhenNilUnsetOrNegativePairIndex(t *testing.T) {
+func TestExecutionEnv_JobReporter_DefaultsToNoopWhenNilUnsetOrBlankJobID(t *testing.T) {
 	t.Parallel()
 
 	var nilEnv *phase.ExecutionEnv
-	nilPR := nilEnv.PairReporter()
-	if nilPR != (telemetry.NoopPairReporter{}) {
-		t.Fatalf("nilEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", nilPR, nilPR)
+	nilJR := nilEnv.JobReporter()
+	if nilJR != (telemetry.NoopJobReporter{}) {
+		t.Fatalf("nilEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", nilJR, nilJR)
 	}
-	if ps := nilPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("nilEnv.PairReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ps := nilJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("nilEnv.JobReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
 	}
-	if p := nilPR.Phase(); p != "" {
-		t.Fatalf("nilEnv.PairReporter().Phase() = %q, want %q", p, "")
+	if p := nilJR.Phase(); p != "" {
+		t.Fatalf("nilEnv.JobReporter().Phase() = %q, want %q", p, "")
 	}
 
-	unsetEnv := &phase.ExecutionEnv{PairIndex: 0}
-	unsetPR := unsetEnv.PairReporter()
-	if unsetPR != (telemetry.NoopPairReporter{}) {
-		t.Fatalf("unsetEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", unsetPR, unsetPR)
+	unsetEnv := &phase.ExecutionEnv{JobID: testJobID0}
+	unsetJR := unsetEnv.JobReporter()
+	if unsetJR != (telemetry.NoopJobReporter{}) {
+		t.Fatalf("unsetEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", unsetJR, unsetJR)
 	}
-	if ps := unsetPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("unsetEnv.PairReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ps := unsetJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("unsetEnv.JobReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
 	}
-	if p := unsetPR.Phase(); p != "" {
-		t.Fatalf("unsetEnv.PairReporter().Phase() = %q, want %q", p, "")
+	if p := unsetJR.Phase(); p != "" {
+		t.Fatalf("unsetEnv.JobReporter().Phase() = %q, want %q", p, "")
 	}
 	if unsetEnv.Telemetry != nil {
 		t.Fatalf("unsetEnv.Telemetry = %v, want nil (unchanged)", unsetEnv.Telemetry)
 	}
 
-	for _, pairIdx := range []int{-1, -3} {
-		tracker := telemetry.NewRunTracker(1)
-		env := &phase.ExecutionEnv{PairIndex: pairIdx, Telemetry: tracker}
-		pr := env.PairReporter()
-		if pr != (telemetry.NoopPairReporter{}) {
-			t.Fatalf("env(PairIndex=%d).PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", pairIdx, pr, pr)
+	for _, blankID := range []string{"", "   ", "\t\n "} {
+		tracker := telemetry.NewProcessTracker(testJobID0)
+		env := &phase.ExecutionEnv{JobID: blankID, Telemetry: tracker}
+		jr := env.JobReporter()
+		if jr != (telemetry.NoopJobReporter{}) {
+			t.Fatalf("env(JobID=%q).JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", blankID, jr, jr)
 		}
-		if ps := pr.ProcessState(); ps != telemetry.ProcessStateInitializing {
-			t.Fatalf("env(PairIndex=%d).PairReporter().ProcessState() = %q, want %q", pairIdx, ps, telemetry.ProcessStateInitializing)
+		if ps := jr.ProcessState(); ps != telemetry.ProcessStateInitializing {
+			t.Fatalf("env(JobID=%q).JobReporter().ProcessState() = %q, want %q", blankID, ps, telemetry.ProcessStateInitializing)
 		}
-		if p := pr.Phase(); p != "" {
-			t.Fatalf("env(PairIndex=%d).PairReporter().Phase() = %q, want %q", pairIdx, p, "")
+		if p := jr.Phase(); p != "" {
+			t.Fatalf("env(JobID=%q).JobReporter().Phase() = %q, want %q", blankID, p, "")
 		}
 
 		// Mutating the returned noop reporter must not mutate tracker or env.Telemetry.
-		pr.MarkRunning()
-		pr.SetPhase(telemetry.PhaseBackfill)
+		jr.MarkRunning()
+		jr.SetPhase(telemetry.PhaseBackfill)
 		if env.Telemetry != tracker {
-			t.Fatalf("env(PairIndex=%d).Telemetry mutated", pairIdx)
+			t.Fatalf("env(JobID=%q).Telemetry mutated", blankID)
 		}
 		raw := tracker.CollectRawCounters()
-		if len(raw.Pairs) != 1 || raw.Pairs[0].ProcessState != telemetry.ProcessStateInitializing || raw.Pairs[0].Phase != "" {
-			t.Fatalf("env(PairIndex=%d).PairReporter() mutated tracker pairs: %+v", pairIdx, raw.Pairs)
+		if len(raw.Jobs) != 1 || raw.Jobs[0].JobID != testJobID0 || raw.Jobs[0].ProcessState != telemetry.ProcessStateInitializing || raw.Jobs[0].Phase != "" {
+			t.Fatalf("env(JobID=%q).JobReporter() mutated tracker jobs: %+v", blankID, raw.Jobs)
 		}
 	}
 }
 
-func TestExecutionEnv_PairReporter_RoutesToConfiguredPair(t *testing.T) {
+func TestExecutionEnv_JobReporter_RoutesToConfiguredJob(t *testing.T) {
 	t.Parallel()
 
-	tracker := telemetry.NewRunTracker(2)
-	env := &phase.ExecutionEnv{PairIndex: 1, Telemetry: tracker}
+	tracker := telemetry.NewProcessTracker(testJobID0, testJobID1)
+	env := &phase.ExecutionEnv{JobID: testJobID1, Telemetry: tracker}
 
-	pr := env.PairReporter()
-	pr.SetPhase(telemetry.PhaseBackfill)
-	pr.RegisterSource(telemetry.PhaseBackfill, telemetry.PairCounterFunc(func() telemetry.PairCounters {
-		return telemetry.PairCounters{Backfill: telemetry.BackfillCounters{DocsApplied: 42}}
+	jr := env.JobReporter()
+	jr.SetPhase(telemetry.PhaseBackfill)
+	jr.RegisterSource(telemetry.PhaseBackfill, telemetry.JobCounterFunc(func() telemetry.JobCounters {
+		return telemetry.JobCounters{Backfill: telemetry.BackfillCounters{DocsApplied: 42}}
 	}))
 
 	raw := tracker.CollectRawCounters()
-	if len(raw.Pairs) != 2 {
-		t.Fatalf("len(raw.Pairs) = %d, want 2", len(raw.Pairs))
+	if len(raw.Jobs) != 2 {
+		t.Fatalf("len(raw.Jobs) = %d, want 2", len(raw.Jobs))
 	}
-	if raw.Pairs[0].PairIndex != 0 ||
-		raw.Pairs[0].ProcessState != telemetry.ProcessStateInitializing ||
-		raw.Pairs[0].Phase != "" ||
-		raw.Pairs[0].Counters.Backfill.DocsApplied != 0 {
-		t.Fatalf("raw.Pairs[0] = %+v, want PairIndex=0 INITIALIZING phase=\"\" DocsApplied=0", raw.Pairs[0])
+	if raw.Jobs[0].JobID != testJobID0 ||
+		raw.Jobs[0].ProcessState != telemetry.ProcessStateInitializing ||
+		raw.Jobs[0].Phase != "" ||
+		raw.Jobs[0].Counters.Backfill.DocsApplied != 0 {
+		t.Fatalf("raw.Jobs[0] = %+v, want JobID=%s INITIALIZING phase=\"\" DocsApplied=0", raw.Jobs[0], testJobID0)
 	}
-	if raw.Pairs[1].PairIndex != 1 ||
-		raw.Pairs[1].ProcessState != telemetry.ProcessStateRunning ||
-		raw.Pairs[1].Phase != telemetry.PhaseBackfill ||
-		raw.Pairs[1].Counters.Backfill.DocsApplied != 42 {
-		t.Fatalf("raw.Pairs[1] = %+v, want PairIndex=1 RUNNING phase=BACKFILL DocsApplied=42", raw.Pairs[1])
+	if raw.Jobs[1].JobID != testJobID1 ||
+		raw.Jobs[1].ProcessState != telemetry.ProcessStateRunning ||
+		raw.Jobs[1].Phase != telemetry.PhaseBackfill ||
+		raw.Jobs[1].Counters.Backfill.DocsApplied != 42 {
+		t.Fatalf("raw.Jobs[1] = %+v, want JobID=%s RUNNING phase=BACKFILL DocsApplied=42", raw.Jobs[1], testJobID1)
 	}
 }
 
-func TestExecutionEnv_PairReporter_HandlesTypedNilAndNilPairReturn(t *testing.T) {
+func TestExecutionEnv_JobReporter_HandlesTypedNilAndNilJobReturn(t *testing.T) {
 	t.Parallel()
 
-	var typedNil *telemetry.RunTracker
-	typedNilEnv := &phase.ExecutionEnv{PairIndex: 0, Telemetry: typedNil}
-	typedNilPR := typedNilEnv.PairReporter()
-	if typedNilPR != (telemetry.NoopPairReporter{}) {
-		t.Fatalf("typedNilEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", typedNilPR, typedNilPR)
+	var typedNil *telemetry.ProcessTracker
+	typedNilEnv := &phase.ExecutionEnv{JobID: testJobID0, Telemetry: typedNil}
+	typedNilJR := typedNilEnv.JobReporter()
+	if typedNilJR != (telemetry.NoopJobReporter{}) {
+		t.Fatalf("typedNilEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", typedNilJR, typedNilJR)
 	}
-	typedNilPR.MarkRunning()
-	typedNilPR.SetPhase(telemetry.PhaseBackfill)
-	if ps := typedNilPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("typedNilPR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	typedNilJR.MarkRunning()
+	typedNilJR.SetPhase(telemetry.PhaseBackfill)
+	if ps := typedNilJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("typedNilJR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
 	}
-	if p := typedNilPR.Phase(); p != "" {
-		t.Fatalf("typedNilPR.Phase() = %q, want %q", p, "")
+	if p := typedNilJR.Phase(); p != "" {
+		t.Fatalf("typedNilJR.Phase() = %q, want %q", p, "")
 	}
 
-	nilPairEnv := &phase.ExecutionEnv{PairIndex: 0, Telemetry: nilPairReporter{}}
-	nilPairPR := nilPairEnv.PairReporter()
-	if nilPairPR != (telemetry.NoopPairReporter{}) {
-		t.Fatalf("nilPairEnv.PairReporter() = %T (%v), want telemetry.NoopPairReporter{}", nilPairPR, nilPairPR)
+	nilJobEnv := &phase.ExecutionEnv{JobID: testJobID0, Telemetry: nilJobReporter{}}
+	nilJobJR := nilJobEnv.JobReporter()
+	if nilJobJR != (telemetry.NoopJobReporter{}) {
+		t.Fatalf("nilJobEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", nilJobJR, nilJobJR)
 	}
-	nilPairPR.MarkRunning()
-	nilPairPR.SetPhase(telemetry.PhaseBackfill)
-	if ps := nilPairPR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("nilPairPR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	nilJobJR.MarkRunning()
+	nilJobJR.SetPhase(telemetry.PhaseBackfill)
+	if ps := nilJobJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
+		t.Fatalf("nilJobJR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
 	}
-	if p := nilPairPR.Phase(); p != "" {
-		t.Fatalf("nilPairPR.Phase() = %q, want %q", p, "")
+	if p := nilJobJR.Phase(); p != "" {
+		t.Fatalf("nilJobJR.Phase() = %q, want %q", p, "")
 	}
 }
 
@@ -308,7 +338,7 @@ func TestExecutionEnv_Logger_ReturnsConfiguredLogger(t *testing.T) {
 	}
 }
 
-func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T) {
+func TestExecutionEnv_ForJob_OverridesJobFieldsAndClonesPointers(t *testing.T) {
 	t.Parallel()
 
 	store, err := state.Open(t.TempDir())
@@ -317,20 +347,20 @@ func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	pair0 := config.DatabasePair{
+	job0 := config.DatabasePair{
 		Source: config.SourceConfig{Database: "src_zero"},
 		Target: config.TargetConfig{Database: "dst_zero"},
 	}
-	pair1 := config.DatabasePair{
+	job1 := config.DatabasePair{
 		Source: config.SourceConfig{Database: "src_one"},
 		Target: config.TargetConfig{Database: "dst_one"},
 	}
 	cfg := &config.Config{
 		SaveThreshold: 250,
-		DatabasePairs: []config.DatabasePair{pair0, pair1},
+		DatabasePairs: []config.DatabasePair{job0, job1},
 	}
 	dlq := &stubDLQInspector{count: 5}
-	tracker := telemetry.NewRunTracker(2)
+	tracker := telemetry.NewProcessTracker(testJobID0, testJobID1)
 	log := logger.New()
 	wantTS := primitive.Timestamp{T: 1700000100, I: 7}
 	wantRetry := phase.RetryOptions{
@@ -341,8 +371,8 @@ func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T)
 	retry := wantRetry
 
 	base := &phase.ExecutionEnv{
-		PairIndex:            0,
-		Pair:                 pair0,
+		JobID:                testJobID0,
+		Job:                  job0,
 		Epoch:                1,
 		AllowEpochReset:      false,
 		Mode:                 config.ModeBackfillAndCDC,
@@ -359,18 +389,18 @@ func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T)
 		Retry:                &retry,
 	}
 
-	clone1 := base.ForPair(1, pair1, 2, true)
-	clone2 := base.ForPair(2, pair1, 3, false)
+	clone1 := base.ForJob(testJobID1, job1, 2, true)
+	clone2 := base.ForJob(testJobID2, job1, 3, false)
 
 	if clone1 == base {
-		t.Fatal("ForPair returned base pointer instead of a clone")
+		t.Fatal("ForJob returned base pointer instead of a clone")
 	}
-	if clone1.PairIndex != 1 || clone1.Epoch != 2 || !clone1.AllowEpochReset {
-		t.Fatalf("clone1 pair fields = (pairIndex=%d, epoch=%d, allowReset=%v), want (1, 2, true)",
-			clone1.PairIndex, clone1.Epoch, clone1.AllowEpochReset)
+	if clone1.JobID != testJobID1 || clone1.Epoch != 2 || !clone1.AllowEpochReset {
+		t.Fatalf("clone1 job fields = (jobID=%q, epoch=%d, allowReset=%v), want (%q, 2, true)",
+			clone1.JobID, clone1.Epoch, clone1.AllowEpochReset, testJobID1)
 	}
-	if diff := cmp.Diff(pair1, clone1.Pair); diff != "" {
-		t.Fatalf("clone1.Pair mismatch (-want +got):\n%s", diff)
+	if diff := cmp.Diff(job1, clone1.Job); diff != "" {
+		t.Fatalf("clone1.Job mismatch (-want +got):\n%s", diff)
 	}
 	if clone1.Mode != config.ModeBackfillAndCDC ||
 		clone1.Config != cfg ||
@@ -382,7 +412,7 @@ func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T)
 		!clone1.DryRun ||
 		!clone1.AutoRetryBackfillDLQ ||
 		clone1.ShutdownTimeout != 15*time.Second {
-		t.Fatalf("clone1 did not preserve run-scoped fields and collaborators: %+v", clone1)
+		t.Fatalf("clone1 did not preserve process-scoped fields and collaborators: %+v", clone1)
 	}
 
 	if clone1.Retry == base.Retry || clone1.Retry == clone2.Retry {
@@ -418,18 +448,18 @@ func TestExecutionEnv_ForPair_OverridesPairFieldsAndClonesPointers(t *testing.T)
 	if *clone2.CDCStartTimestamp != wantTS {
 		t.Fatalf("sibling clone2.CDCStartTimestamp mutated to %+v, want %+v", *clone2.CDCStartTimestamp, wantTS)
 	}
-	if base.PairIndex != 0 || base.Epoch != 1 || base.AllowEpochReset || base.Pair.Source.Database != "src_zero" {
-		t.Fatalf("base pair fields mutated: %+v", base)
+	if base.JobID != testJobID0 || base.Epoch != 1 || base.AllowEpochReset || base.Job.Source.Database != "src_zero" {
+		t.Fatalf("base job fields mutated: %+v", base)
 	}
 }
 
-func TestExecutionEnv_ForPair_PreservesNilOptionalPointers(t *testing.T) {
+func TestExecutionEnv_ForJob_PreservesNilOptionalPointers(t *testing.T) {
 	t.Parallel()
 
 	base := &phase.ExecutionEnv{Mode: config.ModeCDCOnly}
-	pair := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
+	job := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
 
-	clone := base.ForPair(0, pair, 1, false)
+	clone := base.ForJob(testJobID0, job, 1, false)
 	if clone.Retry != nil {
 		t.Fatalf("clone.Retry = %+v, want nil", clone.Retry)
 	}
@@ -441,25 +471,25 @@ func TestExecutionEnv_ForPair_PreservesNilOptionalPointers(t *testing.T) {
 	}
 }
 
-func TestExecutionEnv_ForPair_NilReceiver(t *testing.T) {
+func TestExecutionEnv_ForJob_NilReceiver(t *testing.T) {
 	t.Parallel()
 
 	var nilEnv *phase.ExecutionEnv
-	pair := config.DatabasePair{
+	job := config.DatabasePair{
 		Source: config.SourceConfig{Database: "src_nil"},
 		Target: config.TargetConfig{Database: "dst_nil"},
 	}
 
-	clone := nilEnv.ForPair(2, pair, 3, true)
+	clone := nilEnv.ForJob(testJobID2, job, 3, true)
 	if clone == nil {
-		t.Fatal("nilEnv.ForPair() returned nil, want populated *ExecutionEnv")
+		t.Fatal("nilEnv.ForJob() returned nil, want populated *ExecutionEnv")
 	}
-	if clone.PairIndex != 2 || clone.Epoch != 3 || !clone.AllowEpochReset {
-		t.Fatalf("clone pair fields = (pairIndex=%d, epoch=%d, allowReset=%v), want (2, 3, true)",
-			clone.PairIndex, clone.Epoch, clone.AllowEpochReset)
+	if clone.JobID != testJobID2 || clone.Epoch != 3 || !clone.AllowEpochReset {
+		t.Fatalf("clone job fields = (jobID=%q, epoch=%d, allowReset=%v), want (%q, 3, true)",
+			clone.JobID, clone.Epoch, clone.AllowEpochReset, testJobID2)
 	}
-	if diff := cmp.Diff(pair, clone.Pair); diff != "" {
-		t.Fatalf("clone.Pair mismatch (-want +got):\n%s", diff)
+	if diff := cmp.Diff(job, clone.Job); diff != "" {
+		t.Fatalf("clone.Job mismatch (-want +got):\n%s", diff)
 	}
 	if clone.Retry != nil || clone.CDCStartTimestamp != nil {
 		t.Fatalf("clone optional pointers = (Retry=%v, TS=%v), want (nil, nil)",
@@ -467,28 +497,28 @@ func TestExecutionEnv_ForPair_NilReceiver(t *testing.T) {
 	}
 }
 
-func TestExecutionEnv_ForPair_PreservesNonClampedIndices(t *testing.T) {
+func TestExecutionEnv_ForJob_PreservesNonClampedValues(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		pairIndex int
-		epoch     int
+		name  string
+		jobID string
+		epoch int
 	}{
-		{name: "negative_pairIndex_and_zero_epoch", pairIndex: -1, epoch: 0},
-		{name: "negative_pairIndex_and_negative_epoch", pairIndex: -3, epoch: -2},
+		{name: "empty_jobID_and_zero_epoch", jobID: "", epoch: 0},
+		{name: "untrimmed_jobID_and_negative_epoch", jobID: "  untrimmed-id  ", epoch: -2},
 	}
 
-	base := &phase.ExecutionEnv{PairIndex: 4, Epoch: 5}
-	pair := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
+	base := &phase.ExecutionEnv{JobID: testJobID0, Epoch: 5}
+	job := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			clone := base.ForPair(tc.pairIndex, pair, tc.epoch, false)
-			if clone.PairIndex != tc.pairIndex {
-				t.Fatalf("clone.PairIndex = %d, want %d verbatim", clone.PairIndex, tc.pairIndex)
+			clone := base.ForJob(tc.jobID, job, tc.epoch, false)
+			if clone.JobID != tc.jobID {
+				t.Fatalf("clone.JobID = %q, want %q verbatim", clone.JobID, tc.jobID)
 			}
 			if clone.Epoch != tc.epoch {
 				t.Fatalf("clone.Epoch = %d, want %d verbatim", clone.Epoch, tc.epoch)
@@ -497,7 +527,7 @@ func TestExecutionEnv_ForPair_PreservesNonClampedIndices(t *testing.T) {
 	}
 }
 
-func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
+func TestExecutionEnv_ConcurrentReadAndForJob(t *testing.T) {
 	t.Parallel()
 
 	origRetry := phase.RetryOptions{
@@ -506,9 +536,16 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 	}
 	origTS := primitive.Timestamp{T: 1700000200, I: 3}
 
-	tracker := telemetry.NewRunTracker(8)
+	const workers = 12
+	const iterations = 25
+	jobIDs := make([]string, workers)
+	for w := range workers {
+		jobIDs[w] = fmt.Sprintf("00000000-0000-4000-8000-%012d", w+1)
+	}
+
+	tracker := telemetry.NewProcessTracker(jobIDs...)
 	base := &phase.ExecutionEnv{
-		PairIndex: -1,
+		JobID:     "",
 		Epoch:     0,
 		Telemetry: tracker,
 		Retry: &phase.RetryOptions{
@@ -525,8 +562,6 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 		telemetry.PhaseStreamingCDC,
 	}
 
-	const workers = 12
-	const iterations = 25
 	clones := make([]*phase.ExecutionEnv, workers)
 	start := make(chan struct{})
 
@@ -540,17 +575,17 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 			wantPhase := workerPhases[workerID%len(workerPhases)]
 			var last *phase.ExecutionEnv
 			for i := range iterations {
-				pair := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
-				last = base.ForPair(workerID, pair, i+1, workerID%2 == 0)
+				job := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
+				last = base.ForJob(jobIDs[workerID], job, i+1, workerID%2 == 0)
 
 				_ = base.Reporter().Phase()
-				_ = base.PairReporter().Phase()
+				_ = base.JobReporter().Phase()
 				base.Logger().Info("concurrent base fallback log")
 				_ = last.Reporter().Phase()
-				pr := last.PairReporter()
-				pr.SetPhase(wantPhase)
-				_ = pr.ProcessState()
-				_ = pr.Phase()
+				jr := last.JobReporter()
+				jr.SetPhase(wantPhase)
+				_ = jr.ProcessState()
+				_ = jr.Phase()
 				last.Logger().Info("concurrent fallback log")
 
 				*last.Retry = phase.RetryOptions{
@@ -572,12 +607,12 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 	if *base.CDCStartTimestamp != origTS {
 		t.Fatalf("base.CDCStartTimestamp mutated to %+v, want %+v", *base.CDCStartTimestamp, origTS)
 	}
-	if base.PairIndex != -1 || base.Epoch != 0 || base.AllowEpochReset || base.Log != nil {
+	if base.JobID != "" || base.Epoch != 0 || base.AllowEpochReset || base.Log != nil {
 		t.Fatalf("base fields mutated: %+v", base)
 	}
 	raw := tracker.CollectRawCounters()
-	if len(raw.Pairs) != workers {
-		t.Fatalf("len(raw.Pairs) = %d, want %d", len(raw.Pairs), workers)
+	if len(raw.Jobs) != workers {
+		t.Fatalf("len(raw.Jobs) = %d, want %d", len(raw.Jobs), workers)
 	}
 	for w, clone := range clones {
 		if clone == nil {
@@ -588,11 +623,11 @@ func TestExecutionEnv_ConcurrentReadAndForPair(t *testing.T) {
 				w, *clone.CDCStartTimestamp, w+100, iterations)
 		}
 		wantPhase := workerPhases[w%len(workerPhases)]
-		if raw.Pairs[w].PairIndex != w ||
-			raw.Pairs[w].ProcessState != telemetry.ProcessStateRunning ||
-			raw.Pairs[w].Phase != wantPhase {
-			t.Fatalf("raw.Pairs[%d] = %+v, want PairIndex=%d RUNNING phase=%q",
-				w, raw.Pairs[w], w, wantPhase)
+		if raw.Jobs[w].JobID != jobIDs[w] ||
+			raw.Jobs[w].ProcessState != telemetry.ProcessStateRunning ||
+			raw.Jobs[w].Phase != wantPhase {
+			t.Fatalf("raw.Jobs[%d] = %+v, want JobID=%s RUNNING phase=%q",
+				w, raw.Jobs[w], jobIDs[w], wantPhase)
 		}
 	}
 }
