@@ -85,8 +85,8 @@ func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 	if got := nilEnv.Reporter(); got != (telemetry.NoopReporter{}) {
 		t.Fatalf("nilEnv.Reporter() = %T (%v), want telemetry.NoopReporter{}", got, got)
 	} else {
-		if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
-			t.Fatalf("nilEnv.Reporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+		if ls := got.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+			t.Fatalf("nilEnv.Reporter().LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 		}
 		if p := got.Phase(); p != "" {
 			t.Fatalf("nilEnv.Reporter().Phase() = %q, want %q", p, "")
@@ -98,8 +98,8 @@ func TestExecutionEnv_Reporter_DefaultsToNoopWhenNilOrUnset(t *testing.T) {
 	if got != (telemetry.NoopReporter{}) {
 		t.Fatalf("emptyEnv.Reporter() = %T (%v), want telemetry.NoopReporter{}", got, got)
 	}
-	if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("emptyEnv.Reporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := got.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("emptyEnv.Reporter().LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := got.Phase(); p != "" {
 		t.Fatalf("emptyEnv.Reporter().Phase() = %q, want %q", p, "")
@@ -130,8 +130,8 @@ func TestExecutionEnv_Reporter_PreservesTypedNilTrackerSafely(t *testing.T) {
 	if got != typedNil {
 		t.Fatalf("env.Reporter() = %T, want typed-nil *telemetry.ProcessTracker", got)
 	}
-	if ps := got.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("typedNil.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := got.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("typedNil.LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := got.Phase(); p != "" {
 		t.Fatalf("typedNil.Phase() = %q, want %q", p, "")
@@ -146,8 +146,8 @@ func TestExecutionEnv_JobReporter_DefaultsToNoopWhenNilUnsetOrBlankJobID(t *test
 	if nilJR != (telemetry.NoopJobReporter{}) {
 		t.Fatalf("nilEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", nilJR, nilJR)
 	}
-	if ps := nilJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("nilEnv.JobReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := nilJR.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("nilEnv.JobReporter().LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := nilJR.Phase(); p != "" {
 		t.Fatalf("nilEnv.JobReporter().Phase() = %q, want %q", p, "")
@@ -158,8 +158,8 @@ func TestExecutionEnv_JobReporter_DefaultsToNoopWhenNilUnsetOrBlankJobID(t *test
 	if unsetJR != (telemetry.NoopJobReporter{}) {
 		t.Fatalf("unsetEnv.JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", unsetJR, unsetJR)
 	}
-	if ps := unsetJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("unsetEnv.JobReporter().ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := unsetJR.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("unsetEnv.JobReporter().LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := unsetJR.Phase(); p != "" {
 		t.Fatalf("unsetEnv.JobReporter().Phase() = %q, want %q", p, "")
@@ -175,8 +175,8 @@ func TestExecutionEnv_JobReporter_DefaultsToNoopWhenNilUnsetOrBlankJobID(t *test
 		if jr != (telemetry.NoopJobReporter{}) {
 			t.Fatalf("env(JobID=%q).JobReporter() = %T (%v), want telemetry.NoopJobReporter{}", blankID, jr, jr)
 		}
-		if ps := jr.ProcessState(); ps != telemetry.ProcessStateInitializing {
-			t.Fatalf("env(JobID=%q).JobReporter().ProcessState() = %q, want %q", blankID, ps, telemetry.ProcessStateInitializing)
+		if ls := jr.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+			t.Fatalf("env(JobID=%q).JobReporter().LifecycleState() = %q, want %q", blankID, ls, telemetry.LifecycleStateInitializing)
 		}
 		if p := jr.Phase(); p != "" {
 			t.Fatalf("env(JobID=%q).JobReporter().Phase() = %q, want %q", blankID, p, "")
@@ -189,7 +189,7 @@ func TestExecutionEnv_JobReporter_DefaultsToNoopWhenNilUnsetOrBlankJobID(t *test
 			t.Fatalf("env(JobID=%q).Telemetry mutated", blankID)
 		}
 		raw := tracker.CollectRawCounters()
-		if len(raw.Jobs) != 1 || raw.Jobs[0].JobID != testJobID0 || raw.Jobs[0].ProcessState != telemetry.ProcessStateInitializing || raw.Jobs[0].Phase != "" {
+		if len(raw.Jobs) != 1 || raw.Jobs[0].JobID != testJobID0 || raw.Jobs[0].LifecycleState != telemetry.LifecycleStateInitializing || raw.Jobs[0].Phase != "" {
 			t.Fatalf("env(JobID=%q).JobReporter() mutated tracker jobs: %+v", blankID, raw.Jobs)
 		}
 	}
@@ -212,13 +212,13 @@ func TestExecutionEnv_JobReporter_RoutesToConfiguredJob(t *testing.T) {
 		t.Fatalf("len(raw.Jobs) = %d, want 2", len(raw.Jobs))
 	}
 	if raw.Jobs[0].JobID != testJobID0 ||
-		raw.Jobs[0].ProcessState != telemetry.ProcessStateInitializing ||
+		raw.Jobs[0].LifecycleState != telemetry.LifecycleStateInitializing ||
 		raw.Jobs[0].Phase != "" ||
 		raw.Jobs[0].Counters.Backfill.DocsApplied != 0 {
 		t.Fatalf("raw.Jobs[0] = %+v, want JobID=%s INITIALIZING phase=\"\" DocsApplied=0", raw.Jobs[0], testJobID0)
 	}
 	if raw.Jobs[1].JobID != testJobID1 ||
-		raw.Jobs[1].ProcessState != telemetry.ProcessStateRunning ||
+		raw.Jobs[1].LifecycleState != telemetry.LifecycleStateRunning ||
 		raw.Jobs[1].Phase != telemetry.PhaseBackfill ||
 		raw.Jobs[1].Counters.Backfill.DocsApplied != 42 {
 		t.Fatalf("raw.Jobs[1] = %+v, want JobID=%s RUNNING phase=BACKFILL DocsApplied=42", raw.Jobs[1], testJobID1)
@@ -236,8 +236,8 @@ func TestExecutionEnv_JobReporter_HandlesTypedNilAndNilJobReturn(t *testing.T) {
 	}
 	typedNilJR.MarkRunning()
 	typedNilJR.SetPhase(telemetry.PhaseBackfill)
-	if ps := typedNilJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("typedNilJR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := typedNilJR.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("typedNilJR.LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := typedNilJR.Phase(); p != "" {
 		t.Fatalf("typedNilJR.Phase() = %q, want %q", p, "")
@@ -250,8 +250,8 @@ func TestExecutionEnv_JobReporter_HandlesTypedNilAndNilJobReturn(t *testing.T) {
 	}
 	nilJobJR.MarkRunning()
 	nilJobJR.SetPhase(telemetry.PhaseBackfill)
-	if ps := nilJobJR.ProcessState(); ps != telemetry.ProcessStateInitializing {
-		t.Fatalf("nilJobJR.ProcessState() = %q, want %q", ps, telemetry.ProcessStateInitializing)
+	if ls := nilJobJR.LifecycleState(); ls != telemetry.LifecycleStateInitializing {
+		t.Fatalf("nilJobJR.LifecycleState() = %q, want %q", ls, telemetry.LifecycleStateInitializing)
 	}
 	if p := nilJobJR.Phase(); p != "" {
 		t.Fatalf("nilJobJR.Phase() = %q, want %q", p, "")
@@ -584,7 +584,7 @@ func TestExecutionEnv_ConcurrentReadAndForJob(t *testing.T) {
 				_ = last.Reporter().Phase()
 				jr := last.JobReporter()
 				jr.SetPhase(wantPhase)
-				_ = jr.ProcessState()
+				_ = jr.LifecycleState()
 				_ = jr.Phase()
 				last.Logger().Info("concurrent fallback log")
 
@@ -624,7 +624,7 @@ func TestExecutionEnv_ConcurrentReadAndForJob(t *testing.T) {
 		}
 		wantPhase := workerPhases[w%len(workerPhases)]
 		if raw.Jobs[w].JobID != jobIDs[w] ||
-			raw.Jobs[w].ProcessState != telemetry.ProcessStateRunning ||
+			raw.Jobs[w].LifecycleState != telemetry.LifecycleStateRunning ||
 			raw.Jobs[w].Phase != wantPhase {
 			t.Fatalf("raw.Jobs[%d] = %+v, want JobID=%s RUNNING phase=%q",
 				w, raw.Jobs[w], jobIDs[w], wantPhase)
