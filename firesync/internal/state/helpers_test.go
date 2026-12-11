@@ -15,9 +15,11 @@
 package state
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -102,4 +104,31 @@ func mustAcquireDirLock(t *testing.T, stateDir string) *DirLock {
 		}
 	})
 	return lock
+}
+
+func assertNoSentinels(t *testing.T, err error, sentinels ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("got error = nil, want non-nil error")
+	}
+	msg := err.Error()
+	for _, s := range sentinels {
+		if strings.Contains(msg, s) {
+			t.Errorf("error %q leaked forbidden sentinel %q", msg, s)
+		}
+	}
+}
+
+func testJobUUID(n int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012x", uint64(n)+1)
+}
+
+func testJobScope() JobScope {
+	return JobScope{
+		Collections:                 []CollectionScope{},
+		Indexes:                     []IndexSyncScope{},
+		ConvertInvalidIds:           true,
+		FullDocumentMode:            DefaultFullDocumentMode,
+		IncrementalStreamPartitions: 1,
+	}
 }
