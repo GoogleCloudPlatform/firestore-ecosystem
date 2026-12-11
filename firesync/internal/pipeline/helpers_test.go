@@ -16,6 +16,7 @@ package pipeline_test
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/phase"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/pipeline"
@@ -39,20 +40,24 @@ type fakeDLQInspector struct {
 	count int64
 	err   error
 
-	calls     int
-	ctx       context.Context
-	pairIndex int
-	dlqPhase  string
+	calls    int
+	ctx      context.Context
+	jobID    string
+	dlqPhase string
 }
 
 var _ phase.DLQInspector = (*fakeDLQInspector)(nil)
 
-func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, pairIndex int, dlqPhase string) (int64, error) {
+func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, jobID string, dlqPhase string) (int64, error) {
 	f.calls++
 	f.ctx = ctx
-	f.pairIndex = pairIndex
+	f.jobID = jobID
 	f.dlqPhase = dlqPhase
 	return f.count, f.err
+}
+
+func testJobUUID(n int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012x", uint64(n)+1)
 }
 
 func stubRegistry(ids ...phase.ID) pipeline.PhaseRegistry {

@@ -26,15 +26,15 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 )
 
-// StepScope specifies whether a pipeline Step runs once per migration run or
-// independently for each database pair.
+// StepScope specifies whether a pipeline Step runs once per FireSync process or
+// independently for each configured database job.
 type StepScope string
 
 const (
-	// StepScopeRun indicates a step executes once for the entire migration run.
-	StepScopeRun StepScope = "run"
-	// StepScopePair indicates a step executes per configured database pair.
-	StepScopePair StepScope = "pair"
+	// StepScopeProcess indicates a step executes once for the entire FireSync process.
+	StepScopeProcess StepScope = "process"
+	// StepScopeJob indicates a step executes independently for each configured database job.
+	StepScopeJob StepScope = "job"
 )
 
 // Step describes a single ordered phase invocation or transition gate in a Preset.
@@ -57,12 +57,12 @@ type Preset struct {
 	Bounded               bool
 	CancelSiblingsOnError bool
 
-	// AllowEpochReset reports whether a pair may advance its 1-based logical recovery epoch
-	// counter (state.PairManifest.ActiveEpoch, not a timestamp) when a phase emits
+	// AllowEpochReset reports whether a job may advance its 1-based logical recovery epoch
+	// counter (state.JobManifest.ActiveEpoch, not a timestamp) when a phase emits
 	// phase.SignalResetRecoveryEpoch, leaving earlier epoch directories archived on disk.
 	AllowEpochReset bool
 
-	// RecoveryRestartStep is the pair-scoped phase.ID re-entered after a recovery epoch reset;
+	// RecoveryRestartStep is the job-scoped phase.ID re-entered after a recovery epoch reset;
 	// only used when AllowEpochReset is true.
 	RecoveryRestartStep phase.ID
 
@@ -76,18 +76,18 @@ type PhaseRegistry map[phase.ID]phase.Phase
 var (
 	preflightStep = Step{
 		Name:           "preflight",
-		Scope:          StepScopeRun,
+		Scope:          StepScopeProcess,
 		PhaseID:        phase.IDPreflight,
 		TelemetryPhase: telemetry.PhasePreflight,
 	}
 	backfillGateStep = Step{
 		Name:  backfillGateName,
-		Scope: StepScopePair,
+		Scope: StepScopeJob,
 		Gate:  BackfillGate{},
 	}
 	streamingCDCStep = Step{
 		Name:           "streaming-cdc",
-		Scope:          StepScopePair,
+		Scope:          StepScopeJob,
 		PhaseID:        phase.IDStreamingCDC,
 		TelemetryPhase: telemetry.PhaseStreamingCDC,
 	}
@@ -104,7 +104,7 @@ var presetTemplates = []Preset{
 			preflightStep,
 			{
 				Name:                   "capture-token",
-				Scope:                  StepScopePair,
+				Scope:                  StepScopeJob,
 				PhaseID:                phase.IDCaptureToken,
 				TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
 				SkipIfValidResumeToken: false,
@@ -119,7 +119,7 @@ var presetTemplates = []Preset{
 			preflightStep,
 			{
 				Name:           "backfill",
-				Scope:          StepScopePair,
+				Scope:          StepScopeJob,
 				PhaseID:        phase.IDBackfill,
 				TelemetryPhase: telemetry.PhaseBackfill,
 			},
@@ -133,7 +133,7 @@ var presetTemplates = []Preset{
 			preflightStep,
 			{
 				Name:           "retry-dlq",
-				Scope:          StepScopePair,
+				Scope:          StepScopeJob,
 				PhaseID:        phase.IDRetryDLQ,
 				TelemetryPhase: telemetry.PhaseRetryDLQ,
 			},
@@ -161,21 +161,21 @@ var presetTemplates = []Preset{
 			preflightStep,
 			{
 				Name:                   "capture-token",
-				Scope:                  StepScopePair,
+				Scope:                  StepScopeJob,
 				PhaseID:                phase.IDCaptureToken,
 				TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
 				SkipIfValidResumeToken: true,
 			},
 			{
 				Name:                    "backfill",
-				Scope:                   StepScopePair,
+				Scope:                   StepScopeJob,
 				PhaseID:                 phase.IDBackfill,
 				TelemetryPhase:          telemetry.PhaseBackfill,
 				SkipOnManifestCompleted: true,
 			},
 			{
 				Name:                 "auto-retry-dlq",
-				Scope:                StepScopePair,
+				Scope:                StepScopeJob,
 				PhaseID:              phase.IDRetryDLQ,
 				TelemetryPhase:       telemetry.PhaseRetryDLQ,
 				OptionalAutoRetryDLQ: true,

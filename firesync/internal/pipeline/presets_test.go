@@ -53,13 +53,13 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				Steps: []pipeline.Step{
 					{
 						Name:           "preflight",
-						Scope:          pipeline.StepScopeRun,
+						Scope:          pipeline.StepScopeProcess,
 						PhaseID:        phase.IDPreflight,
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
 						Name:                   "capture-token",
-						Scope:                  pipeline.StepScopePair,
+						Scope:                  pipeline.StepScopeJob,
 						PhaseID:                phase.IDCaptureToken,
 						TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
 						SkipIfValidResumeToken: false,
@@ -76,13 +76,13 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				Steps: []pipeline.Step{
 					{
 						Name:           "preflight",
-						Scope:          pipeline.StepScopeRun,
+						Scope:          pipeline.StepScopeProcess,
 						PhaseID:        phase.IDPreflight,
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
 						Name:           "backfill",
-						Scope:          pipeline.StepScopePair,
+						Scope:          pipeline.StepScopeJob,
 						PhaseID:        phase.IDBackfill,
 						TelemetryPhase: telemetry.PhaseBackfill,
 					},
@@ -98,13 +98,13 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				Steps: []pipeline.Step{
 					{
 						Name:           "preflight",
-						Scope:          pipeline.StepScopeRun,
+						Scope:          pipeline.StepScopeProcess,
 						PhaseID:        phase.IDPreflight,
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
 						Name:           "retry-dlq",
-						Scope:          pipeline.StepScopePair,
+						Scope:          pipeline.StepScopeJob,
 						PhaseID:        phase.IDRetryDLQ,
 						TelemetryPhase: telemetry.PhaseRetryDLQ,
 					},
@@ -121,18 +121,18 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				Steps: []pipeline.Step{
 					{
 						Name:           "preflight",
-						Scope:          pipeline.StepScopeRun,
+						Scope:          pipeline.StepScopeProcess,
 						PhaseID:        phase.IDPreflight,
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
 						Name:  "backfill-gate",
-						Scope: pipeline.StepScopePair,
+						Scope: pipeline.StepScopeJob,
 						Gate:  pipeline.BackfillGate{},
 					},
 					{
 						Name:           "streaming-cdc",
-						Scope:          pipeline.StepScopePair,
+						Scope:          pipeline.StepScopeJob,
 						PhaseID:        phase.IDStreamingCDC,
 						TelemetryPhase: telemetry.PhaseStreamingCDC,
 					},
@@ -151,27 +151,27 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				Steps: []pipeline.Step{
 					{
 						Name:           "preflight",
-						Scope:          pipeline.StepScopeRun,
+						Scope:          pipeline.StepScopeProcess,
 						PhaseID:        phase.IDPreflight,
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
 						Name:                   "capture-token",
-						Scope:                  pipeline.StepScopePair,
+						Scope:                  pipeline.StepScopeJob,
 						PhaseID:                phase.IDCaptureToken,
 						TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
 						SkipIfValidResumeToken: true,
 					},
 					{
 						Name:                    "backfill",
-						Scope:                   pipeline.StepScopePair,
+						Scope:                   pipeline.StepScopeJob,
 						PhaseID:                 phase.IDBackfill,
 						TelemetryPhase:          telemetry.PhaseBackfill,
 						SkipOnManifestCompleted: true,
 					},
 					{
 						Name:                 "auto-retry-dlq",
-						Scope:                pipeline.StepScopePair,
+						Scope:                pipeline.StepScopeJob,
 						PhaseID:              phase.IDRetryDLQ,
 						TelemetryPhase:       telemetry.PhaseRetryDLQ,
 						OptionalAutoRetryDLQ: true,
@@ -182,12 +182,12 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 					},
 					{
 						Name:  "backfill-gate",
-						Scope: pipeline.StepScopePair,
+						Scope: pipeline.StepScopeJob,
 						Gate:  pipeline.BackfillGate{},
 					},
 					{
 						Name:           "streaming-cdc",
-						Scope:          pipeline.StepScopePair,
+						Scope:          pipeline.StepScopeJob,
 						PhaseID:        phase.IDStreamingCDC,
 						TelemetryPhase: telemetry.PhaseStreamingCDC,
 					},
@@ -476,7 +476,7 @@ func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
 			preset: pipeline.Preset{
 				Mode: config.ModeCDCOnly,
 				Steps: []pipeline.Step{
-					{Name: "backfill-gate", Scope: pipeline.StepScopePair, Gate: pipeline.BackfillGate{}},
+					{Name: "backfill-gate", Scope: pipeline.StepScopeJob, Gate: pipeline.BackfillGate{}},
 				},
 			},
 			registry: nil,

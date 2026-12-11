@@ -37,7 +37,7 @@ type TransitionGate interface {
 }
 
 // BackfillGate blocks streaming CDC when unresolved backfill DLQ records exist
-// for the pair. BackfillGate is stateless and safe for concurrent use.
+// for the job. BackfillGate is stateless and safe for concurrent use.
 type BackfillGate struct{}
 
 // Name returns the canonical identifier of the backfill transition gate.
@@ -45,10 +45,10 @@ func (BackfillGate) Name() string {
 	return backfillGateName
 }
 
-// Check verifies that no unresolved backfill DLQ records remain for env.PairIndex.
+// Check verifies that no unresolved backfill DLQ records remain for env.JobID.
 //
 // ErrGateBlocked is wrapped exclusively when CountUnresolved returns count > 0.
-// Wiring, validation, and backend failures (nil env, negative PairIndex, nil
+// Wiring, validation, and backend failures (nil env, invalid env.JobID, nil
 // env.DLQ when !env.DryRun, CountUnresolved errors, or negative counts) return
 // descriptive non-ErrGateBlocked errors.
 //
@@ -60,25 +60,25 @@ func (BackfillGate) Check(ctx context.Context, env *phase.ExecutionEnv) error {
 	if env == nil {
 		return fmt.Errorf("%s: execution environment is nil", backfillGateName)
 	}
-	if env.PairIndex < 0 {
-		return fmt.Errorf("%s: invalid pair index %d: must be >= 0", backfillGateName, env.PairIndex)
+	if err := state.ValidateUUID(env.JobID); err != nil {
+		return fmt.Errorf("%s: invalid job ID: %w", backfillGateName, err)
 	}
 	if env.DLQ == nil {
 		if env.DryRun {
 			return nil
 		}
-		return fmt.Errorf("%s: DLQ inspector is nil for pair %d", backfillGateName, env.PairIndex)
+		return fmt.Errorf("%s: DLQ inspector is nil for job %s", backfillGateName, env.JobID)
 	}
 
-	count, err := env.DLQ.CountUnresolved(ctx, env.PairIndex, state.DLQPhaseBackfill)
+	count, err := env.DLQ.CountUnresolved(ctx, env.JobID, state.DLQPhaseBackfill)
 	if err != nil {
-		return fmt.Errorf("%s: count unresolved backfill DLQ records for pair %d: %w", backfillGateName, env.PairIndex, err)
+		return fmt.Errorf("%s: count unresolved backfill DLQ records for job %s: %w", backfillGateName, env.JobID, err)
 	}
 	if count < 0 {
-		return fmt.Errorf("%s: invalid unresolved backfill DLQ count %d for pair %d: must be >= 0", backfillGateName, count, env.PairIndex)
+		return fmt.Errorf("%s: invalid unresolved backfill DLQ count %d for job %s: must be >= 0", backfillGateName, count, env.JobID)
 	}
 	if count > 0 {
-		return fmt.Errorf("%s: %w: %d unresolved backfill DLQ record(s) remain for pair %d", backfillGateName, ErrGateBlocked, count, env.PairIndex)
+		return fmt.Errorf("%s: %w: %d unresolved backfill DLQ record(s) remain for job %s", backfillGateName, ErrGateBlocked, count, env.JobID)
 	}
 	return nil
 }
