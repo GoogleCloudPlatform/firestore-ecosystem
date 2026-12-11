@@ -112,14 +112,14 @@ type JobResult struct {
 
 // RunResult reports the aggregate outcome of Runner.Run.
 // Status is phase.Completed, phase.Interrupted, or empty when Run returns a non-nil
-// error. FinalProcessState holds the authoritative process state returned by
-// reporter.FinalizeProcessState (empty when upfront validation rejects the request).
+// error. FinalLifecycleState holds the authoritative lifecycle state returned by
+// reporter.FinalizeLifecycleState (empty when upfront validation rejects the request).
 // Jobs is nil if Run terminates before launching job goroutines; otherwise it has
 // one entry per configured database mapping in config order 0..N-1.
 type RunResult struct {
-	Status            phase.Status
-	FinalProcessState telemetry.ProcessState
-	Jobs              []JobResult
+	Status              phase.Status
+	FinalLifecycleState telemetry.LifecycleState
+	Jobs                []JobResult
 }
 
 // Runner executes canonical FireSync pipeline presets across configured database jobs.
@@ -162,7 +162,7 @@ func NewRunner(registry PhaseRegistry) *Runner {
 // across all configured database jobs in every supported mode.
 //
 // Once validation succeeds, every terminal exit waits for any active context
-// cancellation drain notification to complete before calling reporter.FinalizeProcessState.
+// cancellation drain notification to complete before calling reporter.FinalizeLifecycleState.
 // Parent context.Canceled maps to graceful interruption (Status phase.Interrupted,
 // nil error); context.DeadlineExceeded and stray context.Canceled are always fatal.
 func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
@@ -174,18 +174,18 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	baseEnv, reporter := newBaseExecutionEnv(req)
 
 	stopDrainWait := func() {}
-	finalize := func(candidate telemetry.ProcessState) telemetry.ProcessState {
+	finalize := func(candidate telemetry.LifecycleState) telemetry.LifecycleState {
 		stopDrainWait()
-		return reporter.FinalizeProcessState(candidate)
+		return reporter.FinalizeLifecycleState(candidate)
 	}
 	failRun := func(jobResults []JobResult, runErr error) (RunResult, error) {
 		reporter.RecordFailure()
-		return RunResult{FinalProcessState: finalize(telemetry.ProcessStateFailed), Jobs: jobResults}, runErr
+		return RunResult{FinalLifecycleState: finalize(telemetry.LifecycleStateFailed), Jobs: jobResults}, runErr
 	}
 	interruptRun := func(jobResults []JobResult) (RunResult, error) {
 		stopDrainWait()
 		reporter.MarkDraining()
-		return RunResult{Status: phase.Interrupted, FinalProcessState: finalize(telemetry.ProcessStateInterrupted), Jobs: jobResults}, nil
+		return RunResult{Status: phase.Interrupted, FinalLifecycleState: finalize(telemetry.LifecycleStateInterrupted), Jobs: jobResults}, nil
 	}
 
 	// Check pre-start context cancellation/expiration before touching the store or
@@ -275,9 +275,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		return interruptRun(jobResults)
 	}
 	return RunResult{
-		Status:            phase.Completed,
-		FinalProcessState: finalize(telemetry.ProcessStateDone),
-		Jobs:              jobResults,
+		Status:              phase.Completed,
+		FinalLifecycleState: finalize(telemetry.LifecycleStateDone),
+		Jobs:                jobResults,
 	}, nil
 }
 
@@ -570,7 +570,7 @@ type jobExecution struct {
 
 func (j *jobExecution) fail(err error) JobResult {
 	j.jobReporter.RecordFailure()
-	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateFailed)
+	j.jobReporter.FinalizeLifecycleState(telemetry.LifecycleStateFailed)
 	j.coord.reporter.RecordFailure()
 	if j.coord.plan.preset.CancelSiblingsOnError {
 		// Store before cancelRun so closing runCtx.Done establishes happens-before
@@ -588,7 +588,7 @@ func (j *jobExecution) interrupt(markDraining bool) JobResult {
 		j.jobReporter.MarkDraining()
 		j.coord.reporter.MarkDraining()
 	}
-	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateInterrupted)
+	j.jobReporter.FinalizeLifecycleState(telemetry.LifecycleStateInterrupted)
 	j.res.Status = phase.Interrupted
 	j.res.Err = nil
 	return j.res
@@ -748,7 +748,7 @@ func (j *jobExecution) run() JobResult {
 		stepIdx++
 	}
 
-	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateDone)
+	j.jobReporter.FinalizeLifecycleState(telemetry.LifecycleStateDone)
 	j.res.Status = phase.Completed
 	return j.res
 }

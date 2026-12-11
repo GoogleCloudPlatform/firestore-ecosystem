@@ -52,7 +52,7 @@ type recordingReporter struct {
 	clearedJobs               []string
 	onMarkDraining            func()
 	onRecordFailure           func(count int)
-	onJobFinalize             func(jobID string, state telemetry.ProcessState)
+	onJobFinalize             func(jobID string, state telemetry.LifecycleState)
 }
 
 type recordingJobReporter struct {
@@ -113,11 +113,11 @@ func (r *recordingReporter) RecordFailure() {
 	}
 }
 
-func (r *recordingReporter) FinalizeProcessState(candidate telemetry.ProcessState) telemetry.ProcessState {
+func (r *recordingReporter) FinalizeLifecycleState(candidate telemetry.LifecycleState) telemetry.LifecycleState {
 	r.mu.Lock()
 	r.finalizeStarted = true
 	r.mu.Unlock()
-	return r.ProcessTracker.FinalizeProcessState(candidate)
+	return r.ProcessTracker.FinalizeLifecycleState(candidate)
 }
 
 func (r *recordingReporter) drainStats() (calls, afterFinalize int) {
@@ -211,8 +211,8 @@ func (j *recordingJobReporter) RecordFailure() {
 	j.inner.RecordFailure()
 }
 
-func (j *recordingJobReporter) FinalizeProcessState(candidate telemetry.ProcessState) telemetry.ProcessState {
-	res := j.inner.FinalizeProcessState(candidate)
+func (j *recordingJobReporter) FinalizeLifecycleState(candidate telemetry.LifecycleState) telemetry.LifecycleState {
+	res := j.inner.FinalizeLifecycleState(candidate)
 	j.parent.mu.Lock()
 	hook := j.parent.onJobFinalize
 	j.parent.mu.Unlock()
@@ -222,8 +222,8 @@ func (j *recordingJobReporter) FinalizeProcessState(candidate telemetry.ProcessS
 	return res
 }
 
-func (j *recordingJobReporter) ProcessState() telemetry.ProcessState {
-	return j.inner.ProcessState()
+func (j *recordingJobReporter) LifecycleState() telemetry.LifecycleState {
+	return j.inner.LifecycleState()
 }
 
 func (j *recordingJobReporter) Phase() telemetry.Phase {
@@ -572,8 +572,8 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 				t.Fatalf("phase env.JobID = %q, want %q", seenJobID, jobID)
 			}
 			wantRes := pipeline.RunResult{
-				Status:            phase.Completed,
-				FinalProcessState: telemetry.ProcessStateDone,
+				Status:              phase.Completed,
+				FinalLifecycleState: telemetry.LifecycleStateDone,
 				Jobs: []pipeline.JobResult{
 					{JobID: jobID, Epoch: 1, EpochResets: 0, Status: phase.Completed},
 				},
@@ -581,8 +581,8 @@ func TestRunner_Run_AllModesCompleteInCanonicalOrder(t *testing.T) {
 			if diff := cmp.Diff(wantRes, res); diff != "" {
 				t.Fatalf("Run(%q) result mismatch (-want +got):\n%s", tc.mode, diff)
 			}
-			if got := tracker.ProcessState(); got != telemetry.ProcessStateDone {
-				t.Fatalf("tracker.ProcessState() = %q, want %q", got, telemetry.ProcessStateDone)
+			if got := tracker.LifecycleState(); got != telemetry.LifecycleStateDone {
+				t.Fatalf("tracker.LifecycleState() = %q, want %q", got, telemetry.LifecycleStateDone)
 			}
 			if got := tracker.Phase(); got != "" {
 				t.Fatalf("tracker.Phase() = %q, want %q", got, "")
@@ -757,8 +757,8 @@ func TestRunner_Run_RejectsInvalidRequestsWithoutSideEffects(t *testing.T) {
 			if diff := cmp.Diff(pipeline.RunResult{}, res); diff != "" {
 				t.Fatalf("Run() result mismatch (-want +got):\n%s", diff)
 			}
-			if got := tracker.ProcessState(); got != telemetry.ProcessStateInitializing {
-				t.Fatalf("tracker.ProcessState() = %q, want %q", got, telemetry.ProcessStateInitializing)
+			if got := tracker.LifecycleState(); got != telemetry.LifecycleStateInitializing {
+				t.Fatalf("tracker.LifecycleState() = %q, want %q", got, telemetry.LifecycleStateInitializing)
 			}
 			if got := tracker.Phase(); got != "" {
 				t.Fatalf("tracker.Phase() = %q, want %q", got, "")
@@ -869,8 +869,8 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Completed || res.FinalProcessState != telemetry.ProcessStateDone {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Completed, telemetry.ProcessStateDone)
+		if res.Status != phase.Completed || res.FinalLifecycleState != telemetry.LifecycleStateDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Completed, telemetry.LifecycleStateDone)
 		}
 		if len(res.Jobs) != 2 {
 			t.Fatalf("len(res.Jobs) = %d, want 2", len(res.Jobs))
@@ -970,8 +970,8 @@ func TestRunner_Run_DefensiveCopiesNormalizationAndLazyState(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
-			if res.Status != phase.Completed || res.FinalProcessState != telemetry.ProcessStateDone {
-				t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Completed, telemetry.ProcessStateDone)
+			if res.Status != phase.Completed || res.FinalLifecycleState != telemetry.LifecycleStateDone {
+				t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Completed, telemetry.LifecycleStateDone)
 			}
 			if !hasTelemetry || !hasJobReporter || !hasLogger {
 				t.Fatalf("env collaborators = (telemetry=%v, jobReporter=%v, logger=%v), want (true, true, true)",
@@ -991,7 +991,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		result        phase.PhaseResult
 		runErr        error
 		wantStatus    phase.Status
-		wantFinal     telemetry.ProcessState
+		wantFinal     telemetry.LifecycleState
 		wantProcPhase telemetry.Phase
 		wantErr       bool
 		wantErrTarget error
@@ -1001,7 +1001,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "error fails run without launching jobs",
 			runErr:        errBoom,
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantErrTarget: errBoom,
@@ -1011,7 +1011,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			name:          "skipped proceeds to job execution",
 			result:        phase.PhaseResult{Status: phase.Skipped, Reason: "not needed"},
 			wantStatus:    phase.Completed,
-			wantFinal:     telemetry.ProcessStateDone,
+			wantFinal:     telemetry.LifecycleStateDone,
 			wantProcPhase: "",
 			wantJobCalls:  1,
 		},
@@ -1019,7 +1019,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			name:          "interrupted marks draining and exits cleanly",
 			result:        phase.PhaseResult{Status: phase.Interrupted},
 			wantStatus:    phase.Interrupted,
-			wantFinal:     telemetry.ProcessStateInterrupted,
+			wantFinal:     telemetry.LifecycleStateInterrupted,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantJobCalls:  0,
 			wantDraining:  true,
@@ -1027,7 +1027,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "reset recovery epoch signal returns ErrEpochResetNotAllowed",
 			result:        phase.PhaseResult{Signal: phase.SignalResetRecoveryEpoch},
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantErrTarget: pipeline.ErrEpochResetNotAllowed,
@@ -1036,7 +1036,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "unknown signal fails run",
 			result:        phase.PhaseResult{Status: phase.Completed, Signal: phase.Signal("unknown_signal")},
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantJobCalls:  0,
@@ -1044,7 +1044,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "unknown status fails run",
 			result:        phase.PhaseResult{Status: phase.Status("bogus")},
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantJobCalls:  0,
@@ -1052,7 +1052,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "empty status fails run",
 			result:        phase.PhaseResult{},
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantJobCalls:  0,
@@ -1060,7 +1060,7 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		{
 			name:          "negative failed count fails run",
 			result:        phase.PhaseResult{Status: phase.Completed, FailedCount: -1},
-			wantFinal:     telemetry.ProcessStateFailed,
+			wantFinal:     telemetry.LifecycleStateFailed,
 			wantProcPhase: telemetry.PhasePreflight,
 			wantErr:       true,
 			wantJobCalls:  0,
@@ -1076,14 +1076,14 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			reporter := newRecordingReporter(preRegID)
 			var (
 				jobCalls            atomic.Int32
-				procStateBeforeJobs telemetry.ProcessState
+				procStateBeforeJobs telemetry.LifecycleState
 				procPhaseBeforeJobs telemetry.Phase
 			)
 			runner := newStubRunner(pipeline.PhaseRegistry{
 				phase.IDPreflight: staticPhase("preflight", tc.result, tc.runErr),
 				phase.IDBackfill: newFuncPhase("backfill", func(_ context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
 					jobCalls.Add(1)
-					procStateBeforeJobs = env.Telemetry.ProcessState()
+					procStateBeforeJobs = env.Telemetry.LifecycleState()
 					procPhaseBeforeJobs = env.Telemetry.Phase()
 					return phase.PhaseResult{Status: phase.Completed}, nil
 				}),
@@ -1101,28 +1101,28 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 			if res.Status != tc.wantStatus {
 				t.Fatalf("res.Status = %q, want %q", res.Status, tc.wantStatus)
 			}
-			if res.FinalProcessState != tc.wantFinal {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, tc.wantFinal)
+			if res.FinalLifecycleState != tc.wantFinal {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, tc.wantFinal)
 			}
-			if reporter.ProcessState() != tc.wantFinal || reporter.Phase() != tc.wantProcPhase {
-				t.Fatalf("reporter = (%q, %q), want (%q, %q)", reporter.ProcessState(), reporter.Phase(), tc.wantFinal, tc.wantProcPhase)
+			if reporter.LifecycleState() != tc.wantFinal || reporter.Phase() != tc.wantProcPhase {
+				t.Fatalf("reporter = (%q, %q), want (%q, %q)", reporter.LifecycleState(), reporter.Phase(), tc.wantFinal, tc.wantProcPhase)
 			}
 			if tc.wantJobCalls == 0 {
 				if res.Jobs != nil {
 					t.Fatalf("res.Jobs = %+v, want nil", res.Jobs)
 				}
-				if reporter.Job(preRegID).ProcessState() != telemetry.ProcessStateInitializing || reporter.Job(preRegID).Phase() != "" {
+				if reporter.Job(preRegID).LifecycleState() != telemetry.LifecycleStateInitializing || reporter.Job(preRegID).Phase() != "" {
 					t.Fatalf("unstarted job = (%q, %q), want (%q, %q)",
-						reporter.Job(preRegID).ProcessState(), reporter.Job(preRegID).Phase(), telemetry.ProcessStateInitializing, "")
+						reporter.Job(preRegID).LifecycleState(), reporter.Job(preRegID).Phase(), telemetry.LifecycleStateInitializing, "")
 				}
 			}
 			if got := jobCalls.Load(); got != tc.wantJobCalls {
 				t.Fatalf("job phase calls = %d, want %d", got, tc.wantJobCalls)
 			}
 			if tc.wantJobCalls > 0 {
-				if procStateBeforeJobs != telemetry.ProcessStateRunning || procPhaseBeforeJobs != "" {
+				if procStateBeforeJobs != telemetry.LifecycleStateRunning || procPhaseBeforeJobs != "" {
 					t.Fatalf("process state before jobs = (%q, %q), want (%q, %q)",
-						procStateBeforeJobs, procPhaseBeforeJobs, telemetry.ProcessStateRunning, "")
+						procStateBeforeJobs, procPhaseBeforeJobs, telemetry.LifecycleStateRunning, "")
 				}
 			}
 			assertDrained(t, reporter, tc.wantDraining)
@@ -1165,8 +1165,8 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Interrupted || res.FinalProcessState != telemetry.ProcessStateInterrupted {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Interrupted, telemetry.ProcessStateInterrupted)
+		if res.Status != phase.Interrupted || res.FinalLifecycleState != telemetry.LifecycleStateInterrupted {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Interrupted, telemetry.LifecycleStateInterrupted)
 		}
 		if res.Jobs != nil {
 			t.Fatalf("res.Jobs = %+v, want nil", res.Jobs)
@@ -1174,24 +1174,24 @@ func TestRunner_Run_PreflightOutcomes(t *testing.T) {
 		if got := jobCalls.Load(); got != 0 {
 			t.Fatalf("job phase calls = %d, want 0", got)
 		}
-		if snapshotWhileDraining.ProcessState != telemetry.ProcessStateDraining || snapshotWhileDraining.Phase != telemetry.PhasePreflight {
+		if snapshotWhileDraining.LifecycleState != telemetry.LifecycleStateDraining || snapshotWhileDraining.Phase != telemetry.PhasePreflight {
 			t.Fatalf("draining process snapshot = (%q, %q), want (%q, %q)",
-				snapshotWhileDraining.ProcessState, snapshotWhileDraining.Phase, telemetry.ProcessStateDraining, telemetry.PhasePreflight)
+				snapshotWhileDraining.LifecycleState, snapshotWhileDraining.Phase, telemetry.LifecycleStateDraining, telemetry.PhasePreflight)
 		}
 		if len(snapshotWhileDraining.Jobs) != 1 {
 			t.Fatalf("len(draining snapshot Jobs) = %d, want 1", len(snapshotWhileDraining.Jobs))
 		}
-		if snapshotWhileDraining.Jobs[0].ProcessState != telemetry.ProcessStateDraining || snapshotWhileDraining.Jobs[0].Phase != "" {
+		if snapshotWhileDraining.Jobs[0].LifecycleState != telemetry.LifecycleStateDraining || snapshotWhileDraining.Jobs[0].Phase != "" {
 			t.Fatalf("draining unstarted job snapshot = (%q, %q), want (%q, %q)",
-				snapshotWhileDraining.Jobs[0].ProcessState, snapshotWhileDraining.Jobs[0].Phase, telemetry.ProcessStateDraining, "")
+				snapshotWhileDraining.Jobs[0].LifecycleState, snapshotWhileDraining.Jobs[0].Phase, telemetry.LifecycleStateDraining, "")
 		}
-		if reporter.ProcessState() != telemetry.ProcessStateInterrupted || reporter.Phase() != telemetry.PhasePreflight {
+		if reporter.LifecycleState() != telemetry.LifecycleStateInterrupted || reporter.Phase() != telemetry.PhasePreflight {
 			t.Fatalf("final process telemetry = (%q, %q), want (%q, %q)",
-				reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateInterrupted, telemetry.PhasePreflight)
+				reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateInterrupted, telemetry.PhasePreflight)
 		}
-		if reporter.Job(preRegID).ProcessState() != telemetry.ProcessStateInitializing || reporter.Job(preRegID).Phase() != "" {
+		if reporter.Job(preRegID).LifecycleState() != telemetry.LifecycleStateInitializing || reporter.Job(preRegID).Phase() != "" {
 			t.Fatalf("final unstarted job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(preRegID).ProcessState(), reporter.Job(preRegID).Phase(), telemetry.ProcessStateInitializing, "")
+				reporter.Job(preRegID).LifecycleState(), reporter.Job(preRegID).Phase(), telemetry.LifecycleStateInitializing, "")
 		}
 		assertDrained(t, reporter, true)
 	})
@@ -1335,8 +1335,8 @@ func TestRunner_Run_ResumeTokenSkipBehavior(t *testing.T) {
 		if err == nil {
 			t.Fatal("Run() error = nil, want corrupt checkpoint error")
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if got := captureCalls.Load(); got != 0 {
 			t.Fatalf("capture-token calls = %d, want 0", got)
@@ -1495,8 +1495,8 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 			if !errors.Is(err, pipeline.ErrInvalidResumeState) {
 				t.Fatalf("Run() error = %v, want errors.Is(ErrInvalidResumeState)", err)
 			}
-			if res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 			}
 			if captureCalls.Load() != 0 || backfillCalls.Load() != 0 {
 				t.Fatalf("calls = (capture=%d, backfill=%d), want (0, 0)", captureCalls.Load(), backfillCalls.Load())
@@ -1535,8 +1535,8 @@ func TestRunner_Run_SkipOnManifestCompletedResumeGuard(t *testing.T) {
 		if errors.Is(err, pipeline.ErrInvalidResumeState) {
 			t.Fatalf("Run() error = %v, must not wrap ErrInvalidResumeState", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if captureCalls.Load() != 0 || backfillCalls.Load() != 0 {
 			t.Fatalf("calls = (capture=%d, backfill=%d), want (0, 0)", captureCalls.Load(), backfillCalls.Load())
@@ -1745,8 +1745,8 @@ func TestRunner_Run_AutoRetryBackfillDLQ(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantSubstring) {
 				t.Fatalf("Run() error = %q, want substring %q", err.Error(), tc.wantSubstring)
 			}
-			if res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 			}
 			if got := retryCalls.Load(); got != 0 {
 				t.Fatalf("retry-dlq calls = %d, want 0", got)
@@ -1819,17 +1819,17 @@ func TestRunner_Run_BackfillGateBehavior(t *testing.T) {
 						t.Fatalf("Run() error = %v, must not wrap ErrGateBlocked", err)
 					}
 				}
-				if res.FinalProcessState != telemetry.ProcessStateFailed {
-					t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+				if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+					t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 				}
 				jobID := res.Jobs[0].JobID
-				if reporter.ProcessState() != telemetry.ProcessStateFailed || reporter.Phase() != "" {
+				if reporter.LifecycleState() != telemetry.LifecycleStateFailed || reporter.Phase() != "" {
 					t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-						reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateFailed, "")
+						reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateFailed, "")
 				}
-				if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateFailed || reporter.Job(jobID).Phase() != "" {
+				if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateFailed || reporter.Job(jobID).Phase() != "" {
 					t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-						reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateFailed, "")
+						reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateFailed, "")
 				}
 				if got := cdcCalls.Load(); got != 0 {
 					t.Fatalf("streaming-cdc calls = %d, want 0", got)
@@ -1937,8 +1937,8 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
 	wantRes := pipeline.RunResult{
-		Status:            phase.Completed,
-		FinalProcessState: telemetry.ProcessStateDone,
+		Status:              phase.Completed,
+		FinalLifecycleState: telemetry.LifecycleStateDone,
 		Jobs: []pipeline.JobResult{
 			{JobID: jobID, Epoch: 2, EpochResets: 1, Status: phase.Completed},
 		},
@@ -2032,13 +2032,13 @@ func TestRunner_Run_RecoveryEpochRollover(t *testing.T) {
 		}
 	}
 
-	if reporter.ProcessState() != telemetry.ProcessStateDone || reporter.Phase() != "" {
+	if reporter.LifecycleState() != telemetry.LifecycleStateDone || reporter.Phase() != "" {
 		t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-			reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateDone, "")
+			reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateDone, "")
 	}
-	if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateDone || reporter.Job(jobID).Phase() != "" {
+	if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateDone || reporter.Job(jobID).Phase() != "" {
 		t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-			reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateDone, "")
+			reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateDone, "")
 	}
 	wantProcPhases := []telemetry.Phase{
 		telemetry.PhasePreflight,
@@ -2083,8 +2083,8 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if !errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrRecoveryEpochBudgetExhausted)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if sawAllowReset {
 			t.Fatal("env.AllowEpochReset = true, want false when RecoveryEpochRetryBudget is nil (default 0)")
@@ -2093,9 +2093,9 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if res.Jobs[0].Epoch != 1 || res.Jobs[0].EpochResets != 0 {
 			t.Fatalf("res.Jobs[0] = %+v, want epoch=1 epochResets=0", res.Jobs[0])
 		}
-		if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
+		if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateFailed, telemetry.PhaseStreamingCDC)
+				reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateFailed, telemetry.PhaseStreamingCDC)
 		}
 		if got := reporter.recordedClearedJobs(); got != nil {
 			t.Fatalf("cleared jobs = %v, want nil", got)
@@ -2123,20 +2123,20 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if !errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrRecoveryEpochBudgetExhausted)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		jobID := res.Jobs[0].JobID
 		if res.Jobs[0].Epoch != 2 || res.Jobs[0].EpochResets != 1 {
 			t.Fatalf("res.Jobs[0] = %+v, want epoch=2 epochResets=1", res.Jobs[0])
 		}
-		if reporter.ProcessState() != telemetry.ProcessStateFailed || reporter.Phase() != "" {
+		if reporter.LifecycleState() != telemetry.LifecycleStateFailed || reporter.Phase() != "" {
 			t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-				reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateFailed, "")
+				reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateFailed, "")
 		}
-		if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
+		if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateFailed, telemetry.PhaseStreamingCDC)
+				reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateFailed, telemetry.PhaseStreamingCDC)
 		}
 		if diff := cmp.Diff([]string{jobID}, reporter.recordedClearedJobs()); diff != "" {
 			t.Fatalf("cleared jobs mismatch (-want +got):\n%s", diff)
@@ -2168,8 +2168,8 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if !errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrRecoveryEpochBudgetExhausted)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if sawAllowReset {
 			t.Fatal("env.AllowEpochReset = true, want false when budget is 0")
@@ -2178,13 +2178,13 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if res.Jobs[0].Epoch != 1 || res.Jobs[0].EpochResets != 0 {
 			t.Fatalf("res.Jobs[0] = %+v, want epoch=1 epochResets=0", res.Jobs[0])
 		}
-		if reporter.ProcessState() != telemetry.ProcessStateFailed || reporter.Phase() != "" {
+		if reporter.LifecycleState() != telemetry.LifecycleStateFailed || reporter.Phase() != "" {
 			t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-				reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateFailed, "")
+				reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateFailed, "")
 		}
-		if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
+		if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateFailed, telemetry.PhaseStreamingCDC)
+				reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateFailed, telemetry.PhaseStreamingCDC)
 		}
 		if got := reporter.recordedClearedJobs(); got != nil {
 			t.Fatalf("cleared jobs = %v, want nil", got)
@@ -2220,20 +2220,20 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if !errors.Is(err, state.ErrStoreClosed) {
 			t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if len(res.Jobs) != 1 || res.Jobs[0].Epoch != 1 || res.Jobs[0].EpochResets != 0 {
 			t.Fatalf("res.Jobs = %+v, want single job with epoch=1 epochResets=0", res.Jobs)
 		}
 		jobID := res.Jobs[0].JobID
-		if reporter.ProcessState() != telemetry.ProcessStateFailed || reporter.Phase() != "" {
+		if reporter.LifecycleState() != telemetry.LifecycleStateFailed || reporter.Phase() != "" {
 			t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-				reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateFailed, "")
+				reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateFailed, "")
 		}
-		if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
+		if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateFailed || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateFailed, telemetry.PhaseStreamingCDC)
+				reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateFailed, telemetry.PhaseStreamingCDC)
 		}
 		if got := reporter.recordedClearedJobs(); got != nil {
 			t.Fatalf("cleared jobs = %v, want nil", got)
@@ -2362,8 +2362,8 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateDone {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateDone)
+		if res.FinalLifecycleState != telemetry.LifecycleStateDone {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateDone)
 		}
 		job0ID, job1ID := res.Jobs[0].JobID, res.Jobs[1].JobID
 		wantJobs := []pipeline.JobResult{
@@ -2373,22 +2373,22 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 		if diff := cmp.Diff(wantJobs, res.Jobs); diff != "" {
 			t.Fatalf("res.Jobs mismatch (-want +got):\n%s", diff)
 		}
-		if job1ObservedRaw.ProcessState != telemetry.ProcessStateRunning || job1ObservedRaw.Phase != "" {
+		if job1ObservedRaw.LifecycleState != telemetry.LifecycleStateRunning || job1ObservedRaw.Phase != "" {
 			t.Fatalf("process snapshot during rollover = (%q, %q), want (%q, %q)",
-				job1ObservedRaw.ProcessState, job1ObservedRaw.Phase, telemetry.ProcessStateRunning, "")
+				job1ObservedRaw.LifecycleState, job1ObservedRaw.Phase, telemetry.LifecycleStateRunning, "")
 		}
 		if len(job1ObservedRaw.Jobs) != 2 {
 			t.Fatalf("len(raw.Jobs) = %d, want 2", len(job1ObservedRaw.Jobs))
 		}
 		rawJob0 := findJobRaw(t, job1ObservedRaw, job0ID)
 		rawJob1 := findJobRaw(t, job1ObservedRaw, job1ID)
-		if rawJob0.ProcessState != telemetry.ProcessStateRunning || rawJob0.Phase != telemetry.PhaseCaptureResumeToken {
+		if rawJob0.LifecycleState != telemetry.LifecycleStateRunning || rawJob0.Phase != telemetry.PhaseCaptureResumeToken {
 			t.Fatalf("job 0 during epoch-2 capture = (%q, %q), want (%q, %q)",
-				rawJob0.ProcessState, rawJob0.Phase, telemetry.ProcessStateRunning, telemetry.PhaseCaptureResumeToken)
+				rawJob0.LifecycleState, rawJob0.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseCaptureResumeToken)
 		}
-		if rawJob1.ProcessState != telemetry.ProcessStateRunning || rawJob1.Phase != telemetry.PhaseStreamingCDC {
+		if rawJob1.LifecycleState != telemetry.LifecycleStateRunning || rawJob1.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job 1 during job 0 rollover = (%q, %q), want (%q, %q)",
-				rawJob1.ProcessState, rawJob1.Phase, telemetry.ProcessStateRunning, telemetry.PhaseStreamingCDC)
+				rawJob1.LifecycleState, rawJob1.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseStreamingCDC)
 		}
 		if got := rawJob1.Counters.Backfill.DocsApplied; got != 55 {
 			t.Fatalf("job 1 DocsApplied after job 0 reset = %d, want 55", got)
@@ -2536,8 +2536,8 @@ func TestRunner_Run_RecoveryEpochEdgeCases(t *testing.T) {
 			if errors.Is(err, pipeline.ErrRecoveryEpochBudgetExhausted) || errors.Is(err, pipeline.ErrEpochResetNotAllowed) || errors.Is(err, pipeline.ErrEpochResetDryRun) {
 				t.Fatalf("Run() error = %v, must not wrap epoch reset sentinel", err)
 			}
-			if res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 			}
 			jm := mustJobManifest(t, store, res.Jobs[0].JobID)
 			if jm.ActiveEpoch != 1 || jm.Steps["backfill"].State != state.StepInProgress {
@@ -2584,8 +2584,8 @@ func TestRunner_Run_DryRunReadOnlyImmutability(t *testing.T) {
 		}
 		raw := tracker.CollectRawCounters()
 		jobRaw := findJobRaw(t, raw, res.Jobs[0].JobID)
-		if jobRaw.ProcessState != telemetry.ProcessStateDone {
-			t.Fatalf("ephemeral job telemetry state = %q, want %q", jobRaw.ProcessState, telemetry.ProcessStateDone)
+		if jobRaw.LifecycleState != telemetry.LifecycleStateDone {
+			t.Fatalf("ephemeral job telemetry state = %q, want %q", jobRaw.LifecycleState, telemetry.LifecycleStateDone)
 		}
 		assertPathAbsent(t, stateDir)
 	})
@@ -2672,7 +2672,7 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 				cancel()
 				return ctx
 			},
-			wantRes:        pipeline.RunResult{Status: phase.Interrupted, FinalProcessState: telemetry.ProcessStateInterrupted},
+			wantRes:        pipeline.RunResult{Status: phase.Interrupted, FinalLifecycleState: telemetry.LifecycleStateInterrupted},
 			wantDrainCalls: 1,
 		},
 		{
@@ -2683,7 +2683,7 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 				return ctx
 			},
 			wantErr:        context.DeadlineExceeded,
-			wantRes:        pipeline.RunResult{FinalProcessState: telemetry.ProcessStateFailed},
+			wantRes:        pipeline.RunResult{FinalLifecycleState: telemetry.LifecycleStateFailed},
 			wantDrainCalls: 0,
 		},
 	}
@@ -2719,7 +2719,7 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		})
 	}
 
-	t.Run("mid-flight cancel drains before FinalizeProcessState and leaves StepInProgress", func(t *testing.T) {
+	t.Run("mid-flight cancel drains before FinalizeLifecycleState and leaves StepInProgress", func(t *testing.T) {
 		t.Parallel()
 
 		store, _ := openTestStore(t, false)
@@ -2753,21 +2753,21 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		}
 		jobID := res.Jobs[0].JobID
 		want := pipeline.RunResult{
-			Status:            phase.Interrupted,
-			FinalProcessState: telemetry.ProcessStateInterrupted,
-			Jobs:              []pipeline.JobResult{{JobID: jobID, Epoch: 1, Status: phase.Interrupted}},
+			Status:              phase.Interrupted,
+			FinalLifecycleState: telemetry.LifecycleStateInterrupted,
+			Jobs:                []pipeline.JobResult{{JobID: jobID, Epoch: 1, Status: phase.Interrupted}},
 		}
 		if diff := cmp.Diff(want, res); diff != "" {
 			t.Fatalf("Run() mismatch (-want +got):\n%s", diff)
 		}
 		assertDrained(t, reporter, true)
-		if reporter.ProcessState() != telemetry.ProcessStateInterrupted || reporter.Phase() != "" {
+		if reporter.LifecycleState() != telemetry.LifecycleStateInterrupted || reporter.Phase() != "" {
 			t.Fatalf("process telemetry = (%q, %q), want (%q, %q)",
-				reporter.ProcessState(), reporter.Phase(), telemetry.ProcessStateInterrupted, "")
+				reporter.LifecycleState(), reporter.Phase(), telemetry.LifecycleStateInterrupted, "")
 		}
-		if reporter.Job(jobID).ProcessState() != telemetry.ProcessStateInterrupted || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
+		if reporter.Job(jobID).LifecycleState() != telemetry.LifecycleStateInterrupted || reporter.Job(jobID).Phase() != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job telemetry = (%q, %q), want (%q, %q)",
-				reporter.Job(jobID).ProcessState(), reporter.Job(jobID).Phase(), telemetry.ProcessStateInterrupted, telemetry.PhaseStreamingCDC)
+				reporter.Job(jobID).LifecycleState(), reporter.Job(jobID).Phase(), telemetry.LifecycleStateInterrupted, telemetry.PhaseStreamingCDC)
 		}
 		jm := mustJobManifest(t, store, jobID)
 		if got := jm.Steps["streaming-cdc"].State; got != state.StepInProgress {
@@ -2798,8 +2798,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Interrupted || res.FinalProcessState != telemetry.ProcessStateInterrupted {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Interrupted, telemetry.ProcessStateInterrupted)
+		if res.Status != phase.Interrupted || res.FinalLifecycleState != telemetry.LifecycleStateInterrupted {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Interrupted, telemetry.LifecycleStateInterrupted)
 		}
 		assertDrained(t, reporter, true)
 		jm := mustJobManifest(t, store, res.Jobs[0].JobID)
@@ -2824,8 +2824,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Interrupted || res.FinalProcessState != telemetry.ProcessStateInterrupted {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Interrupted, telemetry.ProcessStateInterrupted)
+		if res.Status != phase.Interrupted || res.FinalLifecycleState != telemetry.LifecycleStateInterrupted {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Interrupted, telemetry.LifecycleStateInterrupted)
 		}
 		assertDrained(t, reporter, true)
 		jm := mustJobManifest(t, store, res.Jobs[0].JobID)
@@ -2866,8 +2866,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("Run() error = %v, want errors.Is(context.DeadlineExceeded)", err)
 			}
-			if res.Status != "" || res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, "", telemetry.ProcessStateFailed)
+			if res.Status != "" || res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, "", telemetry.LifecycleStateFailed)
 			}
 			assertDrained(t, reporter, false)
 		})
@@ -2888,8 +2888,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run() error = %v, want errors.Is(context.Canceled)", err)
 		}
-		if res.Status != "" || res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, "", telemetry.ProcessStateFailed)
+		if res.Status != "" || res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, "", telemetry.LifecycleStateFailed)
 		}
 		assertDrained(t, reporter, false)
 	})
@@ -2918,8 +2918,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 			if !errors.Is(err, state.ErrStoreClosed) {
 				t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
 			}
-			if res.FinalProcessState != telemetry.ProcessStateFailed || res.Jobs != nil {
-				t.Fatalf("Run() = %+v, want FinalProcessState=FAILED Jobs=nil", res)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed || res.Jobs != nil {
+				t.Fatalf("Run() = %+v, want FinalLifecycleState=FAILED Jobs=nil", res)
 			}
 			if got := preflightCalls.Load(); got != 0 {
 				t.Fatalf("preflight calls = %d, want 0", got)
@@ -2949,8 +2949,8 @@ func TestRunner_Run_CancellationDeadlinesAndClosedStore(t *testing.T) {
 		if !errors.Is(err, state.ErrStoreClosed) {
 			t.Fatalf("Run() error = %v, want errors.Is(state.ErrStoreClosed)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed || len(res.Jobs) != 1 {
-			t.Fatalf("Run() = %+v, want FinalProcessState=FAILED len(Jobs)=1", res)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed || len(res.Jobs) != 1 {
+			t.Fatalf("Run() = %+v, want FinalLifecycleState=FAILED len(Jobs)=1", res)
 		}
 		if res.Jobs[0].Epoch != 0 || !errors.Is(res.Jobs[0].Err, state.ErrStoreClosed) {
 			t.Fatalf("res.Jobs[0] = %+v, want Epoch=0 Err=ErrStoreClosed", res.Jobs[0])
@@ -3003,8 +3003,8 @@ func TestRunner_Run_MultiJobFailurePropagation(t *testing.T) {
 			if errors.Is(err, context.Canceled) {
 				t.Fatalf("Run() error = %v, must not wrap context.Canceled", err)
 			}
-			if res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 			}
 			if res.Jobs[0].Status != "" || !errors.Is(res.Jobs[0].Err, errJob0) {
 				t.Fatalf("res.Jobs[0] = %+v, want failed with errJob0", res.Jobs[0])
@@ -3076,8 +3076,8 @@ func TestRunner_Run_MultiJobFailurePropagation(t *testing.T) {
 		if idx0 < 0 || idx2 < 0 || idx0 >= idx2 {
 			t.Fatalf("Run() error order = %q, want %q before %q", err.Error(), errJob0.Error(), errJob2.Error())
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		if job1CtxErr != nil {
 			t.Fatalf("job 1 runCtx.Err() = %v, want nil", job1CtxErr)
@@ -3138,9 +3138,9 @@ func TestRunner_Run_SharedRunnerConcurrentInvocations(t *testing.T) {
 			t.Fatalf("run %d Jobs = %+v, want 1 job with valid UUID", i, results[i].Jobs)
 		}
 		want := pipeline.RunResult{
-			Status:            phase.Completed,
-			FinalProcessState: telemetry.ProcessStateDone,
-			Jobs:              []pipeline.JobResult{{JobID: results[i].Jobs[0].JobID, Epoch: 1, Status: phase.Completed}},
+			Status:              phase.Completed,
+			FinalLifecycleState: telemetry.LifecycleStateDone,
+			Jobs:                []pipeline.JobResult{{JobID: results[i].Jobs[0].JobID, Epoch: 1, Status: phase.Completed}},
 		}
 		if diff := cmp.Diff(want, results[i]); diff != "" {
 			t.Fatalf("run %d result mismatch (-want +got):\n%s", i, diff)
@@ -3162,13 +3162,13 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		job0InCDC := make(chan struct{})
 		job1ObservedCapture := make(chan struct{})
 		var (
-			job1DLQCalls         atomic.Int32
-			snapshotAtCapture    telemetry.RawCounters
-			job1BackfillPhase    telemetry.Phase
-			job1RetryPhase       telemetry.Phase
-			job1GateProcessState telemetry.ProcessState
-			job1GatePhase        telemetry.Phase
-			job1CDCPhase         telemetry.Phase
+			job1DLQCalls           atomic.Int32
+			snapshotAtCapture      telemetry.RawCounters
+			job1BackfillPhase      telemetry.Phase
+			job1RetryPhase         telemetry.Phase
+			job1GateLifecycleState telemetry.LifecycleState
+			job1GatePhase          telemetry.Phase
+			job1CDCPhase           telemetry.Phase
 		)
 
 		dlq := &fakeDLQInspector{
@@ -3179,7 +3179,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 				if job1DLQCalls.Add(1) == 1 {
 					return 2, nil
 				}
-				job1GateProcessState = reporter.Job(job1ID).ProcessState()
+				job1GateLifecycleState = reporter.Job(job1ID).LifecycleState()
 				job1GatePhase = reporter.Job(job1ID).Phase()
 				return 0, nil
 			},
@@ -3237,25 +3237,25 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Completed || res.FinalProcessState != telemetry.ProcessStateDone {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Completed, telemetry.ProcessStateDone)
+		if res.Status != phase.Completed || res.FinalLifecycleState != telemetry.LifecycleStateDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Completed, telemetry.LifecycleStateDone)
 		}
-		if snapshotAtCapture.ProcessState != telemetry.ProcessStateRunning || snapshotAtCapture.Phase != "" {
+		if snapshotAtCapture.LifecycleState != telemetry.LifecycleStateRunning || snapshotAtCapture.Phase != "" {
 			t.Fatalf("staggered process snapshot = (%q, %q), want (%q, %q)",
-				snapshotAtCapture.ProcessState, snapshotAtCapture.Phase, telemetry.ProcessStateRunning, "")
+				snapshotAtCapture.LifecycleState, snapshotAtCapture.Phase, telemetry.LifecycleStateRunning, "")
 		}
 		if len(snapshotAtCapture.Jobs) != 2 {
 			t.Fatalf("len(snapshotAtCapture.Jobs) = %d, want 2", len(snapshotAtCapture.Jobs))
 		}
 		capJob0 := findJobRaw(t, snapshotAtCapture, job0ID)
 		capJob1 := findJobRaw(t, snapshotAtCapture, job1ID)
-		if capJob0.ProcessState != telemetry.ProcessStateRunning || capJob0.Phase != telemetry.PhaseStreamingCDC {
+		if capJob0.LifecycleState != telemetry.LifecycleStateRunning || capJob0.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("staggered job 0 = (%q, %q), want (%q, %q)",
-				capJob0.ProcessState, capJob0.Phase, telemetry.ProcessStateRunning, telemetry.PhaseStreamingCDC)
+				capJob0.LifecycleState, capJob0.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseStreamingCDC)
 		}
-		if capJob1.ProcessState != telemetry.ProcessStateRunning || capJob1.Phase != telemetry.PhaseCaptureResumeToken {
+		if capJob1.LifecycleState != telemetry.LifecycleStateRunning || capJob1.Phase != telemetry.PhaseCaptureResumeToken {
 			t.Fatalf("staggered job 1 = (%q, %q), want (%q, %q)",
-				capJob1.ProcessState, capJob1.Phase, telemetry.ProcessStateRunning, telemetry.PhaseCaptureResumeToken)
+				capJob1.LifecycleState, capJob1.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseCaptureResumeToken)
 		}
 		if job1BackfillPhase != telemetry.PhaseBackfill {
 			t.Fatalf("job 1 backfill Phase() = %q, want %q", job1BackfillPhase, telemetry.PhaseBackfill)
@@ -3263,23 +3263,23 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if job1RetryPhase != telemetry.PhaseRetryDLQ {
 			t.Fatalf("job 1 retry-dlq Phase() = %q, want %q", job1RetryPhase, telemetry.PhaseRetryDLQ)
 		}
-		if job1GateProcessState != telemetry.ProcessStateRunning || job1GatePhase != "" {
+		if job1GateLifecycleState != telemetry.LifecycleStateRunning || job1GatePhase != "" {
 			t.Fatalf("job 1 backfill-gate = (%q, %q), want (%q, %q)",
-				job1GateProcessState, job1GatePhase, telemetry.ProcessStateRunning, "")
+				job1GateLifecycleState, job1GatePhase, telemetry.LifecycleStateRunning, "")
 		}
 		if job1CDCPhase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job 1 streaming-cdc Phase() = %q, want %q", job1CDCPhase, telemetry.PhaseStreamingCDC)
 		}
 		finalRaw := reporter.CollectRawCounters()
-		if finalRaw.ProcessState != telemetry.ProcessStateDone || finalRaw.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateDone || finalRaw.Phase != "" {
 			t.Fatalf("final process raw = (%q, %q), want (%q, %q)",
-				finalRaw.ProcessState, finalRaw.Phase, telemetry.ProcessStateDone, "")
+				finalRaw.LifecycleState, finalRaw.Phase, telemetry.LifecycleStateDone, "")
 		}
 		for _, id := range []string{job0ID, job1ID} {
 			jr := findJobRaw(t, finalRaw, id)
-			if jr.ProcessState != telemetry.ProcessStateDone || jr.Phase != "" {
+			if jr.LifecycleState != telemetry.LifecycleStateDone || jr.Phase != "" {
 				t.Fatalf("final job %s raw = (%q, %q), want (%q, %q)",
-					id, jr.ProcessState, jr.Phase, telemetry.ProcessStateDone, "")
+					id, jr.LifecycleState, jr.Phase, telemetry.LifecycleStateDone, "")
 			}
 		}
 		if diff := cmp.Diff([]telemetry.Phase{telemetry.PhasePreflight}, reporter.recordedPhases()); diff != "" {
@@ -3314,7 +3314,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		reporter := newRecordingReporter(job0ID, job1ID)
 		job0Finalized := make(chan struct{})
 		var job0Once sync.Once
-		reporter.onJobFinalize = func(jobID string, _ telemetry.ProcessState) {
+		reporter.onJobFinalize = func(jobID string, _ telemetry.LifecycleState) {
 			if jobID == job0ID {
 				job0Once.Do(func() { close(job0Finalized) })
 			}
@@ -3345,27 +3345,27 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Completed || res.FinalProcessState != telemetry.ProcessStateDone {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Completed, telemetry.ProcessStateDone)
+		if res.Status != phase.Completed || res.FinalLifecycleState != telemetry.LifecycleStateDone {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Completed, telemetry.LifecycleStateDone)
 		}
-		if snapshotAfterJob0Done.ProcessState != telemetry.ProcessStateRunning || snapshotAfterJob0Done.Phase != "" {
+		if snapshotAfterJob0Done.LifecycleState != telemetry.LifecycleStateRunning || snapshotAfterJob0Done.Phase != "" {
 			t.Fatalf("process snapshot while job 1 runs = (%q, %q), want (%q, %q)",
-				snapshotAfterJob0Done.ProcessState, snapshotAfterJob0Done.Phase, telemetry.ProcessStateRunning, "")
+				snapshotAfterJob0Done.LifecycleState, snapshotAfterJob0Done.Phase, telemetry.LifecycleStateRunning, "")
 		}
 		snapJob0 := findJobRaw(t, snapshotAfterJob0Done, job0ID)
 		snapJob1 := findJobRaw(t, snapshotAfterJob0Done, job1ID)
-		if snapJob0.ProcessState != telemetry.ProcessStateDone || snapJob0.Phase != "" {
+		if snapJob0.LifecycleState != telemetry.LifecycleStateDone || snapJob0.Phase != "" {
 			t.Fatalf("job 0 after exit = (%q, %q), want (%q, %q)",
-				snapJob0.ProcessState, snapJob0.Phase, telemetry.ProcessStateDone, "")
+				snapJob0.LifecycleState, snapJob0.Phase, telemetry.LifecycleStateDone, "")
 		}
-		if snapJob1.ProcessState != telemetry.ProcessStateRunning || snapJob1.Phase != telemetry.PhaseCaptureResumeToken {
+		if snapJob1.LifecycleState != telemetry.LifecycleStateRunning || snapJob1.Phase != telemetry.PhaseCaptureResumeToken {
 			t.Fatalf("job 1 while held = (%q, %q), want (%q, %q)",
-				snapJob1.ProcessState, snapJob1.Phase, telemetry.ProcessStateRunning, telemetry.PhaseCaptureResumeToken)
+				snapJob1.LifecycleState, snapJob1.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseCaptureResumeToken)
 		}
 		finalRaw := reporter.CollectRawCounters()
 		finalJob1 := findJobRaw(t, finalRaw, job1ID)
-		if finalRaw.ProcessState != telemetry.ProcessStateDone || finalRaw.Phase != "" ||
-			finalJob1.ProcessState != telemetry.ProcessStateDone || finalJob1.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateDone || finalRaw.Phase != "" ||
+			finalJob1.LifecycleState != telemetry.LifecycleStateDone || finalJob1.Phase != "" {
 			t.Fatalf("final raw = %+v, want process and all jobs DONE/\"\"", finalRaw)
 		}
 	})
@@ -3381,7 +3381,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		reporter := newRecordingReporter(job0ID, job1ID)
 		job0Finalized := make(chan struct{})
 		var job0Once sync.Once
-		reporter.onJobFinalize = func(jobID string, _ telemetry.ProcessState) {
+		reporter.onJobFinalize = func(jobID string, _ telemetry.LifecycleState) {
 			if jobID == job0ID {
 				job0Once.Do(func() { close(job0Finalized) })
 			}
@@ -3413,33 +3413,33 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if !errors.Is(err, errJob0) {
 			t.Fatalf("Run() error = %v, want errors.Is(errJob0)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		snapJob0 := findJobRaw(t, snapshotWhileJob1Runs, job0ID)
 		snapJob1 := findJobRaw(t, snapshotWhileJob1Runs, job1ID)
-		if snapJob0.ProcessState != telemetry.ProcessStateFailed || snapJob0.Phase != telemetry.PhaseBackfill {
+		if snapJob0.LifecycleState != telemetry.LifecycleStateFailed || snapJob0.Phase != telemetry.PhaseBackfill {
 			t.Fatalf("job 0 while job 1 running = (%q, %q), want (%q, %q)",
-				snapJob0.ProcessState, snapJob0.Phase, telemetry.ProcessStateFailed, telemetry.PhaseBackfill)
+				snapJob0.LifecycleState, snapJob0.Phase, telemetry.LifecycleStateFailed, telemetry.PhaseBackfill)
 		}
-		if snapJob1.ProcessState != telemetry.ProcessStateRunning || snapJob1.Phase != telemetry.PhaseBackfill {
+		if snapJob1.LifecycleState != telemetry.LifecycleStateRunning || snapJob1.Phase != telemetry.PhaseBackfill {
 			t.Fatalf("job 1 while running = (%q, %q), want (%q, %q)",
-				snapJob1.ProcessState, snapJob1.Phase, telemetry.ProcessStateRunning, telemetry.PhaseBackfill)
+				snapJob1.LifecycleState, snapJob1.Phase, telemetry.LifecycleStateRunning, telemetry.PhaseBackfill)
 		}
 		finalRaw := reporter.CollectRawCounters()
-		if finalRaw.ProcessState != telemetry.ProcessStateFailed || finalRaw.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateFailed || finalRaw.Phase != "" {
 			t.Fatalf("final process raw = (%q, %q), want (%q, %q)",
-				finalRaw.ProcessState, finalRaw.Phase, telemetry.ProcessStateFailed, "")
+				finalRaw.LifecycleState, finalRaw.Phase, telemetry.LifecycleStateFailed, "")
 		}
 		finalJob0 := findJobRaw(t, finalRaw, job0ID)
 		finalJob1 := findJobRaw(t, finalRaw, job1ID)
-		if finalJob0.ProcessState != telemetry.ProcessStateFailed || finalJob0.Phase != telemetry.PhaseBackfill {
+		if finalJob0.LifecycleState != telemetry.LifecycleStateFailed || finalJob0.Phase != telemetry.PhaseBackfill {
 			t.Fatalf("final job 0 = (%q, %q), want (%q, %q)",
-				finalJob0.ProcessState, finalJob0.Phase, telemetry.ProcessStateFailed, telemetry.PhaseBackfill)
+				finalJob0.LifecycleState, finalJob0.Phase, telemetry.LifecycleStateFailed, telemetry.PhaseBackfill)
 		}
-		if finalJob1.ProcessState != telemetry.ProcessStateDone || finalJob1.Phase != "" {
+		if finalJob1.LifecycleState != telemetry.LifecycleStateDone || finalJob1.Phase != "" {
 			t.Fatalf("final job 1 = (%q, %q), want (%q, %q)",
-				finalJob1.ProcessState, finalJob1.Phase, telemetry.ProcessStateDone, "")
+				finalJob1.LifecycleState, finalJob1.Phase, telemetry.LifecycleStateDone, "")
 		}
 		assertDrained(t, reporter, false)
 	})
@@ -3490,23 +3490,23 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if !errors.Is(err, pipeline.ErrGateBlocked) {
 			t.Fatalf("Run() error = %v, want errors.Is(ErrGateBlocked)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
 		finalRaw := reporter.CollectRawCounters()
-		if finalRaw.ProcessState != telemetry.ProcessStateFailed || finalRaw.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateFailed || finalRaw.Phase != "" {
 			t.Fatalf("final process = (%q, %q), want (%q, %q)",
-				finalRaw.ProcessState, finalRaw.Phase, telemetry.ProcessStateFailed, "")
+				finalRaw.LifecycleState, finalRaw.Phase, telemetry.LifecycleStateFailed, "")
 		}
 		finalJob0 := findJobRaw(t, finalRaw, job0ID)
 		finalJob1 := findJobRaw(t, finalRaw, job1ID)
-		if finalJob0.ProcessState != telemetry.ProcessStateInterrupted || finalJob0.Phase != telemetry.PhaseStreamingCDC {
+		if finalJob0.LifecycleState != telemetry.LifecycleStateInterrupted || finalJob0.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("final job 0 = (%q, %q), want (%q, %q)",
-				finalJob0.ProcessState, finalJob0.Phase, telemetry.ProcessStateInterrupted, telemetry.PhaseStreamingCDC)
+				finalJob0.LifecycleState, finalJob0.Phase, telemetry.LifecycleStateInterrupted, telemetry.PhaseStreamingCDC)
 		}
-		if finalJob1.ProcessState != telemetry.ProcessStateFailed || finalJob1.Phase != "" {
+		if finalJob1.LifecycleState != telemetry.LifecycleStateFailed || finalJob1.Phase != "" {
 			t.Fatalf("final job 1 = (%q, %q), want (%q, %q)",
-				finalJob1.ProcessState, finalJob1.Phase, telemetry.ProcessStateFailed, "")
+				finalJob1.LifecycleState, finalJob1.Phase, telemetry.LifecycleStateFailed, "")
 		}
 		if diff := cmp.Diff([]telemetry.Phase{telemetry.PhasePreflight}, reporter.recordedPhases()); diff != "" {
 			t.Fatalf("recorded process phases mismatch (-want +got):\n%s", diff)
@@ -3527,7 +3527,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		allInCDC := newJobBarrier(3)
 		job1Finalized := make(chan struct{})
 		var job1Once sync.Once
-		reporter.onJobFinalize = func(jobID string, _ telemetry.ProcessState) {
+		reporter.onJobFinalize = func(jobID string, _ telemetry.LifecycleState) {
 			if jobID == job1ID {
 				job1Once.Do(func() { close(job1Finalized) })
 			}
@@ -3537,7 +3537,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		defer cancel()
 
 		var (
-			job2LiveState telemetry.ProcessState
+			job2LiveState telemetry.LifecycleState
 			job2LivePhase telemetry.Phase
 		)
 		runner := newStubRunner(pipeline.PhaseRegistry{
@@ -3557,7 +3557,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 					case <-ctx.Done():
 						return phase.PhaseResult{}, ctx.Err()
 					}
-					job2LiveState = env.JobReporter().ProcessState()
+					job2LiveState = env.JobReporter().LifecycleState()
 					job2LivePhase = env.JobReporter().Phase()
 					return phase.PhaseResult{}, runCtx.Err()
 				}
@@ -3571,33 +3571,33 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if !errors.Is(err, errJob0) {
 			t.Fatalf("Run() error = %v, want errors.Is(errJob0)", err)
 		}
-		if res.FinalProcessState != telemetry.ProcessStateFailed {
-			t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+		if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+			t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 		}
-		if job2LiveState != telemetry.ProcessStateRunning || job2LivePhase != telemetry.PhaseStreamingCDC {
+		if job2LiveState != telemetry.LifecycleStateRunning || job2LivePhase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("job 2 live telemetry after job 1 finalized = (%q, %q), want (%q, %q)",
-				job2LiveState, job2LivePhase, telemetry.ProcessStateRunning, telemetry.PhaseStreamingCDC)
+				job2LiveState, job2LivePhase, telemetry.LifecycleStateRunning, telemetry.PhaseStreamingCDC)
 		}
 		assertDrained(t, reporter, false)
 		finalRaw := reporter.CollectRawCounters()
-		if finalRaw.ProcessState != telemetry.ProcessStateFailed || finalRaw.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateFailed || finalRaw.Phase != "" {
 			t.Fatalf("final process = (%q, %q), want (%q, %q)",
-				finalRaw.ProcessState, finalRaw.Phase, telemetry.ProcessStateFailed, "")
+				finalRaw.LifecycleState, finalRaw.Phase, telemetry.LifecycleStateFailed, "")
 		}
 		finalJob0 := findJobRaw(t, finalRaw, job0ID)
 		finalJob1 := findJobRaw(t, finalRaw, job1ID)
 		finalJob2 := findJobRaw(t, finalRaw, job2ID)
-		if finalJob0.ProcessState != telemetry.ProcessStateFailed || finalJob0.Phase != telemetry.PhaseStreamingCDC {
+		if finalJob0.LifecycleState != telemetry.LifecycleStateFailed || finalJob0.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("final job 0 = (%q, %q), want (%q, %q)",
-				finalJob0.ProcessState, finalJob0.Phase, telemetry.ProcessStateFailed, telemetry.PhaseStreamingCDC)
+				finalJob0.LifecycleState, finalJob0.Phase, telemetry.LifecycleStateFailed, telemetry.PhaseStreamingCDC)
 		}
-		if finalJob1.ProcessState != telemetry.ProcessStateInterrupted || finalJob1.Phase != telemetry.PhaseStreamingCDC {
+		if finalJob1.LifecycleState != telemetry.LifecycleStateInterrupted || finalJob1.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("final job 1 = (%q, %q), want (%q, %q)",
-				finalJob1.ProcessState, finalJob1.Phase, telemetry.ProcessStateInterrupted, telemetry.PhaseStreamingCDC)
+				finalJob1.LifecycleState, finalJob1.Phase, telemetry.LifecycleStateInterrupted, telemetry.PhaseStreamingCDC)
 		}
-		if finalJob2.ProcessState != telemetry.ProcessStateInterrupted || finalJob2.Phase != telemetry.PhaseStreamingCDC {
+		if finalJob2.LifecycleState != telemetry.LifecycleStateInterrupted || finalJob2.Phase != telemetry.PhaseStreamingCDC {
 			t.Fatalf("final job 2 = (%q, %q), want (%q, %q)",
-				finalJob2.ProcessState, finalJob2.Phase, telemetry.ProcessStateInterrupted, telemetry.PhaseStreamingCDC)
+				finalJob2.LifecycleState, finalJob2.Phase, telemetry.LifecycleStateInterrupted, telemetry.PhaseStreamingCDC)
 		}
 	})
 
@@ -3615,7 +3615,7 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 			job0Once     sync.Once
 			drainingOnce sync.Once
 		)
-		reporter.onJobFinalize = func(jobID string, _ telemetry.ProcessState) {
+		reporter.onJobFinalize = func(jobID string, _ telemetry.LifecycleState) {
 			if jobID == job0ID {
 				job0Once.Do(func() { close(job0Finalized) })
 			}
@@ -3653,37 +3653,37 @@ func TestRunner_Run_PerJobTelemetryIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v, want nil", err)
 		}
-		if res.Status != phase.Interrupted || res.FinalProcessState != telemetry.ProcessStateInterrupted {
-			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalProcessState, phase.Interrupted, telemetry.ProcessStateInterrupted)
+		if res.Status != phase.Interrupted || res.FinalLifecycleState != telemetry.LifecycleStateInterrupted {
+			t.Fatalf("Run() = (%q, %q), want (%q, %q)", res.Status, res.FinalLifecycleState, phase.Interrupted, telemetry.LifecycleStateInterrupted)
 		}
-		if snapshotWhileDraining.ProcessState != telemetry.ProcessStateDraining || snapshotWhileDraining.Phase != "" {
+		if snapshotWhileDraining.LifecycleState != telemetry.LifecycleStateDraining || snapshotWhileDraining.Phase != "" {
 			t.Fatalf("draining process snapshot = (%q, %q), want (%q, %q)",
-				snapshotWhileDraining.ProcessState, snapshotWhileDraining.Phase, telemetry.ProcessStateDraining, "")
+				snapshotWhileDraining.LifecycleState, snapshotWhileDraining.Phase, telemetry.LifecycleStateDraining, "")
 		}
 		drainJob0 := findJobRaw(t, snapshotWhileDraining, job0ID)
 		drainJob1 := findJobRaw(t, snapshotWhileDraining, job1ID)
-		if drainJob0.ProcessState != telemetry.ProcessStateDone || drainJob0.Phase != "" {
+		if drainJob0.LifecycleState != telemetry.LifecycleStateDone || drainJob0.Phase != "" {
 			t.Fatalf("draining job 0 snapshot = (%q, %q), want (%q, %q)",
-				drainJob0.ProcessState, drainJob0.Phase, telemetry.ProcessStateDone, "")
+				drainJob0.LifecycleState, drainJob0.Phase, telemetry.LifecycleStateDone, "")
 		}
-		if drainJob1.ProcessState != telemetry.ProcessStateDraining || drainJob1.Phase != telemetry.PhaseBackfill {
+		if drainJob1.LifecycleState != telemetry.LifecycleStateDraining || drainJob1.Phase != telemetry.PhaseBackfill {
 			t.Fatalf("draining job 1 snapshot = (%q, %q), want (%q, %q)",
-				drainJob1.ProcessState, drainJob1.Phase, telemetry.ProcessStateDraining, telemetry.PhaseBackfill)
+				drainJob1.LifecycleState, drainJob1.Phase, telemetry.LifecycleStateDraining, telemetry.PhaseBackfill)
 		}
 		finalRaw := reporter.CollectRawCounters()
-		if finalRaw.ProcessState != telemetry.ProcessStateInterrupted || finalRaw.Phase != "" {
+		if finalRaw.LifecycleState != telemetry.LifecycleStateInterrupted || finalRaw.Phase != "" {
 			t.Fatalf("final process = (%q, %q), want (%q, %q)",
-				finalRaw.ProcessState, finalRaw.Phase, telemetry.ProcessStateInterrupted, "")
+				finalRaw.LifecycleState, finalRaw.Phase, telemetry.LifecycleStateInterrupted, "")
 		}
 		finalJob0 := findJobRaw(t, finalRaw, job0ID)
 		finalJob1 := findJobRaw(t, finalRaw, job1ID)
-		if finalJob0.ProcessState != telemetry.ProcessStateDone || finalJob0.Phase != "" {
+		if finalJob0.LifecycleState != telemetry.LifecycleStateDone || finalJob0.Phase != "" {
 			t.Fatalf("final job 0 = (%q, %q), want (%q, %q)",
-				finalJob0.ProcessState, finalJob0.Phase, telemetry.ProcessStateDone, "")
+				finalJob0.LifecycleState, finalJob0.Phase, telemetry.LifecycleStateDone, "")
 		}
-		if finalJob1.ProcessState != telemetry.ProcessStateInterrupted || finalJob1.Phase != telemetry.PhaseBackfill {
+		if finalJob1.LifecycleState != telemetry.LifecycleStateInterrupted || finalJob1.Phase != telemetry.PhaseBackfill {
 			t.Fatalf("final job 1 = (%q, %q), want (%q, %q)",
-				finalJob1.ProcessState, finalJob1.Phase, telemetry.ProcessStateInterrupted, telemetry.PhaseBackfill)
+				finalJob1.LifecycleState, finalJob1.Phase, telemetry.LifecycleStateInterrupted, telemetry.PhaseBackfill)
 		}
 		assertDrained(t, reporter, true)
 	})
@@ -3790,8 +3790,8 @@ func TestRunner_Run_RejectsDuplicateJobIdentityUpfront(t *testing.T) {
 			if got := calls.Load(); got != 0 {
 				t.Fatalf("phase invocations = %d, want 0", got)
 			}
-			if tracker.ProcessState() != telemetry.ProcessStateInitializing || tracker.Phase() != "" {
-				t.Fatalf("tracker = (%q, %q), want (%q, %q)", tracker.ProcessState(), tracker.Phase(), telemetry.ProcessStateInitializing, "")
+			if tracker.LifecycleState() != telemetry.LifecycleStateInitializing || tracker.Phase() != "" {
+				t.Fatalf("tracker = (%q, %q), want (%q, %q)", tracker.LifecycleState(), tracker.Phase(), telemetry.LifecycleStateInitializing, "")
 			}
 			assertPathAbsent(t, stateDir)
 		})
@@ -4015,8 +4015,8 @@ func TestRunner_Run_Bucket2ScopeDriftFailsClosedWithTelemetry(t *testing.T) {
 				}
 			}
 
-			if res.FinalProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("res.FinalProcessState = %q, want %q", res.FinalProcessState, telemetry.ProcessStateFailed)
+			if res.FinalLifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("res.FinalLifecycleState = %q, want %q", res.FinalLifecycleState, telemetry.LifecycleStateFailed)
 			}
 			if len(res.Jobs) != 1 || res.Jobs[0].JobID != origJobID || res.Jobs[0].Epoch != 0 {
 				t.Fatalf("res.Jobs = %+v, want single job with JobID=%s Epoch=0", res.Jobs, origJobID)
@@ -4029,12 +4029,12 @@ func TestRunner_Run_Bucket2ScopeDriftFailsClosedWithTelemetry(t *testing.T) {
 			}
 
 			raw := tracker.CollectRawCounters()
-			if raw.ProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("tracker.ProcessState = %q, want %q", raw.ProcessState, telemetry.ProcessStateFailed)
+			if raw.LifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("tracker.LifecycleState = %q, want %q", raw.LifecycleState, telemetry.LifecycleStateFailed)
 			}
 			jobRaw := findJobRaw(t, raw, origJobID)
-			if jobRaw.ProcessState != telemetry.ProcessStateFailed {
-				t.Fatalf("drifted job telemetry state = %q, want %q", jobRaw.ProcessState, telemetry.ProcessStateFailed)
+			if jobRaw.LifecycleState != telemetry.LifecycleStateFailed {
+				t.Fatalf("drifted job telemetry state = %q, want %q", jobRaw.LifecycleState, telemetry.LifecycleStateFailed)
 			}
 			if jobRaw.Phase != "" {
 				t.Fatalf("drifted job telemetry phase = %q, want %q", jobRaw.Phase, "")
