@@ -16,125 +16,16 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongouri"
 )
 
 // InspectConnectionTransport parses a MongoDB connection URI offline and reports any
 // transport security issues (plaintext transport or disabled certificate/hostname checks).
 // An error is returned if the URI scheme or TLS query parameters are invalid or conflicting.
 func InspectConnectionTransport(uri string) ([]string, error) {
-	trimmed := strings.TrimSpace(uri)
-	lower := strings.ToLower(trimmed)
-
-	var isSRV bool
-	switch {
-	case strings.HasPrefix(lower, mongoSRVSchemePrefix):
-		isSRV = true
-	case strings.HasPrefix(lower, mongoSchemePrefix):
-		isSRV = false
-	default:
-		return nil, fmt.Errorf("invalid connection string %q: scheme must be %s or %s",
-			SanitizeConnectionString(uri), mongoSchemePrefix, mongoSRVSchemePrefix)
-	}
-
-	withoutFragment, _, _ := strings.Cut(trimmed, "#")
-	_, query, hasQuery := strings.Cut(withoutFragment, "?")
-
-	tlsEnabled := isSRV
-	var tlsOpt, sslOpt *bool
-	var tlsInsecure, allowInvalidCerts, allowInvalidHosts bool
-
-	if hasQuery && query != "" {
-		pairs := strings.FieldsFunc(query, func(r rune) bool {
-			return r == '&' || r == ';'
-		})
-		for _, pair := range pairs {
-			rawKey, rawVal, hasEq := strings.Cut(pair, "=")
-			if !hasEq || rawKey == "" {
-				continue
-			}
-			key, err := url.QueryUnescape(rawKey)
-			if err != nil {
-				return nil, fmt.Errorf("invalid query option key in %q: %w", SanitizeConnectionString(uri), err)
-			}
-			val, err := url.QueryUnescape(rawVal)
-			if err != nil {
-				return nil, fmt.Errorf("invalid query option value for %q in %q: %w", key, SanitizeConnectionString(uri), err)
-			}
-
-			switch strings.ToLower(key) {
-			case "tls":
-				b, err := parseTransportBool(key, val, uri)
-				if err != nil {
-					return nil, err
-				}
-				tlsOpt = &b
-				tlsEnabled = b
-			case "ssl":
-				b, err := parseTransportBool(key, val, uri)
-				if err != nil {
-					return nil, err
-				}
-				sslOpt = &b
-				tlsEnabled = b
-			case "tlscafile", "sslcertificateauthorityfile",
-				"tlscertificatekeyfile", "sslclientcertificatekeyfile",
-				"tlscertificatefile", "tlsprivatekeyfile",
-				"tlsdisableocspendpointcheck":
-				tlsEnabled = true
-			case "tlsinsecure", "sslinsecure":
-				b, err := parseTransportBool(key, val, uri)
-				if err != nil {
-					return nil, err
-				}
-				tlsInsecure = b
-			case "tlsallowinvalidcertificates":
-				b, err := parseTransportBool(key, val, uri)
-				if err != nil {
-					return nil, err
-				}
-				allowInvalidCerts = b
-			case "tlsallowinvalidhostnames":
-				b, err := parseTransportBool(key, val, uri)
-				if err != nil {
-					return nil, err
-				}
-				allowInvalidHosts = b
-			}
-		}
-	}
-
-	if tlsOpt != nil && sslOpt != nil && *tlsOpt != *sslOpt {
-		return nil, fmt.Errorf("invalid connection string %q: conflicting tls and ssl options", SanitizeConnectionString(uri))
-	}
-
-	var issues []string
-	if !tlsEnabled {
-		issues = append(issues, "TLS is disabled (plaintext transport)")
-	}
-	if tlsInsecure {
-		issues = append(issues, "tlsInsecure=true disables TLS certificate and hostname verification")
-	}
-	if allowInvalidCerts {
-		issues = append(issues, "tlsAllowInvalidCertificates=true disables TLS certificate verification")
-	}
-	if allowInvalidHosts {
-		issues = append(issues, "tlsAllowInvalidHostnames=true disables TLS hostname verification")
-	}
-
-	return issues, nil
-}
-
-func parseTransportBool(key, val, rawURI string) (bool, error) {
-	switch strings.ToLower(val) {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid boolean value %q for %q in %q", val, key, SanitizeConnectionString(rawURI))
-	}
+	return mongouri.InspectTransport(uri)
 }
 
 type endpointConn struct {
