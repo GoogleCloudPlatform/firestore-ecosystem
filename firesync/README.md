@@ -133,9 +133,20 @@ Run `./firesync -help` for every option.
 rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
 ```
 
+**Gather zero-PII MongoDB workload telemetry before migrating.** Connect read-only (`secondaryPreferred`) to capture storage, index, document shape, operation counters, query profiles, oplog window, and Change Stream metadata without storing document values or credentials:
+
+```bash
+export MONGO_URI="mongodb+srv://readonly_user:password@cluster.example.mongodb.net/"
+./firesync gather collect --duration 24h --anonymize-names --checkpoint ./capture.jsonl --out ./workload_capture.json
+./firesync gather inspect --input ./workload_capture.json
+```
+
+See [Workload Telemetry Gathering](docs/GATHER.md) for legacy MongoDB 2.6–4.2 driver builds (`legacy/mongo36` and `legacy/mongo26`), `--config` reuse, and required read-only privileges.
+
 ## Documentation
 
 - [User Guide](docs/USER_GUIDE.md): production runbook, from pre-flight tests to cutover.
+- [Workload Telemetry Gathering](docs/GATHER.md): zero-PII `firesync gather` subcommand, multi-version driver builds (MongoDB 2.6–9.0+), and sampling guidance.
 - [Deploying on Compute Engine](docs/DEPLOYMENT_GCE.md): create a VM, give it access to Firestore, and build FireSync on it.
 - [VPC Networking and Security Guide](docs/NETWORKING_SECURITY.md): private-IP GCE VMs, Private Google Access, VPC peering/PSC, firewall rules, and TLS 1.2+ hardening.
 - [Configuration Reference](docs/CONFIGURATION.md): every option, with defaults and examples.

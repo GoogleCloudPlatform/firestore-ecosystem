@@ -12,7 +12,7 @@ Use this index to find the right tool for a task. When adding a new tool directo
 
 | Problem / Use Case | Tool Directory | Entry Point & Docs |
 | :--- | :--- | :--- |
-| Bulk backfill (`backfill-only`), decoupled resume-token capture & live change-stream CDC replication (`capture-resume-token`, `cdc-only`), index synchronization, compatibility dry-runs, or DLQ replay (`retry-dlq`) from MongoDB to Firestore with MongoDB compatibility | [`firesync/`](firesync/) | CLI: [`firesync/cmd/firesync/`](firesync/cmd/firesync/)<br>Docs: [`firesync/README.md`](firesync/README.md), [`firesync/docs/USER_GUIDE.md`](firesync/docs/USER_GUIDE.md), [`firesync/docs/README_STATS.md`](firesync/docs/README_STATS.md) |
+| Bulk backfill (`backfill-only`), decoupled resume-token capture & live change-stream CDC replication (`capture-resume-token`, `cdc-only`), index synchronization, compatibility dry-runs, DLQ replay (`retry-dlq`), or read-only zero-PII MongoDB workload telemetry collection (`firesync gather` across MongoDB 2.6–9.0+) | [`firesync/`](firesync/) | CLI: [`firesync/cmd/firesync/`](firesync/cmd/firesync/)<br>Docs: [`firesync/README.md`](firesync/README.md), [`firesync/docs/USER_GUIDE.md`](firesync/docs/USER_GUIDE.md), [`firesync/docs/GATHER.md`](firesync/docs/GATHER.md), [`firesync/docs/README_STATS.md`](firesync/docs/README_STATS.md) |
 | Provisioning ephemeral Firestore MongoDB-compatibility databases or local Docker MongoDB topologies (replica set / sharded cluster) for E2E tests | [`test-infra/`](test-infra/) | Go helper: [`test-infra/firestore/`](test-infra/firestore/)<br>Docker Compose: [`test-infra/docker/`](test-infra/docker/) |
 
 ## Repository Structure & Module Boundaries
@@ -21,9 +21,11 @@ Use this index to find the right tool for a task. When adding a new tool directo
 firestore-ecosystem/
 ├── .github/workflows/     # Path-scoped unit CI and PR title check
 ├── firesync/              # FireSync Go module (MongoDB -> Firestore migration & CDC)
-│   ├── cmd/firesync/      # CLI entrypoint
-│   ├── pkg/               # Core config, db, logger, and migration packages
-│   ├── docs/              # Production runbook and telemetry guides
+│   ├── cmd/firesync/      # CLI entrypoint (migration modes + gather subcommand)
+│   ├── internal/gather/   # Read-only MongoDB workload collector packages
+│   ├── legacy/            # Legacy gather driver wrapper modules (mongo36, mongo26)
+│   ├── pkg/               # Core config, db, gather, logger, migration, and telemetry packages
+│   ├── docs/              # Production runbook, gather guide, and telemetry docs
 │   └── e2e/               # Isolated Go module + Cloud Build E2E suite (cloudbuild.yaml)
 ├── test-infra/            # Shared Go & Docker helpers for E2E integration tests
 ├── AGENTS.md              # Agent instructions and tool discovery catalog
@@ -48,6 +50,10 @@ gofmt -s -w .
 go vet ./...
 go test -race ./...
 go build -o firesync ./cmd/firesync
+
+# Legacy gather driver wrapper modules (MongoDB 3.6-8.0 and 2.6-6.0)
+(cd legacy/mongo36 && go vet ./... && go test -race ./...)
+(cd legacy/mongo26 && go vet -tags legacy26 ./... && go test -tags legacy26 -race ./...)
 
 # Shared test-infra unit tests
 cd ../test-infra
