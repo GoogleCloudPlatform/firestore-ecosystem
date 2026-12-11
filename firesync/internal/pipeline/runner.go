@@ -19,7 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,25 +29,27 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
+	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 const (
-	// DefaultRecoveryEpochRetryBudget is the default per-pair, per-run limit on
+	// DefaultRecoveryEpochRetryBudget is the default per-job, per-run limit on
 	// recovery epoch rollovers when RunRequest.RecoveryEpochRetryBudget is nil.
-	DefaultRecoveryEpochRetryBudget = 1
+	// It defaults to 0 (fail-closed) unless explicitly opted in.
+	DefaultRecoveryEpochRetryBudget = 0
 
 	// DefaultShutdownTimeout is substituted whenever RunRequest.ShutdownTimeout is <= 0.
 	DefaultShutdownTimeout = 15 * time.Second
 )
 
 var (
-	// ErrRecoveryEpochBudgetExhausted reports that a pair requested a recovery epoch
+	// ErrRecoveryEpochBudgetExhausted reports that a job requested a recovery epoch
 	// rollover after exhausting its per-run retry budget.
 	ErrRecoveryEpochBudgetExhausted = errors.New("recovery epoch retry budget exhausted")
 
 	// ErrEpochResetNotAllowed reports that a phase emitted SignalResetRecoveryEpoch
-	// during a run-scoped step or in a pipeline mode that disallows epoch resets.
+	// during a process-scoped step or in a pipeline mode that disallows epoch resets.
 	ErrEpochResetNotAllowed = errors.New("recovery epoch reset is not allowed for this pipeline mode")
 
 	// ErrEpochResetDryRun reports that a phase emitted SignalResetRecoveryEpoch
@@ -57,6 +59,10 @@ var (
 	// ErrInvalidResumeState reports that a step marked completed in the manifest
 	// with SkipOnManifestCompleted has no valid active change stream resume token.
 	ErrInvalidResumeState = errors.New("invalid resume state: backfill marked completed without a valid resume token")
+
+	// ErrDuplicateJobIdentity reports that two configured database mappings normalize
+	// to the same Bucket 1 JobIdentity within a single Runner.Run request.
+	ErrDuplicateJobIdentity = errors.New("duplicate job identity in configuration")
 )
 
 // RunRequest configures a single execution of Runner.Run.
@@ -73,28 +79,30 @@ type RunRequest struct {
 	DryRun               bool
 	AutoRetryBackfillDLQ bool
 
-	// RecoveryEpochRetryBudget caps how many times each pair may advance its 1-based logical
-	// recovery epoch counter (state.PairManifest.ActiveEpoch, not a timestamp) within a single
-	// Runner.Run invocation, separate from state.PairManifest.EpochResetCount (which is
-	// cumulative across runs). Nil defaults to DefaultRecoveryEpochRetryBudget; a pointer to 0
-	// disables resets and negative values are rejected.
+	// RecoveryEpochRetryBudget caps how many times each job may advance its 1-based logical
+	// recovery epoch counter (state.JobManifest.ActiveEpoch, not a timestamp) within a single
+	// Runner.Run invocation, separate from state.JobManifest.EpochResetCount (which is
+	// cumulative across runs). Nil defaults to DefaultRecoveryEpochRetryBudget (0, fail-closed);
+	// a pointer to a positive integer opts into automatic rollovers and negative values are rejected.
 	RecoveryEpochRetryBudget *int
 
 	CDCStartTimestamp *primitive.Timestamp
 	ShutdownTimeout   time.Duration
 }
 
-// PairResult reports the terminal outcome for a single configured database pair.
+// JobResult reports the terminal outcome for a single configured database job.
 // Status is phase.Completed, phase.Interrupted, or empty when Err is non-nil.
-type PairResult struct {
-	PairIndex int
+type JobResult struct {
+	// JobID is the resolved canonical UUID v4 for this job (persisted or ephemeral on dry-run),
+	// or empty if the job exited before a UUID could be resolved or allocated.
+	JobID string
 
-	// Epoch is the pair's final resolved 1-based logical baseline counter (not a timestamp),
-	// matching state.PairManifest.ActiveEpoch, or 0 if the pair exited before epoch resolution
-	// completed (including a closed-store failure in dry-run EpochDir verification).
+	// Epoch is the job's final resolved 1-based logical baseline counter (not a timestamp),
+	// matching state.JobManifest.ActiveEpoch, or 0 if the job exited before epoch resolution
+	// completed (including scope drift or a closed-store failure in dry-run verification).
 	Epoch int
 
-	// EpochResets is the number of recovery epoch rollovers performed for this pair during
+	// EpochResets is the number of recovery epoch rollovers performed for this job during
 	// this Runner.Run invocation.
 	EpochResets int
 
@@ -106,15 +114,15 @@ type PairResult struct {
 // Status is phase.Completed, phase.Interrupted, or empty when Run returns a non-nil
 // error. FinalProcessState holds the authoritative process state returned by
 // reporter.FinalizeProcessState (empty when upfront validation rejects the request).
-// Pairs is nil if Run terminates before launching pair goroutines; otherwise it has
-// one entry per configured pair ordered from index 0 to N-1.
+// Jobs is nil if Run terminates before launching job goroutines; otherwise it has
+// one entry per configured database mapping in config order 0..N-1.
 type RunResult struct {
 	Status            phase.Status
 	FinalProcessState telemetry.ProcessState
-	Pairs             []PairResult
+	Jobs              []JobResult
 }
 
-// Runner executes canonical FireSync pipeline presets across configured database pairs.
+// Runner executes canonical FireSync pipeline presets across configured database jobs.
 // A Runner returned by NewRunner holds an immutable copy of its PhaseRegistry and is
 // safe for concurrent Run calls with isolated stores and reporters.
 type Runner struct {
@@ -123,8 +131,9 @@ type Runner struct {
 
 type validatedPlan struct {
 	preset       Preset
-	runSteps     []Step
-	pairSteps    []Step
+	processSteps []Step
+	jobSteps     []Step
+	jobs         []jobSpec
 	restartIndex int
 	budget       int
 }
@@ -148,9 +157,9 @@ func NewRunner(registry PhaseRegistry) *Runner {
 	return &Runner{registry: copied}
 }
 
-// Run validates req without side effects, executes run-scoped steps sequentially
-// before initializing pair epochs, and then runs pair-scoped steps concurrently
-// across all configured database pairs in every supported mode.
+// Run validates req without side effects, executes process-scoped steps sequentially
+// before initializing job epochs, and then runs job-scoped steps concurrently
+// across all configured database jobs in every supported mode.
 //
 // Once validation succeeds, every terminal exit waits for any active context
 // cancellation drain notification to complete before calling reporter.FinalizeProcessState.
@@ -162,7 +171,6 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		return RunResult{}, err
 	}
 
-	pairs := slices.Clone(req.Config.DatabasePairs)
 	baseEnv, reporter := newBaseExecutionEnv(req)
 
 	stopDrainWait := func() {}
@@ -170,14 +178,14 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		stopDrainWait()
 		return reporter.FinalizeProcessState(candidate)
 	}
-	failRun := func(pairResults []PairResult, runErr error) (RunResult, error) {
+	failRun := func(jobResults []JobResult, runErr error) (RunResult, error) {
 		reporter.RecordFailure()
-		return RunResult{FinalProcessState: finalize(telemetry.ProcessStateFailed), Pairs: pairResults}, runErr
+		return RunResult{FinalProcessState: finalize(telemetry.ProcessStateFailed), Jobs: jobResults}, runErr
 	}
-	interruptRun := func(pairResults []PairResult) (RunResult, error) {
+	interruptRun := func(jobResults []JobResult) (RunResult, error) {
 		stopDrainWait()
 		reporter.MarkDraining()
-		return RunResult{Status: phase.Interrupted, FinalProcessState: finalize(telemetry.ProcessStateInterrupted), Pairs: pairResults}, nil
+		return RunResult{Status: phase.Interrupted, FinalProcessState: finalize(telemetry.ProcessStateInterrupted), Jobs: jobResults}, nil
 	}
 
 	// Check pre-start context cancellation/expiration before touching the store or
@@ -190,8 +198,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 
 	// Zero-disk-I/O closed-store guard covering both writable and read-only stores
-	// before run-scoped phases execute.
-	if _, err := req.Store.EpochDir(0, 1); err != nil {
+	// before process-scoped phases execute.
+	if _, _, _, err := req.Store.ResolveJob(plan.jobs[0].identity); err != nil {
 		return failRun(nil, fmt.Errorf("state store unavailable: %w", err))
 	}
 
@@ -212,11 +220,11 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	defer stopDrainWait()
 
-	runInterrupted, err := r.executeRunSteps(ctx, plan.runSteps, baseEnv, reporter)
+	processInterrupted, err := r.executeProcessSteps(ctx, plan.processSteps, baseEnv, reporter)
 	if err != nil {
 		return failRun(nil, err)
 	}
-	if runInterrupted {
+	if processInterrupted {
 		return interruptRun(nil)
 	}
 	reporter.MarkRunning()
@@ -234,48 +242,42 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		cancelRun: cancelRun,
 	}
 
-	pairResults := make([]PairResult, len(pairs))
+	jobResults := make([]JobResult, len(plan.jobs))
 	var wg sync.WaitGroup
-	for pairIndex, pair := range pairs {
+	for i, spec := range plan.jobs {
 		wg.Add(1)
-		go func(idx int, p config.DatabasePair) {
+		go func(idx int, s jobSpec) {
 			defer wg.Done()
-			pairRep := reporter.Pair(idx)
-			if pairRep == nil {
-				pairRep = telemetry.NoopPairReporter{}
-			}
-			pairResults[idx] = (&pairExecution{
-				coord:        coord,
-				pairIndex:    idx,
-				pairReporter: pairRep,
-				res:          PairResult{PairIndex: idx},
-			}).run(p)
-		}(pairIndex, pair)
+			jobResults[idx] = (&jobExecution{
+				coord: coord,
+				spec:  s,
+			}).run()
+		}(i, spec)
 	}
 	wg.Wait()
 
 	var errs []error
 	interrupted := false
-	for _, pr := range pairResults {
-		if pr.Err != nil {
-			errs = append(errs, pr.Err)
-		} else if pr.Status == phase.Interrupted {
+	for _, jr := range jobResults {
+		if jr.Err != nil {
+			errs = append(errs, jr.Err)
+		} else if jr.Status == phase.Interrupted {
 			interrupted = true
 		}
 	}
 	if len(errs) > 0 {
-		return failRun(pairResults, errors.Join(errs...))
+		return failRun(jobResults, errors.Join(errs...))
 	}
 	if interrupted {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return failRun(pairResults, fmt.Errorf("pipeline context expired: %w", ctx.Err()))
+			return failRun(jobResults, fmt.Errorf("pipeline context expired: %w", ctx.Err()))
 		}
-		return interruptRun(pairResults)
+		return interruptRun(jobResults)
 	}
 	return RunResult{
 		Status:            phase.Completed,
 		FinalProcessState: finalize(telemetry.ProcessStateDone),
-		Pairs:             pairResults,
+		Jobs:              jobResults,
 	}, nil
 }
 
@@ -318,37 +320,61 @@ func validateRunRequest(r *Runner, ctx context.Context, req RunRequest) (validat
 		return validatedPlan{}, err
 	}
 
-	runSteps, pairSteps, restartIndex, err := partitionPresetSteps(preset)
+	processSteps, jobSteps, restartIndex, err := partitionPresetSteps(preset)
 	if err != nil {
 		return validatedPlan{}, err
 	}
+
+	jobs := make([]jobSpec, len(req.Config.DatabasePairs))
+	seenIdentities := make(map[string]int, len(req.Config.DatabasePairs))
+	for i, pair := range req.Config.DatabasePairs {
+		spec, err := buildJobSpec(req.Config, pair)
+		if err != nil {
+			return validatedPlan{}, fmt.Errorf("database pair %d: %w", i, err)
+		}
+		key := spec.identity.CanonicalKey()
+		if prevIdx, dup := seenIdentities[key]; dup {
+			return validatedPlan{}, fmt.Errorf("%w: entries %d and %d share %s", ErrDuplicateJobIdentity, prevIdx, i, formatSanitizedIdentity(spec.identity))
+		}
+		seenIdentities[key] = i
+		jobs[i] = spec
+	}
+
 	return validatedPlan{
 		preset:       preset,
-		runSteps:     runSteps,
-		pairSteps:    pairSteps,
+		processSteps: processSteps,
+		jobSteps:     jobSteps,
+		jobs:         jobs,
 		restartIndex: restartIndex,
 		budget:       budget,
 	}, nil
 }
 
-func partitionPresetSteps(preset Preset) (runSteps, pairSteps []Step, restartIndex int, err error) {
-	seenPairStep := false
+func formatSanitizedIdentity(id state.JobIdentity) string {
+	return fmt.Sprintf("%s://%s/%s -> %s://%s/%s (%s)",
+		id.SourceScheme, strings.Join(id.SourceHosts, ","), id.SourceDatabase,
+		id.TargetScheme, strings.Join(id.TargetHosts, ","), id.TargetDatabase,
+		id.ReplicationMethod)
+}
+
+func partitionPresetSteps(preset Preset) (processSteps, jobSteps []Step, restartIndex int, err error) {
+	seenJobStep := false
 	for _, step := range preset.Steps {
 		switch step.Scope {
-		case StepScopeRun:
-			if seenPairStep {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: run-scoped step cannot follow a pair-scoped step", preset.Mode, step.Name)
+		case StepScopeProcess:
+			if seenJobStep {
+				return nil, nil, -1, fmt.Errorf("preset %q step %q: process-scoped step cannot follow a job-scoped step", preset.Mode, step.Name)
 			}
 			if step.PhaseID == "" || step.Gate != nil {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: run-scoped step must define only a phase", preset.Mode, step.Name)
+				return nil, nil, -1, fmt.Errorf("preset %q step %q: process-scoped step must define only a phase", preset.Mode, step.Name)
 			}
-			runSteps = append(runSteps, step)
-		case StepScopePair:
-			seenPairStep = true
+			processSteps = append(processSteps, step)
+		case StepScopeJob:
+			seenJobStep = true
 			if (step.Gate != nil) == (step.PhaseID != "") {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: pair-scoped step must define exactly one of gate or phase", preset.Mode, step.Name)
+				return nil, nil, -1, fmt.Errorf("preset %q step %q: job-scoped step must define exactly one of gate or phase", preset.Mode, step.Name)
 			}
-			pairSteps = append(pairSteps, step)
+			jobSteps = append(jobSteps, step)
 		default:
 			return nil, nil, -1, fmt.Errorf("preset %q step %q: unrecognized step scope %q", preset.Mode, step.Name, step.Scope)
 		}
@@ -359,17 +385,17 @@ func partitionPresetSteps(preset Preset) (runSteps, pairSteps []Step, restartInd
 		if preset.RecoveryRestartStep == "" {
 			return nil, nil, -1, fmt.Errorf("preset %q: recovery restart step is required when epoch reset is enabled", preset.Mode)
 		}
-		for i, step := range pairSteps {
+		for i, step := range jobSteps {
 			if step.PhaseID == preset.RecoveryRestartStep {
 				restartIndex = i
 				break
 			}
 		}
 		if restartIndex < 0 {
-			return nil, nil, -1, fmt.Errorf("preset %q: recovery restart step %q not found in pair steps", preset.Mode, preset.RecoveryRestartStep)
+			return nil, nil, -1, fmt.Errorf("preset %q: recovery restart step %q not found in job steps", preset.Mode, preset.RecoveryRestartStep)
 		}
 	}
-	return runSteps, pairSteps, restartIndex, nil
+	return processSteps, jobSteps, restartIndex, nil
 }
 
 func newBaseExecutionEnv(req RunRequest) (*phase.ExecutionEnv, telemetry.Reporter) {
@@ -404,13 +430,13 @@ func newBaseExecutionEnv(req RunRequest) (*phase.ExecutionEnv, telemetry.Reporte
 
 func newStepExecutionEnv(
 	baseEnv *phase.ExecutionEnv,
-	pairIndex int,
-	pair config.DatabasePair,
+	jobID string,
+	job config.DatabasePair,
 	epoch int,
 	allowEpochReset bool,
 	retry *phase.RetryOptions,
 ) *phase.ExecutionEnv {
-	stepEnv := baseEnv.ForPair(pairIndex, pair, epoch, allowEpochReset)
+	stepEnv := baseEnv.ForJob(jobID, job, epoch, allowEpochReset)
 	if retry != nil {
 		retryCopy := *retry
 		stepEnv.Retry = &retryCopy
@@ -418,18 +444,18 @@ func newStepExecutionEnv(
 	return stepEnv
 }
 
-func verifyCompletedStepResumeToken(store *state.StateStore, pairIndex int, stepName string) error {
-	hasToken, err := store.HasValidResumeToken(pairIndex)
+func verifyCompletedStepResumeToken(store *state.StateStore, jobID string, stepName string) error {
+	hasToken, err := store.HasValidResumeToken(jobID)
 	if err != nil {
-		return fmt.Errorf("pair %d step %q: check resume token: %w", pairIndex, stepName, err)
+		return fmt.Errorf("job %s step %q: check resume token: %w", jobID, stepName, err)
 	}
 	if !hasToken {
-		return fmt.Errorf("pair %d step %q: %w", pairIndex, stepName, ErrInvalidResumeState)
+		return fmt.Errorf("job %s step %q: %w", jobID, stepName, ErrInvalidResumeState)
 	}
 	return nil
 }
 
-func (r *Runner) executeRunSteps(
+func (r *Runner) executeProcessSteps(
 	ctx context.Context,
 	steps []Step,
 	baseEnv *phase.ExecutionEnv,
@@ -445,7 +471,7 @@ func (r *Runner) executeRunSteps(
 		if step.TelemetryPhase != "" {
 			reporter.SetPhase(step.TelemetryPhase)
 		}
-		stepEnv := newStepExecutionEnv(baseEnv, -1, config.DatabasePair{}, 0, false, step.Retry)
+		stepEnv := newStepExecutionEnv(baseEnv, "", config.DatabasePair{}, 0, false, step.Retry)
 		phaseRes, err := r.registry[step.PhaseID].Run(ctx, stepEnv)
 		if err != nil {
 			if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
@@ -493,147 +519,188 @@ func (c *runCoordinator) isExpectedCancel(err error) (markDraining, expected boo
 	return false, false
 }
 
-func (c *runCoordinator) resolvePairManifest(pairIndex int) (state.PairManifest, error) {
+func (c *runCoordinator) resolveJobManifest(spec jobSpec) (string, state.JobManifest, error) {
 	if c.baseEnv.DryRun {
-		manifest, ok := c.baseEnv.Store.PairManifest(pairIndex)
-		if !ok {
-			manifest = state.PairManifest{
-				ActiveEpoch: 1,
-				Steps:       make(map[string]state.StepRecord),
+		id, manifest, found, err := c.baseEnv.Store.ResolveJob(spec.identity)
+		if err != nil {
+			return "", state.JobManifest{}, fmt.Errorf("resolve job: %w", err)
+		}
+		if found {
+			if err := c.baseEnv.Store.VerifyJobScope(id, spec.scope); err != nil {
+				return id, state.JobManifest{}, fmt.Errorf("job %s: %w", id, err)
 			}
+			if _, err := c.baseEnv.Store.EpochDir(id, manifest.ActiveEpoch); err != nil {
+				return id, state.JobManifest{}, fmt.Errorf("job %s: state store unavailable: %w", id, err)
+			}
+			return id, manifest, nil
 		}
-		if _, err := c.baseEnv.Store.EpochDir(pairIndex, manifest.ActiveEpoch); err != nil {
-			return state.PairManifest{}, fmt.Errorf("pair %d: state store unavailable: %w", pairIndex, err)
+		ephemeralID, err := state.NewUUIDv4()
+		if err != nil {
+			return "", state.JobManifest{}, fmt.Errorf("allocate ephemeral job UUID: %w", err)
 		}
-		return manifest, nil
+		if _, err := c.baseEnv.Store.EpochDir(ephemeralID, 1); err != nil {
+			return ephemeralID, state.JobManifest{}, fmt.Errorf("job %s: state store unavailable: %w", ephemeralID, err)
+		}
+		return ephemeralID, state.JobManifest{
+			Identity:    spec.identity,
+			ActiveEpoch: 1,
+			Steps:       make(map[string]state.StepRecord),
+		}, nil
 	}
-	manifest, err := c.baseEnv.Store.EnsurePairEpoch(pairIndex)
+
+	id, manifest, err := c.baseEnv.Store.EnsureJobEpoch(spec.identity, spec.scope, spec.tuning)
 	if err != nil {
-		return state.PairManifest{}, fmt.Errorf("pair %d: ensure active epoch: %w", pairIndex, err)
+		var driftErr *state.ScopeDriftError
+		if errors.As(err, &driftErr) && driftErr.JobID != "" {
+			return driftErr.JobID, state.JobManifest{}, fmt.Errorf("job %s: ensure active epoch: %w", driftErr.JobID, err)
+		}
+		return "", state.JobManifest{}, fmt.Errorf("ensure active epoch: %w", err)
 	}
-	return manifest, nil
+	return id, manifest, nil
 }
 
-type pairExecution struct {
-	coord        *runCoordinator
-	pairIndex    int
-	pairReporter telemetry.PairReporter
-	manifest     state.PairManifest
-	res          PairResult
+type jobExecution struct {
+	coord       *runCoordinator
+	spec        jobSpec
+	jobID       string
+	jobReporter telemetry.JobReporter
+	manifest    state.JobManifest
+	res         JobResult
 }
 
-func (p *pairExecution) fail(err error) PairResult {
-	p.pairReporter.RecordFailure()
-	p.pairReporter.FinalizeProcessState(telemetry.ProcessStateFailed)
-	p.coord.reporter.RecordFailure()
-	if p.coord.plan.preset.CancelSiblingsOnError {
+func (j *jobExecution) fail(err error) JobResult {
+	j.jobReporter.RecordFailure()
+	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateFailed)
+	j.coord.reporter.RecordFailure()
+	if j.coord.plan.preset.CancelSiblingsOnError {
 		// Store before cancelRun so closing runCtx.Done establishes happens-before
 		// for sibling goroutines inspecting siblingFailed.
-		p.coord.siblingFailed.Store(true)
-		p.coord.cancelRun()
+		j.coord.siblingFailed.Store(true)
+		j.coord.cancelRun()
 	}
-	p.res.Status = ""
-	p.res.Err = err
-	return p.res
+	j.res.Status = ""
+	j.res.Err = err
+	return j.res
 }
 
-func (p *pairExecution) interrupt(markDraining bool) PairResult {
+func (j *jobExecution) interrupt(markDraining bool) JobResult {
 	if markDraining {
-		p.pairReporter.MarkDraining()
-		p.coord.reporter.MarkDraining()
+		j.jobReporter.MarkDraining()
+		j.coord.reporter.MarkDraining()
 	}
-	p.pairReporter.FinalizeProcessState(telemetry.ProcessStateInterrupted)
-	p.res.Status = phase.Interrupted
-	p.res.Err = nil
-	return p.res
+	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateInterrupted)
+	j.res.Status = phase.Interrupted
+	j.res.Err = nil
+	return j.res
 }
 
-func (p *pairExecution) classifyError(wrappedErr error) PairResult {
-	if markDraining, expected := p.coord.isExpectedCancel(wrappedErr); expected {
-		return p.interrupt(markDraining)
+func (j *jobExecution) classifyError(wrappedErr error) JobResult {
+	if markDraining, expected := j.coord.isExpectedCancel(wrappedErr); expected {
+		return j.interrupt(markDraining)
 	}
-	return p.fail(wrappedErr)
+	return j.fail(wrappedErr)
 }
 
-func (p *pairExecution) checkStop() (PairResult, bool) {
-	parentErr := p.coord.parentCtx.Err()
+func (j *jobExecution) checkStop() (JobResult, bool) {
+	parentErr := j.coord.parentCtx.Err()
 	if errors.Is(parentErr, context.DeadlineExceeded) {
-		return p.fail(fmt.Errorf("pair %d: %w", p.pairIndex, parentErr)), true
+		if j.jobID != "" {
+			return j.fail(fmt.Errorf("job %s: %w", j.jobID, parentErr)), true
+		}
+		return j.fail(fmt.Errorf("job: %w", parentErr)), true
 	}
 	if errors.Is(parentErr, context.Canceled) {
-		return p.interrupt(true), true
+		return j.interrupt(true), true
 	}
-	if p.coord.siblingFailed.Load() {
-		return p.interrupt(false), true
+	if j.coord.siblingFailed.Load() {
+		return j.interrupt(false), true
 	}
-	return PairResult{}, false
+	return JobResult{}, false
 }
 
-func (p *pairExecution) recordStep(stepName string, rec state.StepRecord) error {
-	if p.coord.baseEnv.DryRun {
+func (j *jobExecution) recordStep(stepName string, rec state.StepRecord) error {
+	if j.coord.baseEnv.DryRun {
 		return nil
 	}
-	if err := p.coord.baseEnv.Store.RecordStep(p.pairIndex, stepName, rec); err != nil {
-		return fmt.Errorf("pair %d step %q: record step state %q: %w", p.pairIndex, stepName, rec.State, err)
+	if err := j.coord.baseEnv.Store.RecordStep(j.jobID, stepName, rec); err != nil {
+		return fmt.Errorf("job %s step %q: record step state %q: %w", j.jobID, stepName, rec.State, err)
 	}
-	refreshed, ok := p.coord.baseEnv.Store.PairManifest(p.pairIndex)
+	refreshed, ok := j.coord.baseEnv.Store.JobManifest(j.jobID)
 	if !ok {
-		return fmt.Errorf("pair %d step %q: manifest missing after record", p.pairIndex, stepName)
+		return fmt.Errorf("job %s step %q: manifest missing after record", j.jobID, stepName)
 	}
-	p.manifest = refreshed
+	j.manifest = refreshed
 	return nil
 }
 
-func (p *pairExecution) run(pair config.DatabasePair) PairResult {
-	if stopped, ok := p.checkStop(); ok {
+func (j *jobExecution) run() JobResult {
+	// 1. Pre-initialize jobReporter to prevent nil-interface panics before UUID binding.
+	j.jobReporter = telemetry.NoopJobReporter{}
+
+	// 2. Check cancellation / deadline / sibling failure before touching the store.
+	if stopped, ok := j.checkStop(); ok {
 		return stopped
 	}
-	p.pairReporter.MarkRunning()
 
-	resolved, err := p.coord.resolvePairManifest(p.pairIndex)
-	if err != nil {
-		return p.fail(err)
+	// 3. Resolve manifest & UUID (writable EnsureJobEpoch, or dry-run ResolveJob + VerifyJobScope / ephemeral UUID v4).
+	id, resolved, err := j.coord.resolveJobManifest(j.spec)
+
+	// 4. Bind jobID and jobReporter whenever a valid UUID was obtained, even on drift/verification error.
+	if id != "" {
+		j.jobID = id
+		j.res.JobID = id
+		if jr := j.coord.reporter.Job(id); jr != nil {
+			j.jobReporter = jr
+		}
 	}
-	p.manifest = resolved
-	p.res.Epoch = p.manifest.ActiveEpoch
+
+	// 5. Record per-job failure telemetry and return on resolution error.
+	if err != nil {
+		return j.fail(err)
+	}
+
+	// 6. On resolution success, mark job running, latch manifest & epoch, and execute steps.
+	j.jobReporter.MarkRunning()
+	j.manifest = resolved
+	j.res.Epoch = j.manifest.ActiveEpoch
 
 	// Verify completed SkipOnManifestCompleted steps before step 0 so an earlier
 	// capture-token step cannot mint a fresh post-backfill token and silently skip
 	// backfill.
-	for _, step := range p.coord.plan.pairSteps {
+	for _, step := range j.coord.plan.jobSteps {
 		if !step.SkipOnManifestCompleted {
 			continue
 		}
-		if prev, ok := p.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
-			if err := verifyCompletedStepResumeToken(p.coord.baseEnv.Store, p.pairIndex, step.Name); err != nil {
-				return p.fail(err)
+		if prev, ok := j.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
+			if err := verifyCompletedStepResumeToken(j.coord.baseEnv.Store, j.jobID, step.Name); err != nil {
+				return j.fail(err)
 			}
 		}
 	}
 
-	for stepIdx := 0; stepIdx < len(p.coord.plan.pairSteps); {
-		if stopped, ok := p.checkStop(); ok {
+	for stepIdx := 0; stepIdx < len(j.coord.plan.jobSteps); {
+		if stopped, ok := j.checkStop(); ok {
 			return stopped
 		}
 
-		step := p.coord.plan.pairSteps[stepIdx]
-		allowEpochReset := p.coord.plan.preset.AllowEpochReset && !p.coord.baseEnv.DryRun && p.res.EpochResets < p.coord.plan.budget
-		stepEnv := newStepExecutionEnv(p.coord.baseEnv, p.pairIndex, pair, p.manifest.ActiveEpoch, allowEpochReset, step.Retry)
+		step := j.coord.plan.jobSteps[stepIdx]
+		allowEpochReset := j.coord.plan.preset.AllowEpochReset && !j.coord.baseEnv.DryRun && j.res.EpochResets < j.coord.plan.budget
+		stepEnv := newStepExecutionEnv(j.coord.baseEnv, j.jobID, j.spec.pair, j.manifest.ActiveEpoch, allowEpochReset, step.Retry)
 
 		if step.Gate != nil {
-			if err := step.Gate.Check(p.coord.runCtx, stepEnv); err != nil {
-				return p.classifyError(fmt.Errorf("pair %d step %q: %w", p.pairIndex, step.Name, err))
+			if err := step.Gate.Check(j.coord.runCtx, stepEnv); err != nil {
+				return j.classifyError(fmt.Errorf("job %s step %q: %w", j.jobID, step.Name, err))
 			}
-			if errors.Is(p.coord.parentCtx.Err(), context.DeadlineExceeded) {
-				return p.fail(fmt.Errorf("pair %d step %q: %w", p.pairIndex, step.Name, p.coord.parentCtx.Err()))
+			if errors.Is(j.coord.parentCtx.Err(), context.DeadlineExceeded) {
+				return j.fail(fmt.Errorf("job %s step %q: %w", j.jobID, step.Name, j.coord.parentCtx.Err()))
 			}
 			stepIdx++
 			continue
 		}
 
-		skip, done := p.checkAndRecordStepSkip(step)
+		skip, done := j.checkAndRecordStepSkip(step)
 		if done {
-			return p.res
+			return j.res
 		}
 		if skip {
 			stepIdx++
@@ -641,86 +708,94 @@ func (p *pairExecution) run(pair config.DatabasePair) PairResult {
 		}
 
 		if step.TelemetryPhase != "" {
-			p.pairReporter.SetPhase(step.TelemetryPhase)
+			j.jobReporter.SetPhase(step.TelemetryPhase)
 		}
-		if err := p.recordStep(step.Name, state.StepRecord{State: state.StepInProgress}); err != nil {
-			return p.fail(err)
+		if err := j.recordStep(step.Name, state.StepRecord{State: state.StepInProgress}); err != nil {
+			return j.fail(err)
 		}
 
-		phaseRes, err := p.coord.registry[step.PhaseID].Run(p.coord.runCtx, stepEnv)
+		phaseRes, err := j.coord.registry[step.PhaseID].Run(j.coord.runCtx, stepEnv)
 		if err != nil {
-			return p.classifyError(fmt.Errorf("pair %d step %q (%s): %w", p.pairIndex, step.Name, step.PhaseID, err))
+			return j.classifyError(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, err))
 		}
-		if errors.Is(p.coord.parentCtx.Err(), context.DeadlineExceeded) {
-			return p.fail(fmt.Errorf("pair %d step %q (%s): %w", p.pairIndex, step.Name, step.PhaseID, p.coord.parentCtx.Err()))
+		if errors.Is(j.coord.parentCtx.Err(), context.DeadlineExceeded) {
+			return j.fail(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, j.coord.parentCtx.Err()))
 		}
 		if phaseRes.FailedCount < 0 {
-			return p.fail(fmt.Errorf("pair %d step %q (%s): invalid failed count %d: must be >= 0", p.pairIndex, step.Name, step.PhaseID, phaseRes.FailedCount))
+			return j.fail(fmt.Errorf("job %s step %q (%s): invalid failed count %d: must be >= 0", j.jobID, step.Name, step.PhaseID, phaseRes.FailedCount))
 		}
 		switch phaseRes.Status {
 		case "", phase.Completed, phase.Skipped, phase.Interrupted:
 		default:
-			return p.fail(fmt.Errorf("pair %d step %q (%s): invalid phase status %q", p.pairIndex, step.Name, step.PhaseID, phaseRes.Status))
+			return j.fail(fmt.Errorf("job %s step %q (%s): invalid phase status %q", j.jobID, step.Name, step.PhaseID, phaseRes.Status))
 		}
 		if phaseRes.Signal == phase.SignalResetRecoveryEpoch {
-			if !p.advanceRecoveryEpoch(step) {
-				return p.res
+			if !j.advanceRecoveryEpoch(step) {
+				return j.res
 			}
-			stepIdx = p.coord.plan.restartIndex
+			stepIdx = j.coord.plan.restartIndex
 			continue
 		}
 		if phaseRes.Signal != phase.SignalNone {
-			return p.fail(fmt.Errorf("pair %d step %q (%s): unrecognized control signal %q", p.pairIndex, step.Name, step.PhaseID, phaseRes.Signal))
+			return j.fail(fmt.Errorf("job %s step %q (%s): unrecognized control signal %q", j.jobID, step.Name, step.PhaseID, phaseRes.Signal))
 		}
-		if !p.recordStepOutcome(step, phaseRes) {
-			return p.res
+		if !j.recordStepOutcome(step, phaseRes) {
+			return j.res
 		}
 		if step.TelemetryPhase != "" {
-			p.pairReporter.SetPhase("")
+			j.jobReporter.SetPhase("")
 		}
 		stepIdx++
 	}
 
-	p.pairReporter.FinalizeProcessState(telemetry.ProcessStateDone)
-	p.res.Status = phase.Completed
-	return p.res
+	j.jobReporter.FinalizeProcessState(telemetry.ProcessStateDone)
+	j.res.Status = phase.Completed
+	return j.res
 }
 
-// advanceRecoveryEpoch validates reset eligibility, rolls the pair manifest forward
-// to a new epoch, and resets pair telemetry. On rejection or interruption it stores
-// the terminal PairResult on p.res and returns false.
-func (p *pairExecution) advanceRecoveryEpoch(step Step) bool {
-	if _, ok := p.checkStop(); ok {
+// advanceRecoveryEpoch validates reset eligibility, rolls the job manifest forward
+// to a new epoch, emits a structured WARN log, and resets job telemetry. On rejection
+// or interruption it stores the terminal JobResult on j.res and returns false.
+func (j *jobExecution) advanceRecoveryEpoch(step Step) bool {
+	if _, ok := j.checkStop(); ok {
 		return false
 	}
-	if !p.coord.plan.preset.AllowEpochReset {
-		p.fail(fmt.Errorf("pair %d step %q (%s): %w", p.pairIndex, step.Name, step.PhaseID, ErrEpochResetNotAllowed))
+	if !j.coord.plan.preset.AllowEpochReset {
+		j.fail(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, ErrEpochResetNotAllowed))
 		return false
 	}
-	if p.coord.baseEnv.DryRun {
-		p.fail(fmt.Errorf("pair %d step %q (%s): %w", p.pairIndex, step.Name, step.PhaseID, ErrEpochResetDryRun))
+	if j.coord.baseEnv.DryRun {
+		j.fail(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, ErrEpochResetDryRun))
 		return false
 	}
-	if p.res.EpochResets >= p.coord.plan.budget {
-		p.fail(fmt.Errorf("pair %d step %q (%s): %w (budget %d)", p.pairIndex, step.Name, step.PhaseID, ErrRecoveryEpochBudgetExhausted, p.coord.plan.budget))
+	if j.res.EpochResets >= j.coord.plan.budget {
+		j.fail(fmt.Errorf("job %s step %q (%s): %w (budget %d)", j.jobID, step.Name, step.PhaseID, ErrRecoveryEpochBudgetExhausted, j.coord.plan.budget))
 		return false
 	}
-	nextManifest, err := p.coord.baseEnv.Store.AdvanceEpoch(p.pairIndex)
+	fromEpoch := j.manifest.ActiveEpoch
+	nextManifest, err := j.coord.baseEnv.Store.AdvanceEpoch(j.jobID, j.spec.scope, j.spec.tuning)
 	if err != nil {
-		p.fail(fmt.Errorf("pair %d step %q (%s): advance recovery epoch: %w", p.pairIndex, step.Name, step.PhaseID, err))
+		j.fail(fmt.Errorf("job %s step %q (%s): advance recovery epoch: %w", j.jobID, step.Name, step.PhaseID, err))
 		return false
 	}
-	p.res.EpochResets++
-	p.manifest = nextManifest
-	p.res.Epoch = p.manifest.ActiveEpoch
-	p.pairReporter.ClearSources()
-	p.pairReporter.SetPhase("")
+	j.coord.baseEnv.Log.WithFields(logrus.Fields{
+		"jobID":           j.jobID,
+		"fromEpoch":       fromEpoch,
+		"toEpoch":         nextManifest.ActiveEpoch,
+		"epochResetCount": nextManifest.EpochResetCount,
+		"step":            step.Name,
+	}).Warn("Advancing job recovery epoch; prior epoch artifacts remain archived")
+	j.res.EpochResets++
+	j.manifest = nextManifest
+	j.res.Epoch = j.manifest.ActiveEpoch
+	j.jobReporter.ClearSources()
+	j.jobReporter.SetPhase("")
 	return true
 }
 
 // recordStepOutcome persists a completed or skipped non-signal PhaseResult. On
-// interruption, empty status, or persistence failure it populates p.res and returns false.
-func (p *pairExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) bool {
+// interruption, empty status, or persistence failure it populates j.res and returns false.
+func (j *jobExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) bool {
 	var stepState state.StepState
 	switch phaseRes.Status {
 	case phase.Completed:
@@ -731,30 +806,30 @@ func (p *pairExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult)
 	case phase.Skipped:
 		stepState = state.StepSkipped
 	case phase.Interrupted:
-		markDraining := !p.coord.siblingFailed.Load() || errors.Is(p.coord.parentCtx.Err(), context.Canceled)
-		p.interrupt(markDraining)
+		markDraining := !j.coord.siblingFailed.Load() || errors.Is(j.coord.parentCtx.Err(), context.Canceled)
+		j.interrupt(markDraining)
 		return false
 	default:
-		p.fail(fmt.Errorf("pair %d step %q (%s): empty phase status without reset signal", p.pairIndex, step.Name, step.PhaseID))
+		j.fail(fmt.Errorf("job %s step %q (%s): empty phase status without reset signal", j.jobID, step.Name, step.PhaseID))
 		return false
 	}
-	if err := p.recordStep(step.Name, state.StepRecord{
+	if err := j.recordStep(step.Name, state.StepRecord{
 		State:       stepState,
 		FailedCount: phaseRes.FailedCount,
 		Reason:      phaseRes.Reason,
 	}); err != nil {
-		p.fail(err)
+		j.fail(err)
 		return false
 	}
 	return true
 }
 
-func (p *pairExecution) recordSkipped(stepName, reason string) (skip, done bool) {
-	if err := p.recordStep(stepName, state.StepRecord{
+func (j *jobExecution) recordSkipped(stepName, reason string) (skip, done bool) {
+	if err := j.recordStep(stepName, state.StepRecord{
 		State:  state.StepSkipped,
 		Reason: reason,
 	}); err != nil {
-		p.fail(err)
+		j.fail(err)
 		return false, true
 	}
 	return true, false
@@ -764,23 +839,23 @@ func (p *pairExecution) recordSkipped(stepName, reason string) (skip, done bool)
 // or recording StepInProgress. SkipIfValidResumeToken and OptionalAutoRetryDLQ persist
 // StepSkipped via recordStep (no-op during dry run), while SkipOnManifestCompleted
 // re-verifies the active resume token and preserves the existing StepRecord verbatim.
-// When done is true, p.res holds the terminal PairResult.
-func (p *pairExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
+// When done is true, j.res holds the terminal JobResult.
+func (j *jobExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
 	if step.SkipIfValidResumeToken {
-		hasToken, err := p.coord.baseEnv.Store.HasValidResumeToken(p.pairIndex)
+		hasToken, err := j.coord.baseEnv.Store.HasValidResumeToken(j.jobID)
 		if err != nil {
-			p.fail(fmt.Errorf("pair %d step %q: check resume token: %w", p.pairIndex, step.Name, err))
+			j.fail(fmt.Errorf("job %s step %q: check resume token: %w", j.jobID, step.Name, err))
 			return false, true
 		}
 		if hasToken {
-			return p.recordSkipped(step.Name, "valid resume token already exists")
+			return j.recordSkipped(step.Name, "valid resume token already exists")
 		}
 	}
 
 	if step.SkipOnManifestCompleted {
-		if prev, ok := p.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
-			if err := verifyCompletedStepResumeToken(p.coord.baseEnv.Store, p.pairIndex, step.Name); err != nil {
-				p.fail(err)
+		if prev, ok := j.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
+			if err := verifyCompletedStepResumeToken(j.coord.baseEnv.Store, j.jobID, step.Name); err != nil {
+				j.fail(err)
 				return false, true
 			}
 			return true, false
@@ -788,31 +863,31 @@ func (p *pairExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
 	}
 
 	if step.OptionalAutoRetryDLQ {
-		if p.coord.baseEnv.DryRun {
+		if j.coord.baseEnv.DryRun {
 			return true, false
 		}
-		if !p.coord.baseEnv.AutoRetryBackfillDLQ {
-			return p.recordSkipped(step.Name, "auto-retry backfill DLQ disabled")
+		if !j.coord.baseEnv.AutoRetryBackfillDLQ {
+			return j.recordSkipped(step.Name, "auto-retry backfill DLQ disabled")
 		}
-		if p.coord.baseEnv.DLQ == nil {
-			p.fail(fmt.Errorf("pair %d step %q: DLQ inspector is nil", p.pairIndex, step.Name))
+		if j.coord.baseEnv.DLQ == nil {
+			j.fail(fmt.Errorf("job %s step %q: DLQ inspector is nil", j.jobID, step.Name))
 			return false, true
 		}
-		count, err := p.coord.baseEnv.DLQ.CountUnresolved(p.coord.runCtx, p.pairIndex, state.DLQPhaseBackfill)
+		count, err := j.coord.baseEnv.DLQ.CountUnresolved(j.coord.runCtx, j.jobID, state.DLQPhaseBackfill)
 		if err != nil {
-			p.classifyError(fmt.Errorf("pair %d step %q: count unresolved backfill DLQ records: %w", p.pairIndex, step.Name, err))
+			j.classifyError(fmt.Errorf("job %s step %q: count unresolved backfill DLQ records: %w", j.jobID, step.Name, err))
 			return false, true
 		}
-		if errors.Is(p.coord.parentCtx.Err(), context.DeadlineExceeded) {
-			p.fail(fmt.Errorf("pair %d step %q: %w", p.pairIndex, step.Name, p.coord.parentCtx.Err()))
+		if errors.Is(j.coord.parentCtx.Err(), context.DeadlineExceeded) {
+			j.fail(fmt.Errorf("job %s step %q: %w", j.jobID, step.Name, j.coord.parentCtx.Err()))
 			return false, true
 		}
 		if count < 0 {
-			p.fail(fmt.Errorf("pair %d step %q: invalid unresolved backfill DLQ count %d: must be >= 0", p.pairIndex, step.Name, count))
+			j.fail(fmt.Errorf("job %s step %q: invalid unresolved backfill DLQ count %d: must be >= 0", j.jobID, step.Name, count))
 			return false, true
 		}
 		if count == 0 {
-			return p.recordSkipped(step.Name, "no unresolved backfill DLQ records")
+			return j.recordSkipped(step.Name, "no unresolved backfill DLQ records")
 		}
 	}
 

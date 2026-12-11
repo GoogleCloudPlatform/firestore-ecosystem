@@ -16,6 +16,7 @@ package pipeline_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/phase"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/pipeline"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 )
 
 type stubPhase struct {
@@ -72,38 +74,38 @@ func staticPhase(name string, res phase.PhaseResult, err error) phase.Phase {
 }
 
 type dlqCall struct {
-	pairIndex int
-	dlqPhase  string
+	jobID    string
+	dlqPhase string
 }
 
 type fakeDLQInspector struct {
 	count int64
 	err   error
-	fn    func(context.Context, int, string) (int64, error)
+	fn    func(context.Context, string, string) (int64, error)
 
-	mu        sync.Mutex
-	calls     int
-	ctx       context.Context
-	pairIndex int
-	dlqPhase  string
-	recorded  []dlqCall
+	mu       sync.Mutex
+	calls    int
+	ctx      context.Context
+	jobID    string
+	dlqPhase string
+	recorded []dlqCall
 }
 
 var _ phase.DLQInspector = (*fakeDLQInspector)(nil)
 
-func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, pairIndex int, dlqPhase string) (int64, error) {
+func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, jobID string, dlqPhase string) (int64, error) {
 	f.mu.Lock()
 	f.calls++
 	f.ctx = ctx
-	f.pairIndex = pairIndex
+	f.jobID = jobID
 	f.dlqPhase = dlqPhase
-	f.recorded = append(f.recorded, dlqCall{pairIndex: pairIndex, dlqPhase: dlqPhase})
+	f.recorded = append(f.recorded, dlqCall{jobID: jobID, dlqPhase: dlqPhase})
 	fn := f.fn
 	count := f.count
 	err := f.err
 	f.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, pairIndex, dlqPhase)
+		return fn(ctx, jobID, dlqPhase)
 	}
 	return count, err
 }
@@ -112,6 +114,10 @@ func (f *fakeDLQInspector) recordedCalls() []dlqCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.recorded)
+}
+
+func testJobUUID(n int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012x", uint64(n)+1)
 }
 
 func stubRegistry(ids ...phase.ID) pipeline.PhaseRegistry {
@@ -126,4 +132,21 @@ func newStubRunner(overrides pipeline.PhaseRegistry) *pipeline.Runner {
 	reg := stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC)
 	maps.Copy(reg, overrides)
 	return pipeline.NewRunner(reg)
+}
+
+func makeTestConfig(jobCount int) *config.Config {
+	pairs := make([]config.DatabasePair, jobCount)
+	for i := range jobCount {
+		pairs[i] = config.DatabasePair{
+			Source: config.SourceConfig{
+				ConnectionString: fmt.Sprintf("mongodb://src-%d.example.com:27017", i),
+				Database:         fmt.Sprintf("src_db_%d", i),
+			},
+			Target: config.TargetConfig{
+				ConnectionString: fmt.Sprintf("mongodb://dst-%d.example.com:27017", i),
+				Database:         fmt.Sprintf("dst_db_%d", i),
+			},
+		}
+	}
+	return &config.Config{DatabasePairs: pairs}
 }

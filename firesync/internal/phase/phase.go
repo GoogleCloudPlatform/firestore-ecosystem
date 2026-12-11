@@ -13,12 +13,13 @@
 // limitations under the License.
 
 // Package phase defines the shared execution contract, identifiers, signals,
-// and per-pair execution environment for FireSync migration phases.
+// and per-job execution environment for FireSync migration phases.
 package phase
 
 import (
 	"context"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
@@ -82,10 +83,10 @@ type Phase interface {
 	Run(ctx context.Context, env *ExecutionEnv) (PhaseResult, error)
 }
 
-// DLQInspector queries unresolved dead-letter queue entries for a database pair.
+// DLQInspector queries unresolved dead-letter queue entries for a database job.
 // CountUnresolved expects dlqPhase to be state.DLQPhaseBackfill or state.DLQPhaseCDC.
 type DLQInspector interface {
-	CountUnresolved(ctx context.Context, pairIndex int, dlqPhase string) (int64, error)
+	CountUnresolved(ctx context.Context, jobID string, dlqPhase string) (int64, error)
 }
 
 // RetryOptions scopes a retry-dlq phase run by DLQ phase and error category.
@@ -94,26 +95,28 @@ type RetryOptions struct {
 	ErrorCategory string // DLQErrorCategory* constant; empty means all.
 }
 
-// ExecutionEnv carries run-scoped collaborators and pair-scoped execution context for a Phase.
+// ExecutionEnv carries process-scoped collaborators and job-scoped execution context for a Phase.
 // ShutdownTimeout <= 0 selects the pipeline runner's default shutdown timeout.
 //
-// A base ExecutionEnv shared across concurrent ForPair calls must be treated as read-only.
+// A base ExecutionEnv shared across concurrent ForJob calls must be treated as read-only.
 // Shared collaborators (Config, Store, DLQ, Telemetry, Log) are copied by reference and must
-// remain read-only or concurrency-safe; Pair is shallow-copied, so any nested slices on Pair
+// remain read-only or concurrency-safe; Job is shallow-copied, so any nested slices on Job
 // (such as Target.Collections and Target.Indexes) remain shared read-only across clones.
 type ExecutionEnv struct {
-	// PairIndex is the 0-based index of the active database pair (negative for run-scoped steps).
-	PairIndex int
+	// JobID is the canonical UUID of the active database job ("" for process-scoped steps).
+	JobID string
 
-	Pair config.DatabasePair
+	// Job holds the database mapping configuration for the active job (shallow-copied;
+	// nested slices remain shared read-only).
+	Job config.DatabasePair
 
-	// Epoch is the pair's 1-based (>= 1) logical baseline counter (not a timestamp),
-	// matching state.PairManifest.ActiveEpoch (0 for run-scoped steps). It stays unchanged
+	// Epoch is the job's 1-based (>= 1) logical baseline counter (not a timestamp),
+	// matching state.JobManifest.ActiveEpoch (0 for process-scoped steps). It stays unchanged
 	// across normal restarts and resumes and advances only on a recovery epoch reset.
 	Epoch int
 
 	// AllowEpochReset reports whether the phase may emit SignalResetRecoveryEpoch for this
-	// pair under the active mode, dry-run setting, and remaining per-run reset budget.
+	// job under the active mode, dry-run setting, and remaining per-process reset budget.
 	AllowEpochReset bool
 
 	Mode                 config.Mode
@@ -132,7 +135,7 @@ type ExecutionEnv struct {
 
 // Reporter returns e.Telemetry if non-nil, or telemetry.NoopReporter{} when e or e.Telemetry
 // is nil. Uses a standard interface nil check, so a typed-nil concrete reporter such as
-// (*telemetry.RunTracker)(nil) is returned as-is and relies on its nil-receiver contract.
+// (*telemetry.ProcessTracker)(nil) is returned as-is and relies on its nil-receiver contract.
 func (e *ExecutionEnv) Reporter() telemetry.Reporter {
 	if e == nil || e.Telemetry == nil {
 		return telemetry.NoopReporter{}
@@ -140,18 +143,18 @@ func (e *ExecutionEnv) Reporter() telemetry.Reporter {
 	return e.Telemetry
 }
 
-// PairReporter returns the pair-scoped telemetry reporter for e.PairIndex by
-// delegating to e.Reporter().Pair(e.PairIndex). Returns telemetry.NoopPairReporter{}
-// when e is nil, e.PairIndex < 0 (such as run-scoped steps), e.Telemetry is nil,
-// or the underlying Reporter returns nil.
-func (e *ExecutionEnv) PairReporter() telemetry.PairReporter {
-	if e == nil || e.PairIndex < 0 {
-		return telemetry.NoopPairReporter{}
+// JobReporter returns the job-scoped telemetry reporter for e.JobID by
+// delegating to e.Reporter().Job(e.JobID). Returns telemetry.NoopJobReporter{}
+// when e is nil, strings.TrimSpace(e.JobID) == "" (such as process-scoped steps),
+// e.Telemetry is nil, or the underlying Reporter returns nil.
+func (e *ExecutionEnv) JobReporter() telemetry.JobReporter {
+	if e == nil || strings.TrimSpace(e.JobID) == "" || e.Telemetry == nil {
+		return telemetry.NoopJobReporter{}
 	}
-	if pr := e.Reporter().Pair(e.PairIndex); pr != nil {
-		return pr
+	if jr := e.Reporter().Job(e.JobID); jr != nil {
+		return jr
 	}
-	return telemetry.NoopPairReporter{}
+	return telemetry.NoopJobReporter{}
 }
 
 // Logger returns e.Log when usable, or allocates a fresh discard logger writing to io.Discard
@@ -165,11 +168,11 @@ func (e *ExecutionEnv) Logger() *logger.Logger {
 	return e.Log
 }
 
-// ForPair returns a pair-scoped copy of e with PairIndex, Pair, Epoch, and AllowEpochReset set
-// verbatim (without clamping negative pairIndex or non-positive epoch). When e is nil, it starts
-// from a zero-value ExecutionEnv. Non-nil Retry and CDCStartTimestamp pointers are copied into
-// fresh allocations (nil remains nil); Pair is shallow-copied.
-func (e *ExecutionEnv) ForPair(pairIndex int, pair config.DatabasePair, epoch int, allowEpochReset bool) *ExecutionEnv {
+// ForJob returns a job-scoped copy of e with JobID, Job, Epoch, and AllowEpochReset set
+// verbatim (without trimming or validating jobID, or clamping non-positive epoch). When e is
+// nil, it starts from a zero-value ExecutionEnv. Non-nil Retry and CDCStartTimestamp pointers
+// are copied into fresh allocations (nil remains nil); Job is shallow-copied.
+func (e *ExecutionEnv) ForJob(jobID string, job config.DatabasePair, epoch int, allowEpochReset bool) *ExecutionEnv {
 	var clone ExecutionEnv
 	if e != nil {
 		clone = *e
@@ -182,8 +185,8 @@ func (e *ExecutionEnv) ForPair(pairIndex int, pair config.DatabasePair, epoch in
 			clone.CDCStartTimestamp = &tsCopy
 		}
 	}
-	clone.PairIndex = pairIndex
-	clone.Pair = pair
+	clone.JobID = jobID
+	clone.Job = job
 	clone.Epoch = epoch
 	clone.AllowEpochReset = allowEpochReset
 	return &clone

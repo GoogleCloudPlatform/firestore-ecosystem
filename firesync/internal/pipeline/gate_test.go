@@ -40,19 +40,19 @@ func TestBackfillGate_Check_ZeroCountPasses(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		pairIndex int
-		ctxVal    string
+		name   string
+		jobID  string
+		ctxVal string
 	}{
 		{
-			name:      "pair index zero lower bound",
-			pairIndex: 0,
-			ctxVal:    "trace-pair-0",
+			name:   "first deterministic job UUID",
+			jobID:  testJobUUID(0),
+			ctxVal: "trace-job-0",
 		},
 		{
-			name:      "positive pair index",
-			pairIndex: 2,
-			ctxVal:    "trace-pair-2",
+			name:   "non-zero job UUID",
+			jobID:  testJobUUID(2),
+			ctxVal: "trace-job-2",
 		},
 	}
 
@@ -64,13 +64,13 @@ func TestBackfillGate_Check_ZeroCountPasses(t *testing.T) {
 			ctx := context.WithValue(context.Background(), key, tc.ctxVal)
 			inspector := &fakeDLQInspector{count: 0}
 			env := &phase.ExecutionEnv{
-				PairIndex: tc.pairIndex,
-				DLQ:       inspector,
+				JobID: tc.jobID,
+				DLQ:   inspector,
 			}
 
 			err := (pipeline.BackfillGate{}).Check(ctx, env)
 			if err != nil {
-				t.Fatalf("Check(pairIndex=%d) returned unexpected error: %v", tc.pairIndex, err)
+				t.Fatalf("Check(jobID=%q) returned unexpected error: %v", tc.jobID, err)
 			}
 			if inspector.calls != 1 {
 				t.Fatalf("CountUnresolved calls = %d, want 1", inspector.calls)
@@ -78,8 +78,8 @@ func TestBackfillGate_Check_ZeroCountPasses(t *testing.T) {
 			if inspector.ctx != ctx {
 				t.Fatalf("CountUnresolved ctx = %v, want exact caller ctx %v", inspector.ctx, ctx)
 			}
-			if inspector.pairIndex != tc.pairIndex {
-				t.Fatalf("CountUnresolved pairIndex = %d, want %d", inspector.pairIndex, tc.pairIndex)
+			if inspector.jobID != tc.jobID {
+				t.Fatalf("CountUnresolved jobID = %q, want %q", inspector.jobID, tc.jobID)
 			}
 			if inspector.dlqPhase != state.DLQPhaseBackfill {
 				t.Fatalf("CountUnresolved dlqPhase = %q, want %q", inspector.dlqPhase, state.DLQPhaseBackfill)
@@ -108,14 +108,15 @@ func TestBackfillGate_Check_BlocksWhenUnresolvedRecordsRemain(t *testing.T) {
 		},
 	}
 
+	jobID := testJobUUID(3)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			inspector := &fakeDLQInspector{count: tc.count}
 			env := &phase.ExecutionEnv{
-				PairIndex: 3,
-				DLQ:       inspector,
+				JobID: jobID,
+				DLQ:   inspector,
 			}
 
 			err := (pipeline.BackfillGate{}).Check(context.Background(), env)
@@ -123,7 +124,7 @@ func TestBackfillGate_Check_BlocksWhenUnresolvedRecordsRemain(t *testing.T) {
 				t.Fatalf("Check(count=%d) error = %v, want errors.Is(ErrGateBlocked)", tc.count, err)
 			}
 			msg := err.Error()
-			for _, want := range []string{"backfill-gate", tc.wantCount, "3"} {
+			for _, want := range []string{"backfill-gate", tc.wantCount, jobID} {
 				if !strings.Contains(msg, want) {
 					t.Errorf("Check(count=%d) error = %q, want substring %q", tc.count, msg, want)
 				}
@@ -152,14 +153,15 @@ func TestBackfillGate_Check_RejectsNegativeCountWithoutErrGateBlocked(t *testing
 		},
 	}
 
+	jobID := testJobUUID(1)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			inspector := &fakeDLQInspector{count: tc.count}
 			env := &phase.ExecutionEnv{
-				PairIndex: 1,
-				DLQ:       inspector,
+				JobID: jobID,
+				DLQ:   inspector,
 			}
 
 			err := (pipeline.BackfillGate{}).Check(context.Background(), env)
@@ -182,8 +184,8 @@ func TestBackfillGate_Check_WrapsInspectorErrorWithoutErrGateBlocked(t *testing.
 	errBoom := errors.New("boom")
 	inspector := &fakeDLQInspector{err: errBoom}
 	env := &phase.ExecutionEnv{
-		PairIndex: 2,
-		DLQ:       inspector,
+		JobID: testJobUUID(2),
+		DLQ:   inspector,
 	}
 
 	err := (pipeline.BackfillGate{}).Check(context.Background(), env)
@@ -203,8 +205,8 @@ func TestBackfillGate_Check_ForwardsCanceledContext(t *testing.T) {
 
 	inspector := &fakeDLQInspector{err: ctx.Err()}
 	env := &phase.ExecutionEnv{
-		PairIndex: 0,
-		DLQ:       inspector,
+		JobID: testJobUUID(0),
+		DLQ:   inspector,
 	}
 
 	err := (pipeline.BackfillGate{}).Check(ctx, env)
@@ -231,15 +233,19 @@ func TestBackfillGate_Check_NilEnvFailsWithoutErrGateBlocked(t *testing.T) {
 	}
 }
 
-func TestBackfillGate_Check_NegativePairIndexFailsBeforeCallingInspector(t *testing.T) {
+func TestBackfillGate_Check_InvalidJobIDFailsBeforeCallingInspector(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		pairIndex int
+		name  string
+		jobID string
 	}{
-		{name: "minus one", pairIndex: -1},
-		{name: "minus five", pairIndex: -5},
+		{name: "empty", jobID: ""},
+		{name: "whitespace", jobID: "   "},
+		{name: "nil UUID", jobID: "00000000-0000-0000-0000-000000000000"},
+		{name: "uppercase UUID", jobID: "00000000-0000-4000-8000-00000000000A"},
+		{name: "path traversal", jobID: "../job0"},
+		{name: "non-hex", jobID: "00000000-0000-4000-8000-00000000000g"},
 	}
 
 	for _, tc := range cases {
@@ -248,16 +254,16 @@ func TestBackfillGate_Check_NegativePairIndexFailsBeforeCallingInspector(t *test
 
 			inspector := &fakeDLQInspector{count: 0}
 			env := &phase.ExecutionEnv{
-				PairIndex: tc.pairIndex,
-				DLQ:       inspector,
+				JobID: tc.jobID,
+				DLQ:   inspector,
 			}
 
 			err := (pipeline.BackfillGate{}).Check(context.Background(), env)
 			if err == nil {
-				t.Fatalf("Check(pairIndex=%d) = nil, want non-nil error", tc.pairIndex)
+				t.Fatalf("Check(jobID=%q) = nil, want non-nil error", tc.jobID)
 			}
 			if errors.Is(err, pipeline.ErrGateBlocked) {
-				t.Fatalf("Check(pairIndex=%d) error = %v, must not wrap ErrGateBlocked", tc.pairIndex, err)
+				t.Fatalf("Check(jobID=%q) error = %v, must not wrap ErrGateBlocked", tc.jobID, err)
 			}
 			if inspector.calls != 0 {
 				t.Fatalf("CountUnresolved calls = %d, want 0", inspector.calls)
@@ -269,13 +275,15 @@ func TestBackfillGate_Check_NegativePairIndexFailsBeforeCallingInspector(t *test
 func TestBackfillGate_Check_NilInspectorBehavior(t *testing.T) {
 	t.Parallel()
 
+	jobID := testJobUUID(0)
+
 	t.Run("non-dry-run fails closed", func(t *testing.T) {
 		t.Parallel()
 
 		env := &phase.ExecutionEnv{
-			PairIndex: 0,
-			DryRun:    false,
-			DLQ:       nil,
+			JobID:  jobID,
+			DryRun: false,
+			DLQ:    nil,
 		}
 		err := (pipeline.BackfillGate{}).Check(context.Background(), env)
 		if err == nil {
@@ -284,18 +292,38 @@ func TestBackfillGate_Check_NilInspectorBehavior(t *testing.T) {
 		if errors.Is(err, pipeline.ErrGateBlocked) {
 			t.Fatalf("Check(DryRun=false, DLQ=nil) error = %v, must not wrap ErrGateBlocked", err)
 		}
+		if !strings.Contains(err.Error(), jobID) {
+			t.Fatalf("Check(DryRun=false, DLQ=nil) error = %q, want job ID %q", err.Error(), jobID)
+		}
 	})
 
 	t.Run("dry-run with nil inspector passes", func(t *testing.T) {
 		t.Parallel()
 
 		env := &phase.ExecutionEnv{
-			PairIndex: 0,
-			DryRun:    true,
-			DLQ:       nil,
+			JobID:  jobID,
+			DryRun: true,
+			DLQ:    nil,
 		}
 		if err := (pipeline.BackfillGate{}).Check(context.Background(), env); err != nil {
 			t.Fatalf("Check(DryRun=true, DLQ=nil) = %v, want nil", err)
+		}
+	})
+
+	t.Run("dry-run with nil inspector still rejects invalid job ID", func(t *testing.T) {
+		t.Parallel()
+
+		env := &phase.ExecutionEnv{
+			JobID:  "../invalid",
+			DryRun: true,
+			DLQ:    nil,
+		}
+		err := (pipeline.BackfillGate{}).Check(context.Background(), env)
+		if err == nil {
+			t.Fatal("Check(DryRun=true, DLQ=nil, invalid jobID) = nil, want non-nil error")
+		}
+		if errors.Is(err, pipeline.ErrGateBlocked) {
+			t.Fatalf("Check(DryRun=true, DLQ=nil, invalid jobID) error = %v, must not wrap ErrGateBlocked", err)
 		}
 	})
 }
@@ -303,16 +331,20 @@ func TestBackfillGate_Check_NilInspectorBehavior(t *testing.T) {
 func TestBackfillGate_Check_DryRunWithConfiguredInspectorStillBlocks(t *testing.T) {
 	t.Parallel()
 
+	jobID := testJobUUID(4)
 	inspector := &fakeDLQInspector{count: 3}
 	env := &phase.ExecutionEnv{
-		PairIndex: 4,
-		DryRun:    true,
-		DLQ:       inspector,
+		JobID:  jobID,
+		DryRun: true,
+		DLQ:    inspector,
 	}
 
 	err := (pipeline.BackfillGate{}).Check(context.Background(), env)
 	if inspector.calls != 1 {
 		t.Fatalf("CountUnresolved calls = %d, want 1", inspector.calls)
+	}
+	if inspector.jobID != jobID {
+		t.Fatalf("CountUnresolved jobID = %q, want %q", inspector.jobID, jobID)
 	}
 	if inspector.dlqPhase != state.DLQPhaseBackfill {
 		t.Fatalf("CountUnresolved dlqPhase = %q, want %q", inspector.dlqPhase, state.DLQPhaseBackfill)
@@ -321,7 +353,7 @@ func TestBackfillGate_Check_DryRunWithConfiguredInspectorStillBlocks(t *testing.
 		t.Fatalf("Check(DryRun=true, count=3) error = %v, want errors.Is(ErrGateBlocked)", err)
 	}
 	msg := err.Error()
-	for _, want := range []string{"3", "4"} {
+	for _, want := range []string{"3", jobID} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("Check(DryRun=true, count=3) error = %q, want substring %q", msg, want)
 		}
