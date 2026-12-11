@@ -499,6 +499,10 @@ func ValidateScopeHash(hash string) error {
 	return nil
 }
 
+func isLowerHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
 // ScopeFieldDiff describes a single Bucket 2 field change between two JobScope values.
 type ScopeFieldDiff struct {
 	Field string

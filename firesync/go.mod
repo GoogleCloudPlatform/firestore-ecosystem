@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/google/go-cmp v0.7.0
+	github.com/google/uuid v1.6.0
 	github.com/sirupsen/logrus v1.10.2
 	go.mongodb.org/mongo-driver v1.17.10
 	golang.org/x/sys v0.50.0
