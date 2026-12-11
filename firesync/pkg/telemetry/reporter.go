@@ -63,7 +63,7 @@ func (f JobCounterFunc) CollectJobCounters() JobCounters {
 	return f()
 }
 
-// JobReporter tracks the independent lifecycle process state, active execution
+// JobReporter tracks the independent lifecycle state, active execution
 // phase, and counter sources for a single database job.
 type JobReporter interface {
 	MarkRunning()
@@ -72,12 +72,12 @@ type JobReporter interface {
 	ClearSources()
 	MarkDraining()
 	RecordFailure()
-	FinalizeProcessState(candidate ProcessState) ProcessState
-	ProcessState() ProcessState
+	FinalizeLifecycleState(candidate LifecycleState) LifecycleState
+	LifecycleState() LifecycleState
 	Phase() Phase
 }
 
-// Reporter tracks the process-level lifecycle process state and active process-scoped
+// Reporter tracks the process-level lifecycle state and active process-scoped
 // execution phase, provides per-job reporters, and aggregates raw counters
 // across database jobs for Sampler consumption.
 type Reporter interface {
@@ -86,8 +86,8 @@ type Reporter interface {
 	Job(jobID string) JobReporter
 	MarkDraining()
 	RecordFailure()
-	FinalizeProcessState(candidate ProcessState) ProcessState
-	ProcessState() ProcessState
+	FinalizeLifecycleState(candidate LifecycleState) LifecycleState
+	LifecycleState() LifecycleState
 	Phase() Phase
 	CollectRawCounters() RawCounters
 }
@@ -102,11 +102,11 @@ func (NoopJobReporter) RegisterSource(Phase, JobCounterSource) {}
 func (NoopJobReporter) ClearSources()                          {}
 func (NoopJobReporter) MarkDraining()                          {}
 func (NoopJobReporter) RecordFailure()                         {}
-func (NoopJobReporter) FinalizeProcessState(candidate ProcessState) ProcessState {
-	return resolveTerminalProcessState(false, candidate)
+func (NoopJobReporter) FinalizeLifecycleState(candidate LifecycleState) LifecycleState {
+	return resolveTerminalLifecycleState(false, candidate)
 }
-func (NoopJobReporter) ProcessState() ProcessState { return ProcessStateInitializing }
-func (NoopJobReporter) Phase() Phase               { return "" }
+func (NoopJobReporter) LifecycleState() LifecycleState { return LifecycleStateInitializing }
+func (NoopJobReporter) Phase() Phase                   { return "" }
 
 // NoopReporter is a stateless Reporter implementation that ignores all mutators.
 // Value-receiver methods ensure both NoopReporter{} and &NoopReporter{} satisfy Reporter.
@@ -117,13 +117,13 @@ func (NoopReporter) SetPhase(Phase)         {}
 func (NoopReporter) Job(string) JobReporter { return NoopJobReporter{} }
 func (NoopReporter) MarkDraining()          {}
 func (NoopReporter) RecordFailure()         {}
-func (NoopReporter) FinalizeProcessState(candidate ProcessState) ProcessState {
-	return resolveTerminalProcessState(false, candidate)
+func (NoopReporter) FinalizeLifecycleState(candidate LifecycleState) LifecycleState {
+	return resolveTerminalLifecycleState(false, candidate)
 }
-func (NoopReporter) ProcessState() ProcessState { return ProcessStateInitializing }
-func (NoopReporter) Phase() Phase               { return "" }
+func (NoopReporter) LifecycleState() LifecycleState { return LifecycleStateInitializing }
+func (NoopReporter) Phase() Phase                   { return "" }
 func (NoopReporter) CollectRawCounters() RawCounters {
-	return RawCounters{ProcessState: ProcessStateInitializing}
+	return RawCounters{LifecycleState: LifecycleStateInitializing}
 }
 
 func isLegacyLifecyclePhase(phase Phase) bool {
@@ -135,99 +135,99 @@ func isLegacyLifecyclePhase(phase Phase) bool {
 	}
 }
 
-func resolveTerminalProcessState(hadError bool, candidate ProcessState) ProcessState {
-	if hadError || candidate == ProcessStateFailed {
-		return ProcessStateFailed
+func resolveTerminalLifecycleState(hadError bool, candidate LifecycleState) LifecycleState {
+	if hadError || candidate == LifecycleStateFailed {
+		return LifecycleStateFailed
 	}
-	if candidate == ProcessStateInterrupted {
-		return ProcessStateInterrupted
+	if candidate == LifecycleStateInterrupted {
+		return LifecycleStateInterrupted
 	}
-	return ProcessStateDone
+	return LifecycleStateDone
 }
 
-// lifecycleState tracks lifecycle process state and active execution phase.
-// Its zero value (state == "") canonically represents ProcessStateInitializing
+// lifecycleTracker tracks lifecycle state and active execution phase.
+// Its zero value (state == "") canonically represents LifecycleStateInitializing
 // with no active phase. Newly allocated jobState entries MUST keep zero
-// lifecycleState{} until a lifecycle mutator runs so jobState.isDefault()
+// lifecycleTracker{} until a lifecycle mutator runs so jobState.isDefault()
 // accurately distinguishes source-only dynamic jobs for pruning on ClearSources().
-type lifecycleState struct {
-	state     ProcessState
+type lifecycleTracker struct {
+	state     LifecycleState
 	phase     Phase
 	draining  bool
 	hadError  bool
 	finalized bool
 }
 
-func (s *lifecycleState) markRunning() {
+func (s *lifecycleTracker) markRunning() {
 	if s.finalized {
 		return
 	}
-	s.state = ProcessStateRunning
+	s.state = LifecycleStateRunning
 }
 
-func (s *lifecycleState) setPhase(phase Phase) {
+func (s *lifecycleTracker) setPhase(phase Phase) {
 	if s.finalized {
 		return
 	}
 	s.phase = phase
 	if phase != "" {
-		s.state = ProcessStateRunning
+		s.state = LifecycleStateRunning
 	}
 }
 
-func (s *lifecycleState) markDraining() {
+func (s *lifecycleTracker) markDraining() {
 	if s.finalized {
 		return
 	}
 	s.draining = true
 }
 
-func (s *lifecycleState) recordFailure() {
+func (s *lifecycleTracker) recordFailure() {
 	if s.finalized {
 		return
 	}
 	s.hadError = true
 }
 
-func (s *lifecycleState) finalize(candidate ProcessState) ProcessState {
+func (s *lifecycleTracker) finalize(candidate LifecycleState) LifecycleState {
 	if s.finalized {
-		return s.effectiveProcessState(false)
+		return s.effectiveState(false)
 	}
-	terminal := resolveTerminalProcessState(s.hadError, candidate)
+	terminal := resolveTerminalLifecycleState(s.hadError, candidate)
 	s.state = terminal
-	if terminal == ProcessStateDone {
+	if terminal == LifecycleStateDone {
 		s.phase = ""
 	}
 	s.finalized = true
 	return terminal
 }
 
-func (s lifecycleState) effectiveProcessState(inheritDraining bool) ProcessState {
+func (s lifecycleTracker) effectiveState(inheritDraining bool) LifecycleState {
 	if s.finalized {
 		if s.state == "" {
-			return ProcessStateInitializing
+			return LifecycleStateInitializing
 		}
 		return s.state
 	}
 	if s.hadError {
-		return ProcessStateFailed
+		return LifecycleStateFailed
 	}
 	if s.draining || inheritDraining {
-		return ProcessStateDraining
+		return LifecycleStateDraining
 	}
 	if s.state == "" {
-		return ProcessStateInitializing
+		return LifecycleStateInitializing
 	}
 	return s.state
 }
 
 type jobState struct {
-	lifecycle lifecycleState
+	lifecycle lifecycleTracker
 	sources   map[Phase]JobCounterSource
 }
 
 func (j *jobState) isDefault() bool {
-	return j.lifecycle == (lifecycleState{}) && len(j.sources) == 0
+	return j.lifecycle == (lifecycleTracker{}) && len(j.sources) == 0
 }
 
 type jobSourceEntry struct {
@@ -249,7 +249,7 @@ func (j jobTracker) MarkRunning() {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	j.proc.ensureJobLocked(j.jobID).lifecycle.markRunning()
@@ -261,7 +261,7 @@ func (j jobTracker) SetPhase(phase Phase) {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	if phase == "" {
@@ -281,7 +281,7 @@ func (j jobTracker) RegisterSource(phase Phase, source JobCounterSource) {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	js := j.proc.jobs[j.jobID]
@@ -309,7 +309,7 @@ func (j jobTracker) ClearSources() {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	js := j.proc.jobs[j.jobID]
@@ -326,7 +326,7 @@ func (j jobTracker) MarkDraining() {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	j.proc.ensureJobLocked(j.jobID).lifecycle.markDraining()
@@ -338,43 +338,43 @@ func (j jobTracker) RecordFailure() {
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		return
 	}
 	j.proc.ensureJobLocked(j.jobID).lifecycle.recordFailure()
 }
 
-func (j jobTracker) FinalizeProcessState(candidate ProcessState) ProcessState {
+func (j jobTracker) FinalizeLifecycleState(candidate LifecycleState) LifecycleState {
 	if j.proc == nil || strings.TrimSpace(j.jobID) == "" {
-		return resolveTerminalProcessState(false, candidate)
+		return resolveTerminalLifecycleState(false, candidate)
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
 	js := j.proc.jobs[j.jobID]
-	if j.proc.processState.finalized {
+	if j.proc.lifecycle.finalized {
 		if js == nil {
-			return ProcessStateInitializing
+			return LifecycleStateInitializing
 		}
-		return js.lifecycle.effectiveProcessState(false)
+		return js.lifecycle.effectiveState(false)
 	}
 	if js != nil && js.lifecycle.finalized {
-		return js.lifecycle.effectiveProcessState(false)
+		return js.lifecycle.effectiveState(false)
 	}
 	return j.proc.ensureJobLocked(j.jobID).lifecycle.finalize(candidate)
 }
 
-func (j jobTracker) ProcessState() ProcessState {
+func (j jobTracker) LifecycleState() LifecycleState {
 	if j.proc == nil || strings.TrimSpace(j.jobID) == "" {
-		return ProcessStateInitializing
+		return LifecycleStateInitializing
 	}
 	j.proc.mu.Lock()
 	defer j.proc.mu.Unlock()
 	inheritDraining := j.proc.inheritDrainingLocked()
 	js := j.proc.jobs[j.jobID]
 	if js == nil {
-		return (lifecycleState{}).effectiveProcessState(inheritDraining)
+		return (lifecycleTracker{}).effectiveState(inheritDraining)
 	}
-	return js.lifecycle.effectiveProcessState(inheritDraining)
+	return js.lifecycle.effectiveState(inheritDraining)
 }
 
 func (j jobTracker) Phase() Phase {
@@ -395,7 +395,7 @@ func (j jobTracker) Phase() Phase {
 // Calling methods on a nil *ProcessTracker is safe.
 type ProcessTracker struct {
 	mu            sync.Mutex
-	processState  lifecycleState
+	lifecycle     lifecycleTracker
 	configuredIDs map[string]struct{}
 	jobs          map[string]*jobState
 }
@@ -409,7 +409,7 @@ var (
 )
 
 // NewProcessTracker initializes a ProcessTracker pre-registered with jobIDs in
-// ProcessStateInitializing with no active execution phase.
+// LifecycleStateInitializing with no active execution phase.
 // Blank IDs (strings.TrimSpace(id) == "") are ignored and duplicate IDs are deduplicated.
 func NewProcessTracker(jobIDs ...string) *ProcessTracker {
 	var configured map[string]struct{}
@@ -429,7 +429,7 @@ func NewProcessTracker(jobIDs ...string) *ProcessTracker {
 }
 
 func (t *ProcessTracker) inheritDrainingLocked() bool {
-	return !t.processState.finalized && t.processState.draining
+	return !t.lifecycle.finalized && t.lifecycle.draining
 }
 
 func (t *ProcessTracker) ensureJobLocked(jobID string) *jobState {
@@ -454,7 +454,7 @@ func (t *ProcessTracker) pruneJobLocked(jobID string) {
 	}
 }
 
-// MarkRunning transitions the process lifecycle state to ProcessStateRunning unless
+// MarkRunning transitions the process lifecycle state to LifecycleStateRunning unless
 // the process has already been finalized.
 func (t *ProcessTracker) MarkRunning() {
 	if t == nil {
@@ -462,21 +462,21 @@ func (t *ProcessTracker) MarkRunning() {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.processState.markRunning()
+	t.lifecycle.markRunning()
 }
 
 // SetPhase records the active global (process-scoped) execution phase, such as
 // PhasePreflight (or "" to clear it once job-scoped phases take over).
-// Non-empty valid execution phases also promote ProcessStateInitializing to
-// ProcessStateRunning. Legacy schema_version 1 lifecycle Phase constants are
-// ignored. Calls after FinalizeProcessState are no-ops.
+// Non-empty valid execution phases also promote LifecycleStateInitializing to
+// LifecycleStateRunning. Legacy schema_version 1 lifecycle Phase constants are
+// ignored. Calls after FinalizeLifecycleState are no-ops.
 func (t *ProcessTracker) SetPhase(phase Phase) {
 	if t == nil || isLegacyLifecyclePhase(phase) {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.processState.setPhase(phase)
+	t.lifecycle.setPhase(phase)
 }
 
 // Job returns a JobReporter handle scoped to jobID without mutating state.
@@ -488,51 +488,51 @@ func (t *ProcessTracker) Job(jobID string) JobReporter {
 	return jobTracker{proc: t, jobID: jobID}
 }
 
-// MarkDraining transitions live process state reporting to ProcessStateDraining
+// MarkDraining transitions live process state reporting to LifecycleStateDraining
 // unless a failure was already recorded or the tracker has been finalized.
 // While the process is live and draining, non-finalized, non-failed jobs inherit
-// ProcessStateDraining while preserving their active execution Phase.
+// LifecycleStateDraining while preserving their active execution Phase.
 func (t *ProcessTracker) MarkDraining() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.processState.markDraining()
+	t.lifecycle.markDraining()
 }
 
 // RecordFailure marks the process as failed so live process state reporting returns
-// ProcessStateFailed and FinalizeProcessState preserves ProcessStateFailed precedence.
+// LifecycleStateFailed and FinalizeLifecycleState preserves LifecycleStateFailed precedence.
 func (t *ProcessTracker) RecordFailure() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.processState.recordFailure()
+	t.lifecycle.recordFailure()
 }
 
-// FinalizeProcessState locks and returns the absorbing terminal process state
-// using FAILED > INTERRUPTED > DONE precedence. Finalizing to ProcessStateDone
-// clears the active Phase, whereas ProcessStateFailed and ProcessStateInterrupted
+// FinalizeLifecycleState locks and returns the absorbing terminal lifecycle state
+// using FAILED > INTERRUPTED > DONE precedence. Finalizing to LifecycleStateDone
+// clears the active Phase, whereas LifecycleStateFailed and LifecycleStateInterrupted
 // preserve the last active Phase. Subsequent mutators on the process and jobs are no-ops.
-func (t *ProcessTracker) FinalizeProcessState(candidate ProcessState) ProcessState {
+func (t *ProcessTracker) FinalizeLifecycleState(candidate LifecycleState) LifecycleState {
 	if t == nil {
-		return resolveTerminalProcessState(false, candidate)
+		return resolveTerminalLifecycleState(false, candidate)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.processState.finalize(candidate)
+	return t.lifecycle.finalize(candidate)
 }
 
-// ProcessState returns the effective lifecycle process state of the process.
-func (t *ProcessTracker) ProcessState() ProcessState {
+// LifecycleState returns the effective lifecycle state of the process.
+func (t *ProcessTracker) LifecycleState() LifecycleState {
 	if t == nil {
-		return ProcessStateInitializing
+		return LifecycleStateInitializing
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.processState.effectiveProcessState(false)
+	return t.lifecycle.effectiveState(false)
 }
 
 // Phase returns the active global (process-scoped) execution phase, or "" when none
@@ -543,7 +543,7 @@ func (t *ProcessTracker) Phase() Phase {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.processState.phase
+	return t.lifecycle.phase
 }
 
 // CollectRawCounters snapshots process and per-job state and registered sources under
@@ -551,12 +551,12 @@ func (t *ProcessTracker) Phase() Phase {
 // order and populates per-job and aggregated process-level counters.
 func (t *ProcessTracker) CollectRawCounters() RawCounters {
 	if t == nil {
-		return RawCounters{ProcessState: ProcessStateInitializing}
+		return RawCounters{LifecycleState: LifecycleStateInitializing}
 	}
 
 	t.mu.Lock()
-	procProcessState := t.processState.effectiveProcessState(false)
-	procPhase := t.processState.phase
+	procLifecycleState := t.lifecycle.effectiveState(false)
+	procPhase := t.lifecycle.phase
 	inheritDraining := t.inheritDrainingLocked()
 
 	jobCap := max(len(t.configuredIDs), len(t.jobs))
@@ -565,23 +565,23 @@ func (t *ProcessTracker) CollectRawCounters() RawCounters {
 		jobs = make([]JobRawCounters, 0, jobCap)
 	}
 	for id := range t.configuredIDs {
-		var ls lifecycleState
+		var ls lifecycleTracker
 		if js := t.jobs[id]; js != nil {
 			ls = js.lifecycle
 		}
 		jobs = append(jobs, JobRawCounters{
-			JobID:        id,
-			ProcessState: ls.effectiveProcessState(inheritDraining),
-			Phase:        ls.phase,
+			JobID:          id,
+			LifecycleState: ls.effectiveState(inheritDraining),
+			Phase:          ls.phase,
 		})
 	}
 	var entries []jobSourceEntry
 	for id, js := range t.jobs {
 		if _, configured := t.configuredIDs[id]; !configured {
 			jobs = append(jobs, JobRawCounters{
-				JobID:        id,
-				ProcessState: js.lifecycle.effectiveProcessState(inheritDraining),
-				Phase:        js.lifecycle.phase,
+				JobID:          id,
+				LifecycleState: js.lifecycle.effectiveState(inheritDraining),
+				Phase:          js.lifecycle.phase,
 			})
 		}
 		for phase, source := range js.sources {
@@ -621,16 +621,16 @@ func (t *ProcessTracker) CollectRawCounters() RawCounters {
 	}
 
 	return RawCounters{
-		ProcessState:  procProcessState,
-		Phase:         procPhase,
-		DatabasePairs: len(jobs),
-		DLQCount:      total.DLQCount,
-		DLQByCategory: total.DLQByCategory,
-		Backfill:      total.Backfill,
-		CDC:           total.CDC,
-		DLQRetry:      total.DLQRetry,
-		Lag:           total.Lag,
-		Jobs:          jobs,
+		LifecycleState: procLifecycleState,
+		Phase:          procPhase,
+		DatabasePairs:  len(jobs),
+		DLQCount:       total.DLQCount,
+		DLQByCategory:  total.DLQByCategory,
+		Backfill:       total.Backfill,
+		CDC:            total.CDC,
+		DLQRetry:       total.DLQRetry,
+		Lag:            total.Lag,
+		Jobs:           jobs,
 	}
 }
 
