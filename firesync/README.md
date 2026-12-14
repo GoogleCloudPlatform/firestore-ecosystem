@@ -20,7 +20,7 @@ For a production migration, follow the **[User Guide](docs/USER_GUIDE.md)**.
 1. Download, verify, and extract the pinned source release archive (check the [Releases](https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases) page for newer `firesync/*` versions):
 
    ```bash
-   FIRESYNC_VERSION="2026.12.10.00"
+   FIRESYNC_VERSION="v0.1.0"
    curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-src.tar.gz"
    curl -fsSLO "https://github.com/GoogleCloudPlatform/firestore-ecosystem/releases/download/firesync%2F${FIRESYNC_VERSION}/firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt"
    sha256sum --ignore-missing -c "firesync-${FIRESYNC_VERSION}-SHA256SUMS.txt" && \
