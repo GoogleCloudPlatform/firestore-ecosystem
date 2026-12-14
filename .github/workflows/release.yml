@@ -17,7 +17,7 @@ name: Source Release
 on:
   push:
     tags:
-      - '*/[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]'
+      - '*/v[0-9]*.[0-9]*.[0-9]*'
 
 permissions: {}
 
@@ -49,17 +49,27 @@ jobs:
       - name: Validate tag and package source archives
         id: package
         env:
+          LC_ALL: C
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
-          if ! [[ "$TAG_NAME" =~ ^[a-z0-9][a-z0-9-]*/[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; then
-            echo "Invalid release tag format: $TAG_NAME (expected <tool-name>/YYYY.MM.DD.VV)" >&2
+          SEMVER_CORE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          SEMVER_PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          SEMVER_TAG_REGEX="^[a-z0-9][a-z0-9-]*/v${SEMVER_CORE}(-${SEMVER_PRERELEASE_ID}(\.${SEMVER_PRERELEASE_ID})*)?$"
+
+          if ! [[ "$TAG_NAME" =~ $SEMVER_TAG_REGEX ]]; then
+            echo "Invalid release tag format: $TAG_NAME (expected <tool-name>/vMAJOR.MINOR.PATCH or <tool-name>/vMAJOR.MINOR.PATCH-<prerelease>)" >&2
             exit 1
           fi
 
           TOOL="${TAG_NAME%%/*}"
           VERSION="${TAG_NAME#*/}"
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
 
           if [ "$TOOL" = "test-infra" ] || [ "$TOOL" = ".github" ] || [ ! -d "$TOOL" ]; then
             echo "Tag tool directory '$TOOL' is not a valid releasable tool." >&2
@@ -94,6 +104,7 @@ jobs:
           echo "stage_dir=$STAGE_DIR" >> "$GITHUB_OUTPUT"
           echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
           echo "archive_prefix=$ARCHIVE_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Scan packaged source artifacts
         env:
@@ -130,10 +141,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
           DIST_DIR: ${{ steps.package.outputs.dist_dir }}
+          IS_PRERELEASE: ${{ steps.package.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          gh release create "$TAG_NAME" \
-            "$DIST_DIR"/* \
-            --title "$TAG_NAME" \
-            --notes "Source-only distribution for \`$TAG_NAME\`. Build from source following the tool README; no precompiled binaries are included." \
+          release_args=(
+            "$TAG_NAME"
+            "$DIST_DIR"/*
+            --title "$TAG_NAME"
+            --notes "Source-only distribution for \`$TAG_NAME\`. Build from source following the tool README; no precompiled binaries are included."
             --generate-notes
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            release_args+=(--prerelease)
+          elif [ "$IS_PRERELEASE" != "false" ]; then
+            echo "Unexpected is_prerelease value: '$IS_PRERELEASE'" >&2
+            exit 1
+          fi
+          gh release create "${release_args[@]}"
