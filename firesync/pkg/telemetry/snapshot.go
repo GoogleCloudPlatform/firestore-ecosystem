@@ -19,18 +19,38 @@ import "time"
 // SchemaVersion is the version of the JSON telemetry Snapshot schema.
 const SchemaVersion = 1
 
-// Phase represents the lifecycle phase of a FireSync migration run.
+// LifecycleState represents the process or job lifecycle state of a FireSync migration.
+type LifecycleState string
+
+const (
+	LifecycleStateInitializing LifecycleState = "INITIALIZING"
+	LifecycleStateRunning      LifecycleState = "RUNNING"
+	LifecycleStateDraining     LifecycleState = "DRAINING"
+	LifecycleStateDone         LifecycleState = "DONE"
+	LifecycleStateInterrupted  LifecycleState = "INTERRUPTED"
+	LifecycleStateFailed       LifecycleState = "FAILED"
+)
+
+// Phase identifies an active execution phase corresponding to a pipeline phase
+// implementation, or "" when no execution phase is active.
 type Phase string
 
 const (
-	PhaseStarting     Phase = "STARTING"
-	PhaseBackfill     Phase = "BACKFILL"
-	PhaseRetryDLQ     Phase = "RETRY_DLQ"
-	PhaseStreamingCDC Phase = "STREAMING_CDC"
-	PhaseDraining     Phase = "DRAINING"
-	PhaseDone         Phase = "DONE"
-	PhaseInterrupted  Phase = "INTERRUPTED"
-	PhaseFailed       Phase = "FAILED"
+	// Active pipeline execution phases.
+	PhasePreflight          Phase = "PREFLIGHT"
+	PhaseCaptureResumeToken Phase = "CAPTURE_RESUME_TOKEN"
+	PhaseBackfill           Phase = "BACKFILL"
+	PhaseRetryDLQ           Phase = "RETRY_DLQ"
+	PhaseStreamingCDC       Phase = "STREAMING_CDC"
+
+	// TODO: Delete these legacy schema_version 1 lifecycle Phase constants once the
+	// migration from legacy pkg/migration and schema_version 1 status/metrics to
+	// the new pipeline and LifecycleState-based telemetry schema is complete.
+	PhaseStarting    Phase = "STARTING"
+	PhaseDraining    Phase = "DRAINING"
+	PhaseDone        Phase = "DONE"
+	PhaseInterrupted Phase = "INTERRUPTED"
+	PhaseFailed      Phase = "FAILED"
 )
 
 // Snapshotter produces point-in-time telemetry snapshots.
@@ -178,16 +198,71 @@ type DLQRetryCounters struct {
 	RecordsSkipped      int64
 }
 
+// JobRawCounters holds the point-in-time lifecycle state, active execution
+// phase, and aggregated raw counters for a single database job.
+type JobRawCounters struct {
+	// JobID is the unique identifier for the database job within the process.
+	JobID string
+
+	// LifecycleState is the effective lifecycle state for this job. While the process
+	// is live and draining, non-finalized, non-failed jobs inherit LifecycleStateDraining.
+	LifecycleState LifecycleState
+
+	// Phase is the active job-scoped execution phase. It is preserved on
+	// LifecycleStateDraining, LifecycleStateInterrupted, and LifecycleStateFailed for
+	// diagnostics, and is "" when idle or LifecycleStateDone.
+	Phase Phase
+
+	// Counters holds point-in-time raw counters summed across all registered
+	// phase sources for this job (DLQRetry is nil unless a source reports one).
+	Counters JobCounters
+}
+
 // RawCounters is the point-in-time counter input sampled by RateTracker and Sampler.
 type RawCounters struct {
-	Phase         Phase
+	// LifecycleState is the effective process-level lifecycle state
+	// (LifecycleStateInitializing by default, or "" in zero-value structs and
+	// legacy schema_version 1 pkg/migration snapshots).
+	LifecycleState LifecycleState
+
+	// Phase is the active global (process-scoped) execution phase, such as
+	// PhasePreflight. Some execution phases can be global (process-scoped) and are
+	// tracked here; Phase is "" once job-scoped phases (such as
+	// PhaseCaptureResumeToken, PhaseBackfill, PhaseRetryDLQ, and
+	// PhaseStreamingCDC) take over in Jobs[i].Phase, preserved on process-level
+	// LifecycleStateDraining, LifecycleStateInterrupted, and LifecycleStateFailed for
+	// diagnostics, cleared on LifecycleStateDone, and still populated by legacy
+	// schema_version 1 pkg/migration snapshots until retired.
+	Phase Phase
+
+	// DatabasePairs is the total number of database jobs tracked in the process
+	// (populated as len(Jobs) for schema_version 1 compatibility).
 	DatabasePairs int
-	DLQCount      int64
+
+	// DLQCount is the active unresolved DLQ document count summed across all jobs.
+	DLQCount int64
+
+	// DLQByCategory holds active unresolved DLQ document counts summed across
+	// all jobs and grouped by error category.
 	DLQByCategory DLQCategoryCounts
-	Backfill      BackfillCounters
-	CDC           CDCCounters
-	DLQRetry      *DLQRetryCounters
-	Lag           LagAccumulators
+
+	// Backfill holds cumulative backfill counters summed across all jobs.
+	Backfill BackfillCounters
+
+	// CDC holds cumulative change-stream CDC counters summed across all jobs.
+	CDC CDCCounters
+
+	// DLQRetry holds aggregated DLQ retry pass counters across all jobs, or
+	// nil when no job reports a retry pass.
+	DLQRetry *DLQRetryCounters
+
+	// Lag holds cumulative CDC stage latency duration sums aggregated across all jobs.
+	Lag LagAccumulators
+
+	// Jobs holds per-job state and aggregated raw counters sorted by JobID
+	// ascending, or nil when untracked (zero-job ProcessTracker) or produced by
+	// legacy pkg/migration.
+	Jobs []JobRawCounters
 }
 
 // Metadata holds static run-level attributes attached to every Snapshot.
