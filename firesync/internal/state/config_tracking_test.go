@@ -673,3 +673,163 @@ func TestEpochConfigSnapshot_PersistsWithoutCredentialsAndDetectsTamperOnDrift(t
 		t.Fatalf("symlinkDrift.ConfigErr = nil, want non-nil error for symlink")
 	}
 }
+
+func TestScopeDriftError_Error_ActionableMultiLineFormat(t *testing.T) {
+	const (
+		guidanceFooter = "Run 'firesync reset' to archive the current run and start fresh with the new config, or revert the immutable changes above.\n" +
+			"(Mutable runtime tuning such as worker counts requires no reset.)"
+		secretPass  = "s3cr3tDriftPass"
+		secretPass2 = "p@ss:secondSecret"
+		secretToken = "fs-test-oauth-secret-token"
+	)
+
+	cases := []struct {
+		name      string
+		err       *ScopeDriftError
+		want      string
+		sentinels []string
+	}{
+		{
+			name: "multi_diff",
+			err: &ScopeDriftError{
+				JobID:   "00000000-0000-4000-8000-000000000001",
+				Epoch:   1,
+				OldHash: "sha256:old",
+				NewHash: "sha256:new",
+				Diffs: []ScopeFieldDiff{
+					{Field: "upsertMode", Old: "false", New: "true"},
+					{Field: "incrementalStreamPartitions", Old: "1", New: "4"},
+				},
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000001 (epoch 1):\n" +
+				"  - upsertMode: false -> true\n" +
+				"  - incrementalStreamPartitions: 1 -> 4\n" +
+				guidanceFooter,
+		},
+		{
+			name: "missing_or_corrupt_config_sanitized",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000002",
+				Epoch:     2,
+				OldHash:   "sha256:aaa",
+				NewHash:   "sha256:bbb",
+				ConfigErr: errors.New("open mongodb://alice:" + secretPass + "@db.example.com:27017/app: permission denied\nraw-line"),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000002 (epoch 2):\n" +
+				"  - scopeHash: sha256:aaa -> sha256:bbb\n" +
+				"  - epoch config error: open mongodb://alice:*****@db.example.com:27017/app: permission denied raw-line\n" +
+				guidanceFooter,
+			sentinels: []string{secretPass},
+		},
+		{
+			name: "missing_config_without_hashes_omits_scope_hash",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000003",
+				Epoch:     1,
+				ConfigErr: errors.New("epoch config file not found"),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000003 (epoch 1):\n" +
+				"  - epoch config error: epoch config file not found\n" +
+				guidanceFooter,
+		},
+		{
+			name: "diffs_and_config_err",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000004",
+				Epoch:     3,
+				OldHash:   "sha256:old",
+				NewHash:   "sha256:new",
+				Diffs:     []ScopeFieldDiff{{Field: "indexOnly", Old: "false", New: "true"}},
+				ConfigErr: errors.New("epoch config file not found"),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000004 (epoch 3):\n" +
+				"  - indexOnly: false -> true\n" +
+				"  - epoch config error: epoch config file not found\n" +
+				guidanceFooter,
+		},
+		{
+			name: "whitespace_only_config_err_uses_fallback",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000005",
+				Epoch:     1,
+				ConfigErr: errors.New(" \n\t "),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000005 (epoch 1):\n" +
+				"  - epoch config error: unknown error\n" +
+				guidanceFooter,
+		},
+		{
+			name: "multi_uri_compact_json_sanitized",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000006",
+				Epoch:     2,
+				ConfigErr: errors.New(`invalid config: {"source":"mongodb://src:27017/app","target":"mongodb://access_token:` + secretToken + `@uid.firestore.goog:443/prod"}`),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000006 (epoch 2):\n" +
+				`  - epoch config error: invalid config: {"source":"mongodb://src:27017/app","target":"mongodb://access_token:*****@uid.firestore.goog:443/prod"}` + "\n" +
+				guidanceFooter,
+			sentinels: []string{secretToken},
+		},
+		{
+			name: "multi_uri_two_credentialed_no_whitespace",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000007",
+				Epoch:     2,
+				ConfigErr: errors.New(`src="mongodb://alice:` + secretPass + `@h1:27017",dst="mongodb+srv://bob:` + secretPass2 + `@h2.example.net/db"`),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000007 (epoch 2):\n" +
+				`  - epoch config error: src="mongodb://alice:*****@h1:27017",dst="mongodb+srv://bob:*****@h2.example.net/db"` + "\n" +
+				guidanceFooter,
+			sentinels: []string{secretPass, secretPass2},
+		},
+		{
+			name: "three_uris_in_single_token_sanitized",
+			err: &ScopeDriftError{
+				JobID:     "00000000-0000-4000-8000-000000000008",
+				Epoch:     2,
+				ConfigErr: errors.New("file:///tmp/cfg.json:mongodb://alice:" + secretPass + "@h1:27017/db,mongodb://bob:" + secretPass2 + "@h2:27017/db"),
+			},
+			want: "immutable config change detected for job 00000000-0000-4000-8000-000000000008 (epoch 2):\n" +
+				"  - epoch config error: file:///tmp/cfg.json:mongodb://alice:*****@h1:27017/db,mongodb://bob:*****@h2:27017/db\n" +
+				guidanceFooter,
+			sentinels: []string{secretPass, secretPass2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.err.Error()
+			if strings.HasPrefix(got, "Error: ") {
+				t.Errorf("Error() has unexpected leading \"Error: \" prefix: %q", got)
+			}
+			if got != tc.want {
+				t.Errorf("Error() mismatch\ngot:\n%s\nwant:\n%s", got, tc.want)
+			}
+			assertNoSentinels(t, tc.err, tc.sentinels...)
+		})
+	}
+
+	t.Run("nil_receiver", func(t *testing.T) {
+		var nilErr *ScopeDriftError
+		if got := nilErr.Error(); got != ErrScopeDrift.Error() {
+			t.Errorf("(*ScopeDriftError)(nil).Error() = %q, want %q", got, ErrScopeDrift.Error())
+		}
+	})
+
+	t.Run("errors_is_and_as", func(t *testing.T) {
+		var err error = &ScopeDriftError{
+			JobID: "00000000-0000-4000-8000-000000000004",
+			Epoch: 1,
+		}
+		if !errors.Is(err, ErrScopeDrift) {
+			t.Errorf("errors.Is(err, ErrScopeDrift) = false, want true")
+		}
+		var target *ScopeDriftError
+		if !errors.As(err, &target) {
+			t.Fatalf("errors.As(err, &target) = false, want true")
+		}
+		if target.JobID != "00000000-0000-4000-8000-000000000004" {
+			t.Errorf("target.JobID = %q, want %q", target.JobID, "00000000-0000-4000-8000-000000000004")
+		}
+	})
+}

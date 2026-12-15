@@ -496,7 +496,8 @@ type EpochConfigSnapshot struct {
 }
 
 // ScopeDriftError describes a Bucket 2 scope mismatch between the persisted manifest
-// and the current run configuration. It wraps ErrScopeDrift.
+// and the current run configuration. When config-snapshot.json is missing, unreadable,
+// or invalid, ConfigErr holds the snapshot error and Diffs is nil. It wraps ErrScopeDrift.
 type ScopeDriftError struct {
 	JobID     string
 	Epoch     int
@@ -506,27 +507,74 @@ type ScopeDriftError struct {
 	ConfigErr error
 }
 
-// Error returns a human-readable summary of the scope drift without exposing credentials.
+// Error returns an actionable multi-line summary of the immutable config drift
+// and 'firesync reset' guidance without a leading "Error: " prefix.
+// When ConfigErr is set, its message is normalized to a single line by collapsing
+// whitespace into single spaces and redacting credentials in any "://" URIs.
+// Calling Error on a nil *ScopeDriftError returns ErrScopeDrift.Error().
 func (e *ScopeDriftError) Error() string {
 	if e == nil {
 		return ErrScopeDrift.Error()
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s for job %s (epoch %d): stored=%s current=%s",
-		ErrScopeDrift.Error(), e.JobID, e.Epoch, e.OldHash, e.NewHash)
-	if len(e.Diffs) > 0 {
-		b.WriteString("; diffs: ")
-		for i, d := range e.Diffs {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%s: %s -> %s", d.Field, d.Old, d.New)
-		}
+	fmt.Fprintf(&b, "immutable config change detected for job %s (epoch %d):", e.JobID, e.Epoch)
+	for _, d := range e.Diffs {
+		fmt.Fprintf(&b, "\n  - %s: %s -> %s", d.Field, d.Old, d.New)
+	}
+	if len(e.Diffs) == 0 && (e.OldHash != "" || e.NewHash != "") {
+		fmt.Fprintf(&b, "\n  - scopeHash: %s -> %s", e.OldHash, e.NewHash)
 	}
 	if e.ConfigErr != nil {
-		fmt.Fprintf(&b, "; epoch config error: %v", e.ConfigErr)
+		fmt.Fprintf(&b, "\n  - epoch config error: %s", sanitizeConfigErr(e.ConfigErr))
 	}
+	b.WriteString("\nRun 'firesync reset' to archive the current run and start fresh with the new config, or revert the immutable changes above.")
+	b.WriteString("\n(Mutable runtime tuning such as worker counts requires no reset.)")
 	return b.String()
+}
+
+// sanitizeConfigErr collapses whitespace runs into single spaces and redacts
+// credentials in every "://" URI within err, returning "unknown error" if err
+// has no non-whitespace text.
+func sanitizeConfigErr(err error) string {
+	fields := strings.Fields(err.Error())
+	if len(fields) == 0 {
+		return "unknown error"
+	}
+	for i, field := range fields {
+		fields[i] = sanitizeURIToken(field)
+	}
+	return strings.Join(fields, " ")
+}
+
+// sanitizeURIToken redacts credentials in every "://" URI within a single
+// whitespace-delimited token. Because mongouri.Sanitize only inspects the
+// first "://" in its input, multi-URI tokens are partitioned at each subsequent
+// "://" boundary so every URI is sanitized without splitting inside passwords.
+func sanitizeURIToken(token string) string {
+	const sep = "://"
+	first := strings.Index(token, sep)
+	if first == -1 {
+		return token
+	}
+	nextRel := strings.Index(token[first+len(sep):], sep)
+	if nextRel == -1 {
+		return mongouri.Sanitize(token)
+	}
+
+	var b strings.Builder
+	b.Grow(len(token))
+	splitAt := first + len(sep) + nextRel
+	b.WriteString(mongouri.Sanitize(token[:splitAt]))
+	for rest := token[splitAt:]; ; {
+		rel := strings.Index(rest[len(sep):], sep)
+		if rel == -1 {
+			b.WriteString(mongouri.Sanitize(rest))
+			return b.String()
+		}
+		cut := len(sep) + rel
+		b.WriteString(mongouri.Sanitize(rest[:cut]))
+		rest = rest[cut:]
+	}
 }
 
 // Unwrap returns ErrScopeDrift for errors.Is matching.
