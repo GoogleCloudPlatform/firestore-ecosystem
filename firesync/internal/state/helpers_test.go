@@ -15,12 +15,15 @@
 package state
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func requirePOSIXPerms(t *testing.T) {
@@ -106,6 +109,82 @@ func mustAcquireDirLock(t *testing.T, stateDir string) *DirLock {
 	return lock
 }
 
+func createTestSymlink(t *testing.T, target, linkPath string) {
+	t.Helper()
+	if err := os.Symlink(target, linkPath); err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
+			t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q) error = %v", target, linkPath, err)
+	}
+}
+
+func openTestStore(t *testing.T, stateDir string, opts ...Option) *StateStore {
+	t.Helper()
+	store, err := Open(stateDir, opts...)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v", stateDir, err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil && !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("store.Close() error = %v", err)
+		}
+	})
+	return store
+}
+
+func assertNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Stat(%q) error = %v, want os.ErrNotExist", path, err)
+	}
+}
+
+func epochHierarchyDirs(stateDir, jobID string, epoch int) []string {
+	jobsDir := filepath.Join(stateDir, jobsDirName)
+	jobDir := filepath.Join(jobsDir, jobID)
+	epochsDir := filepath.Join(jobDir, epochsDirName)
+	epochDir := filepath.Join(epochsDir, FormatEpoch(epoch))
+	return []string{stateDir, jobsDir, jobDir, epochsDir, epochDir}
+}
+
+func mustEnsureJobEpoch(t *testing.T, store *StateStore, n int) (string, JobManifest) {
+	t.Helper()
+	jobID, job, err := store.EnsureJobEpoch(testJobIdentity(n), testJobScope(), testJobTuning())
+	if err != nil {
+		t.Fatalf("EnsureJobEpoch(%d) error = %v", n, err)
+	}
+	return jobID, job
+}
+
+func seedJobManifest(t *testing.T, stateDir, jobID string, identity JobIdentity, scope JobScope, mutate func(*JobManifest)) {
+	t.Helper()
+	mustMkdirAll(t, stateDir, DirPerm)
+	scopeHash, err := scope.Hash()
+	if err != nil {
+		t.Fatalf("scope.Hash() error = %v", err)
+	}
+	normID, err := identity.Normalized()
+	if err != nil {
+		t.Fatalf("identity.Normalized() error = %v", err)
+	}
+	job := newJobManifest(normID, scopeHash, 1, 0, time.Time{})
+	if mutate != nil {
+		mutate(&job)
+	}
+	m := Manifest{
+		SchemaVersion: ManifestSchemaVersion,
+		Jobs: map[string]JobManifest{
+			jobID: job,
+		},
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatalf("json.MarshalIndent(manifest) error = %v", err)
+	}
+	mustWriteFile(t, filepath.Join(stateDir, ManifestFileName), append(data, '\n'), FilePerm)
+}
+
 func assertNoSentinels(t *testing.T, err error, sentinels ...string) {
 	t.Helper()
 	if err == nil {
@@ -123,6 +202,18 @@ func testJobUUID(n int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012x", uint64(n)+1)
 }
 
+func testJobIdentity(n int) JobIdentity {
+	return JobIdentity{
+		SourceScheme:      "mongodb",
+		SourceHosts:       []string{fmt.Sprintf("src-%d.example.com:27017", n)},
+		SourceDatabase:    fmt.Sprintf("srcdb_%d", n),
+		ReplicationMethod: DefaultReplicationMethod,
+		TargetScheme:      "mongodb",
+		TargetHosts:       []string{fmt.Sprintf("dst-%d.example.com:27017", n)},
+		TargetDatabase:    fmt.Sprintf("dstdb_%d", n),
+	}
+}
+
 func testJobScope() JobScope {
 	return JobScope{
 		Collections:                 []CollectionScope{},
@@ -130,5 +221,45 @@ func testJobScope() JobScope {
 		ConvertInvalidIds:           true,
 		FullDocumentMode:            DefaultFullDocumentMode,
 		IncrementalStreamPartitions: 1,
+	}
+}
+
+func testJobTuning() JobTuningSnapshot {
+	return JobTuningSnapshot{
+		SaveThreshold:                  100,
+		CheckpointIntervalMinutes:      5,
+		FlushIntervalMs:                500,
+		TargetMinPoolSize:              128,
+		TargetMaxPoolSize:              256,
+		IndexConcurrency:               1,
+		InitialReadBatchSize:           8192,
+		InitialWriteBatchSize:          128,
+		InitialChannelBufferSize:       10,
+		InitialMigrationWorkers:        5,
+		ConcurrentCollections:          4,
+		IncrementalReadBatchSize:       8192,
+		IncrementalWriteBatchSize:      128,
+		IncrementalWorkerCount:         4,
+		StatsIntervalMinutes:           5,
+		IncrementalIncomingQueueSize:   8192,
+		IncrementalProcessingQueueSize: 4096,
+		MaxReadPartitions:              8,
+		MaxBackfillSplits:              128,
+		MinDocsPerPartition:            10000,
+		MinDocsForParallelReads:        50000,
+		SampleSize:                     1000,
+		WorkersPerPartition:            3,
+		IDTypeForPartition:             "auto",
+		BackfillRampUp: BackfillRampUpSnapshot{
+			Strategy:         "static",
+			RampRatePerMin:   10000,
+			UpdateIntervalMs: 1000,
+		},
+		Retry: RetryTuningSnapshot{
+			MaxRetries:   5,
+			BaseDelayMs:  100,
+			MaxDelayMs:   5000,
+			MinBatchSize: 10,
+		},
 	}
 }
