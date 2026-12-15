@@ -18,13 +18,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/phase"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/pipeline"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 )
 
 type stubPhase struct {
@@ -41,10 +45,44 @@ func (s *stubPhase) Run(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseRe
 	return phase.PhaseResult{Status: phase.Completed}, nil
 }
 
+type funcPhase struct {
+	name string
+	run  func(context.Context, *phase.ExecutionEnv) (phase.PhaseResult, error)
+}
+
+var _ phase.Phase = (*funcPhase)(nil)
+
+func (f *funcPhase) Name() string {
+	return f.name
+}
+
+func (f *funcPhase) Run(ctx context.Context, env *phase.ExecutionEnv) (phase.PhaseResult, error) {
+	return f.run(ctx, env)
+}
+
+func newFuncPhase(name string, run func(context.Context, *phase.ExecutionEnv) (phase.PhaseResult, error)) phase.Phase {
+	return &funcPhase{name: name, run: run}
+}
+
+func countingPhase(name string, calls *atomic.Int32) phase.Phase {
+	return newFuncPhase(name, func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+		calls.Add(1)
+		return phase.PhaseResult{Status: phase.Completed}, nil
+	})
+}
+
+func staticPhase(name string, res phase.PhaseResult, err error) phase.Phase {
+	return newFuncPhase(name, func(_ context.Context, _ *phase.ExecutionEnv) (phase.PhaseResult, error) {
+		return res, err
+	})
+}
+
 type fakeDLQInspector struct {
 	count int64
 	err   error
+	fn    func(context.Context, string, string) (int64, error)
 
+	mu       sync.Mutex
 	calls    int
 	ctx      context.Context
 	jobID    string
@@ -54,11 +92,25 @@ type fakeDLQInspector struct {
 var _ phase.DLQInspector = (*fakeDLQInspector)(nil)
 
 func (f *fakeDLQInspector) CountUnresolved(ctx context.Context, jobID string, dlqPhase string) (int64, error) {
+	f.mu.Lock()
 	f.calls++
 	f.ctx = ctx
 	f.jobID = jobID
 	f.dlqPhase = dlqPhase
-	return f.count, f.err
+	fn := f.fn
+	count := f.count
+	err := f.err
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, jobID, dlqPhase)
+	}
+	return count, err
+}
+
+func (f *fakeDLQInspector) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 func testJobUUID(n int) string {
@@ -71,6 +123,29 @@ func stubRegistry(ids ...phase.ID) pipeline.PhaseRegistry {
 		reg[id] = &stubPhase{name: string(id)}
 	}
 	return reg
+}
+
+func newStubRunner(overrides pipeline.PhaseRegistry) *pipeline.Runner {
+	reg := stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC)
+	maps.Copy(reg, overrides)
+	return pipeline.NewRunner(reg)
+}
+
+func makeTestConfig(jobCount int) *config.Config {
+	pairs := make([]config.DatabasePair, jobCount)
+	for i := range jobCount {
+		pairs[i] = config.DatabasePair{
+			Source: config.SourceConfig{
+				ConnectionString: fmt.Sprintf("mongodb://src-%d.example.com:27017", i),
+				Database:         fmt.Sprintf("src_db_%d", i),
+			},
+			Target: config.TargetConfig{
+				ConnectionString: fmt.Sprintf("mongodb://dst-%d.example.com:27017", i),
+				Database:         fmt.Sprintf("dst_db_%d", i),
+			},
+		}
+	}
+	return &config.Config{DatabasePairs: pairs}
 }
 
 func openTestStore(t *testing.T, readOnly bool) (*state.StateStore, string) {
@@ -91,6 +166,34 @@ func openTestStoreAt(t *testing.T, stateDir string, readOnly bool) *state.StateS
 		}
 	})
 	return store
+}
+
+// ensureTestJob registers cfg.DatabasePairs[idx] in store via BuildJobConfig
+// and returns its canonical job UUID.
+func ensureTestJob(t *testing.T, store *state.StateStore, cfg *config.Config, idx int) string {
+	t.Helper()
+	id, scope, tuning, err := pipeline.BuildJobConfig(cfg, cfg.DatabasePairs[idx])
+	if err != nil {
+		t.Fatalf("BuildJobConfig(idx=%d) error = %v", idx, err)
+	}
+	jobID, _, err := store.EnsureJobEpoch(id, scope, tuning)
+	if err != nil {
+		t.Fatalf("EnsureJobEpoch(idx=%d) error = %v", idx, err)
+	}
+	return jobID
+}
+
+// seedResumeTokensForConfig registers every database pair in cfg and commits a
+// valid initial resume token for each job so BackfillGate allows CDC execution.
+func seedResumeTokensForConfig(t *testing.T, store *state.StateStore, cfg *config.Config) []string {
+	t.Helper()
+	jobIDs := make([]string, len(cfg.DatabasePairs))
+	for i := range cfg.DatabasePairs {
+		jobID := ensureTestJob(t, store, cfg, i)
+		seedValidResumeToken(t, store, jobID, fmt.Sprintf("resume-token-%d", i))
+		jobIDs[i] = jobID
+	}
+	return jobIDs
 }
 
 // ensureGateTestJob registers a deterministic job in store directly via
