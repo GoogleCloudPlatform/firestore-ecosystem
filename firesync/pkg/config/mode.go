@@ -37,14 +37,16 @@ const (
 	ModeRetryDLQ Mode = "retry-dlq"
 	// ModeCaptureResumeToken saves the current change stream resume token, then exits.
 	ModeCaptureResumeToken Mode = "capture-resume-token"
+	// ModeVerify verifies migrated data between source MongoDB and target Firestore.
+	ModeVerify Mode = "verify"
 )
 
 // validModes lists every mode that ParseMode accepts.
-var validModes = []Mode{ModeBackfillOnly, ModeBackfillAndCDC, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken}
+var validModes = []Mode{ModeBackfillOnly, ModeBackfillAndCDC, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken, ModeVerify}
 
 // listedModes lists the modes named in the invalid-mode error, in the order they
 // are shown. ModeBackfillAndCDC is valid but deliberately left out.
-var listedModes = []Mode{ModeBackfillOnly, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken}
+var listedModes = []Mode{ModeBackfillOnly, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken, ModeVerify}
 
 // IsValid reports whether m is one of the supported modes.
 func (m Mode) IsValid() bool {

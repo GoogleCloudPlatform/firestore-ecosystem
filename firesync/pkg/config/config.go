@@ -95,6 +95,19 @@ type Config struct {
 
 	// Explicit opt-in required to allow plaintext or weakened-TLS database URIs
 	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
+
+	// Optional verification configuration (-mode=verify)
+	Verify VerifyConfig `json:"verify"`
+}
+
+// VerifyConfig holds settings for FireSync's verification mode (-mode=verify).
+type VerifyConfig struct {
+	RunID                  string `json:"runId,omitempty"`                  // Optional run identifier for ./verify_output/<runId>/ (defaults to UTC timestamp)
+	Workers                int    `json:"workers,omitempty"`                // Number of concurrent goroutines verifying _id slices in parallel on this VM (default 32)
+	BatchSize              int    `json:"batchSize,omitempty"`              // Cursor batch size and $in lookup batch size (default 1000)
+	MaxSplitsPerCollection int    `json:"maxSplitsPerCollection,omitempty"` // Upper bound on _id partition slices planned per collection (default 512)
+	TargetChunkSize        int    `json:"targetChunkSize,omitempty"`        // Target number of documents per _id partition slice; slices = clamp(docs/targetChunkSize, 1, maxSplits) (default 25000)
+	SampleSize             int    `json:"sampleSize,omitempty"`             // Minimum _ids sampled from source via $sample to pick balanced slice boundaries (default 1000)
 }
 
 // TelemetryConfig represents optional HTTP and JSON file telemetry settings.

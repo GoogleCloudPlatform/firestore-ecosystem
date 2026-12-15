@@ -27,6 +27,7 @@ func TestParseMode(t *testing.T) {
 		"cdc-only":             ModeCDCOnly,
 		"retry-dlq":            ModeRetryDLQ,
 		"capture-resume-token": ModeCaptureResumeToken,
+		"verify":               ModeVerify,
 	}
 	// Fails when a mode is added to validModes without a case here.
 	if len(validCases) != len(validModes) {
@@ -65,7 +66,7 @@ func TestParseMode(t *testing.T) {
 			t.Errorf("ParseMode(%q) = %q with an error, want the empty Mode", s, got)
 		}
 		// The error must name the rejected value and every listed mode, but not the hidden one.
-		for _, want := range append([]string{"invalid mode '" + s + "'"}, "'backfill-only'", "'cdc-only'", "'retry-dlq'", "'capture-resume-token'") {
+		for _, want := range append([]string{"invalid mode '" + s + "'"}, "'backfill-only'", "'cdc-only'", "'retry-dlq'", "'capture-resume-token'", "'verify'") {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("ParseMode(%q) error = %q, want it to contain %q", s, err, want)
 			}

@@ -44,6 +44,7 @@ const (
 	flagTelemetryAllowNonLoopback = "telemetry-allow-non-loopback"
 	flagAllowInsecureTransport    = "allow-insecure-transport"
 	flagMetricsFile               = "metrics-file"
+	flagVerifyRunID               = "verify-run-id"
 	flagHelp                      = "help"
 
 	defaultLogLevel = logger.LevelInfo
@@ -73,6 +74,7 @@ type cliOptions struct {
 	TelemetryAllowNonLoopback *bool // nil when -telemetry-allow-non-loopback was omitted
 	AllowInsecureTransport    *bool // nil when -allow-insecure-transport was omitted
 	MetricsFile               string
+	VerifyRunID               string
 }
 
 // parseCLI parses and validates command-line arguments without reading global process state.
@@ -84,8 +86,8 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 
 	configPath := fs.String(flagConfig, config.DefaultConfigPath, "Path to configuration file")
 	modeFlag := fs.String(flagMode, string(config.ModeBackfillOnly),
-		fmt.Sprintf("Operation mode: '%s', '%s', '%s', or '%s'",
-			config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken))
+		fmt.Sprintf("Operation mode: '%s', '%s', '%s', '%s', or '%s'",
+			config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeVerify))
 	logLevelFlag := fs.String(flagLogLevel, defaultLogLevel,
 		fmt.Sprintf("Log level: %s", strings.Join(validLogLevels, ", ")))
 	logFile := fs.String(flagLogFile, "", "Path to log file (logs to both stdout and file when specified)")
@@ -99,6 +101,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	telemetryAllowNonLoopback := fs.Bool(flagTelemetryAllowNonLoopback, false, "Allow -telemetry-addr to bind to non-loopback interfaces")
 	allowInsecureTransport := fs.Bool(flagAllowInsecureTransport, false, "Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)")
 	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots")
+	verifyRunID := fs.String(flagVerifyRunID, "", "Run identifier for verification output directory (-mode=verify)")
 	help := fs.Bool(flagHelp, false, "Display help information")
 
 	if err := fs.Parse(args); err != nil {
@@ -187,6 +190,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 		TelemetryAllowNonLoopback: allowNonLoopbackFlag,
 		AllowInsecureTransport:    allowInsecureTransportFlag,
 		MetricsFile:               *metricsFile,
+		VerifyRunID:               *verifyRunID,
 	}, false, nil
 }
 
@@ -202,8 +206,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
 	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
 	fmt.Fprintf(w, "  -%s string\n", flagMode)
-	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', or '%s' (default %q)\n",
-		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeBackfillOnly)
+	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', '%s', or '%s' (default %q)\n",
+		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeVerify, config.ModeBackfillOnly)
 	fmt.Fprintf(w, "        Modes:\n")
 	fmt.Fprintf(w, "          %s:\n", config.ModeBackfillOnly)
 	fmt.Fprintf(w, "            Perform a one-time copy of existing data. Copies all data and indexes (if\n")
@@ -227,6 +231,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "            resume token at the present moment, save it to disk checkpoint files,\n")
 	fmt.Fprintf(w, "            and exit immediately. Used to establish the CDC starting point before\n")
 	fmt.Fprintf(w, "            starting an external or decoupled backfill.\n")
+	fmt.Fprintf(w, "          %s:\n", config.ModeVerify)
+	fmt.Fprintf(w, "            Verify migrated data between source MongoDB and target Firestore and write\n")
+	fmt.Fprintf(w, "            per-collection and summary verification reports.\n")
 	fmt.Fprintf(w, "  -%s string\n", flagLogLevel)
 	fmt.Fprintf(w, "        Log level: %s (default %q)\n", strings.Join(validLogLevels, ", "), defaultLogLevel)
 	fmt.Fprintf(w, "  -%s string\n", flagLogFile)
@@ -262,6 +269,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "        Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)\n")
 	fmt.Fprintf(w, "  -%s string\n", flagMetricsFile)
 	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots\n")
+	fmt.Fprintf(w, "  -%s string\n", flagVerifyRunID)
+	fmt.Fprintf(w, "        Run identifier for verification output directory (-%s=%s)\n", flagMode, config.ModeVerify)
 	fmt.Fprintf(w, "  -%s\n", flagHelp)
 	fmt.Fprintf(w, "        Display this help information\n")
 	fmt.Fprintf(w, "Examples:\n")

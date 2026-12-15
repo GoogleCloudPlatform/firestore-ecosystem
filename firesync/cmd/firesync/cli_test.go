@@ -176,6 +176,25 @@ func TestParseCLI(t *testing.T) {
 				},
 			},
 			{
+				name: "mode verify defaults",
+				args: []string{"-mode=verify"},
+				wantOpts: cliOptions{
+					ConfigPath: config.DefaultConfigPath,
+					Mode:       config.ModeVerify,
+					LogLevel:   defaultLogLevel,
+				},
+			},
+			{
+				name: "mode verify with run id",
+				args: []string{"-mode=verify", "-verify-run-id=run-42"},
+				wantOpts: cliOptions{
+					ConfigPath:  config.DefaultConfigPath,
+					Mode:        config.ModeVerify,
+					LogLevel:    defaultLogLevel,
+					VerifyRunID: "run-42",
+				},
+			},
+			{
 				name:   "gated backfill-and-cdc enabled",
 				args:   []string{"-mode=backfill-and-cdc"},
 				getenv: envWith(enableBackfillAndCDCEnv, enableBackfillAndCDCValue),
@@ -851,6 +870,7 @@ func TestPrintUsage(t *testing.T) {
 		"-telemetry-allow-non-loopback",
 		"-allow-insecure-transport",
 		"-metrics-file string",
+		"-verify-run-id string",
 		"-help",
 		"backfill-only:",
 		"Collections or database pairs that encounter fatal errors are listed in the log and cause a non-zero exit status (documents routed to the DLQ do not).",
