@@ -20,8 +20,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/firesyncrules"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/bsontype"
@@ -31,11 +31,11 @@ import (
 // maxFieldNameLength is the maximum allowed field name length.
 // Firestore has a 1,500-byte limit on field names. We use 1,000 as a safety threshold.
 // Objects containing field names exceeding this limit are stringified to JSON.
-const maxFieldNameLength = 1000
+const maxFieldNameLength = firesyncrules.MaxNestedFieldNameBytes
 
 // maxCompositeIDDepth is the maximum container nesting depth supported in composite document IDs
 // (counting the outer composite _id document as level 1, plus up to 19 nested map/array levels).
-const maxCompositeIDDepth = 20
+const maxCompositeIDDepth = firesyncrules.MaxCompositeIDDepth
 
 // FieldTransformer handles Firestore compatibility transformations
 type FieldTransformer struct {
@@ -261,47 +261,12 @@ func (t *FieldTransformer) isValidIDType(id interface{}) bool {
 	return isValidIDType(id)
 }
 
-// hasReservedInnerPrefix reports whether the inner portion of a "__<inner>__" name
-// starts with "fs_" or contains ':' at index 1, 2, or 3 (positions 3..5 in "__<inner>__").
-func hasReservedInnerPrefix(inner string) bool {
-	if strings.HasPrefix(inner, "fs_") {
-		return true
-	}
-	for i := 1; i <= 3 && i < len(inner); i++ {
-		if inner[i] == ':' {
-			return true
-		}
-	}
-	return false
-}
-
-func isReservedCompositeStringValue(s string) bool {
-	if len(s) < 5 || !strings.HasPrefix(s, "__") || !strings.HasSuffix(s, "__") || s == "__empty__" {
-		return false
-	}
-	inner := s[2 : len(s)-2]
-	if rest, ok := strings.CutPrefix(inner, "r:"); ok {
-		return hasReservedInnerPrefix(rest)
-	}
-	return true
-}
-
-func isValidCompositeIDKey(k string) bool {
-	if strings.HasPrefix(k, "$") || k == "_id" {
-		return false
-	}
-	if len(k) >= 6 && strings.HasPrefix(k, "__") && strings.HasSuffix(k, "__") {
-		return !hasReservedInnerPrefix(k[2 : len(k)-2])
-	}
-	return true
-}
-
 func isValidCompositeIDDoc(d bson.D, depth int) bool {
 	if depth > maxCompositeIDDepth {
 		return false
 	}
 	for _, elem := range d {
-		if !isValidCompositeIDKey(elem.Key) || !isValidCompositeIDValue(elem.Value, depth) {
+		if !firesyncrules.IsValidCompositeIDKey(elem.Key) || !isValidCompositeIDValue(elem.Value, depth) {
 			return false
 		}
 	}
@@ -313,7 +278,7 @@ func isValidCompositeIDMap[M ~map[string]interface{}](m M, depth int) bool {
 		return false
 	}
 	for k, v := range m {
-		if !isValidCompositeIDKey(k) || !isValidCompositeIDValue(v, depth) {
+		if !firesyncrules.IsValidCompositeIDKey(k) || !isValidCompositeIDValue(v, depth) {
 			return false
 		}
 	}
@@ -341,7 +306,7 @@ func isValidCompositeIDValue(v interface{}, depth int) bool {
 		primitive.Binary, []byte:
 		return true
 	case string:
-		return !isReservedCompositeStringValue(val)
+		return !firesyncrules.IsReservedCompositeStringValue(val)
 	case bson.D:
 		return isValidCompositeIDDoc(val, depth+1)
 	case bson.M:
