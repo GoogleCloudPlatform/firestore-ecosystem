@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongouri"
 )
 
 func TestInspectConnectionTransport(t *testing.T) {
@@ -115,8 +117,8 @@ func TestInspectConnectionTransport(t *testing.T) {
 				if strings.Contains(err.Error(), "s3cr3t") {
 					t.Errorf("error leaked raw password: %v", err)
 				}
-				if !strings.Contains(err.Error(), redactedCredential) {
-					t.Errorf("error = %q, want masked credential %q", err.Error(), redactedCredential)
+				if !strings.Contains(err.Error(), mongouri.RedactedCredential) {
+					t.Errorf("error = %q, want masked credential %q", err.Error(), mongouri.RedactedCredential)
 				}
 				return
 			}
