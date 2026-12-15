@@ -579,8 +579,15 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 			t.Errorf("ScopeDriftError.Diffs mismatch (-want +got):\n%s", diff)
 		}
 		msg := driftErr.Error()
-		if !strings.Contains(msg, "upsertMode: false -> true") || !strings.Contains(msg, "incrementalStreamPartitions: 1 -> 4") {
-			t.Errorf("ScopeDriftError.Error() = %q, want field: old -> new entries", msg)
+		for _, wantSubstr := range []string{
+			"upsertMode: false -> true",
+			"incrementalStreamPartitions: 1 -> 4",
+			"'firesync reset'",
+			"Mutable runtime tuning",
+		} {
+			if !strings.Contains(msg, wantSubstr) {
+				t.Errorf("ScopeDriftError.Error() = %q, want substring %q", msg, wantSubstr)
+			}
 		}
 
 		// Neither manifest.json nor e0001/config-snapshot.json was modified.
@@ -706,6 +713,12 @@ func TestScopeDrift_EnsureJobEpoch(t *testing.T) {
 					}
 					if len(driftErr.Diffs) != 0 {
 						t.Errorf("%s Diffs = %+v, want empty when config is untrusted/unreadable", check.label, driftErr.Diffs)
+					}
+					msg := driftErr.Error()
+					for _, wantSubstr := range []string{"'firesync reset'", "Mutable runtime tuning"} {
+						if !strings.Contains(msg, wantSubstr) {
+							t.Errorf("%s error = %q, want substring %q", check.label, msg, wantSubstr)
+						}
 					}
 					assertNoSentinels(t, err, secretSentinel)
 				}

@@ -130,8 +130,8 @@ type JobManifest struct {
 	// CDC DLQ ledger; resets to 1 on AdvanceEpoch.
 	ActiveCDCDLQGen int `json:"activeCDCDLQGen"`
 
-	// EpochResetCount is the 0-based (>= 0) cumulative lifetime count of AdvanceEpoch
-	// rollovers for this job across all process runs, unlike the runner's per-run retry budget.
+	// EpochResetCount is the 0-based (>= 0) cumulative lifetime count of explicit
+	// firesync reset epoch archival resets (recorded via AdvanceEpoch) for this job.
 	EpochResetCount int `json:"epochResetCount"`
 
 	// Steps holds per-step execution records keyed by step name within ActiveEpoch;
