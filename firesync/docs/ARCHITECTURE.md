@@ -107,6 +107,7 @@ What to know:
 ```text
 firesync/
 ├── cmd/firesync/        # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
+├── internal/state/      # Shared state-directory constants, normalization, and creation helpers
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
 ├── pkg/logger/          # Logging

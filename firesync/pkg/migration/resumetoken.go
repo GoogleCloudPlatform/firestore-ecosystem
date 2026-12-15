@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
 const CurrentPartitioningHashVersion = "v2-flat-2char-fnv"
@@ -134,11 +136,6 @@ func loadResumeToken(filePath string, readOnly bool) (interface{}, error) {
 		if readOnly {
 			return nil, nil
 		}
-		// Create directory if it doesn't exist
-		dir := filepath.Dir(filePath)
-		if err := os.MkdirAll(dir, stateDirPerm); err != nil {
-			return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
-		}
 
 		// Create empty resume token file
 		if err := SaveResumeToken(filePath, nil); err != nil {
@@ -227,9 +224,8 @@ func SaveResumeToken(filePath string, token interface{}, timestamp ...time.Time)
 // SaveResumeTokenWithSource saves a resume token with optional source provenance metadata
 // ("initial_capture", "cdc_checkpoint", or "") and maintains up to 10 backup versions.
 func SaveResumeTokenWithSource(filePath string, token interface{}, source string, timestamp ...time.Time) error {
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	if err := state.EnsureDir(filepath.Dir(filePath)); err != nil {
+		return err
 	}
 
 	// Create backup of existing token file if it exists

@@ -20,14 +20,13 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -87,7 +86,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	fs.Usage = func() {}
 
 	configPath := fs.String(flagConfig, config.DefaultConfigPath, "Path to configuration file")
-	stateDir := fs.String(flagStateDir, migration.DefaultStateDir, "Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock)")
+	stateDir := fs.String(flagStateDir, state.DefaultStateDir, "Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock)")
 	modeFlag := fs.String(flagMode, string(config.ModeBackfillOnly),
 		fmt.Sprintf("Operation mode: '%s', '%s', '%s', or '%s'",
 			config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken))
@@ -119,7 +118,8 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 		return cliOptions{}, false, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
 	}
 
-	if strings.TrimSpace(*stateDir) == "" {
+	cleanedStateDir, err := state.CleanDir(*stateDir)
+	if err != nil {
 		return cliOptions{}, false, fmt.Errorf("invalid -%s: path must not be empty", flagStateDir)
 	}
 
@@ -185,11 +185,8 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	}
 
 	return cliOptions{
-		ConfigPath: *configPath,
-		// Check blankness with strings.TrimSpace above, then pass non-blank paths
-		// verbatim to filepath.Clean (matching Migrator.getCheckpointDir) so
-		// advisory lock acquisition and migrator state paths never diverge.
-		StateDir:                  filepath.Clean(*stateDir),
+		ConfigPath:                *configPath,
+		StateDir:                  cleanedStateDir,
 		Mode:                      mode,
 		LogLevel:                  logLevel,
 		LogFile:                   *logFile,
@@ -215,7 +212,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
 	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
 	fmt.Fprintf(w, "  -%s string\n", flagStateDir)
-	fmt.Fprintf(w, "        Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock) (default %q)\n", migration.DefaultStateDir)
+	fmt.Fprintf(w, "        Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock) (default %q)\n", state.DefaultStateDir)
 	fmt.Fprintf(w, "  -%s string\n", flagMode)
 	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', or '%s' (default %q)\n",
 		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeBackfillOnly)

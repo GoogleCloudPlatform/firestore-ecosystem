@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -95,9 +96,8 @@ func SavePartitionCheckpoint(filePath string, checkpoint *PartitionCheckpoint) e
 		return fmt.Errorf("partition checkpoint should not be nil")
 	}
 
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	if err := state.EnsureDir(filepath.Dir(filePath)); err != nil {
+		return err
 	}
 
 	if checkpoint.UpdatedAt.IsZero() {

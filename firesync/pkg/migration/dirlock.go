@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
 // DirLockFileName is the advisory lock file created in the state directory.
@@ -45,8 +47,8 @@ func AcquireDirLock(dir string) (*DirLock, error) {
 	if dir == "" {
 		dir = "."
 	}
-	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
-		return nil, fmt.Errorf("failed to create lock directory %s: %w", dir, err)
+	if err := state.EnsureDir(dir); err != nil {
+		return nil, fmt.Errorf("failed to prepare lock directory: %w", err)
 	}
 	lockPath := filepath.Join(dir, DirLockFileName)
 

@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/db"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
@@ -39,11 +40,7 @@ import (
 // DefaultStateDir is the default hidden directory in the working directory used
 // for FireSync runtime state files (checkpoints, resume tokens, initial
 // migration state, dead letter queues, and the advisory lock).
-const DefaultStateDir = ".firesync"
-
-// stateDirPerm is the owner-only directory permission applied when lazily
-// creating the runtime state directory.
-const stateDirPerm = 0o700
+const DefaultStateDir = state.DefaultStateDir
 
 // Migrator handles the migration and replication process
 type Migrator struct {
@@ -72,16 +69,10 @@ type backfillQueueReport struct {
 	count int64
 }
 
-// getCheckpointDir returns the configured state directory, defaulting to
-// DefaultStateDir when blank.
-// Blankness is checked with strings.TrimSpace, while non-blank paths are passed
-// verbatim to filepath.Clean (matching parseCLI) so advisory lock acquisition
-// and migrator state paths always resolve to the exact same directory.
+// getCheckpointDir returns the normalized state directory, defaulting to
+// DefaultStateDir when m.CheckpointDir is blank.
 func (m *Migrator) getCheckpointDir() string {
-	if strings.TrimSpace(m.CheckpointDir) == "" {
-		return DefaultStateDir
-	}
-	return filepath.Clean(m.CheckpointDir)
+	return state.ResolveDir(m.CheckpointDir)
 }
 
 // NewMigrator creates a new migrator
