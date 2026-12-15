@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Binary firesync-gather-mongo36 builds the firesync gather CLI against
+// Binary firesync-assess-mongo36 builds the firesync assess CLI against
 // mongo-driver/v2 v2.1.0 for MongoDB 3.6 through 8.0 servers (wire protocol 6..25).
 package main
 
@@ -23,7 +23,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	gathercli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/cli"
+	assesscli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/cli"
 )
 
 func main() {
@@ -31,15 +31,17 @@ func main() {
 	stopAfter := context.AfterFunc(ctx, stop)
 
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "gather" {
-		args = args[1:]
+	if extracted, ok := assesscli.ExtractSubcommandArgs(args, "assess"); ok {
+		args = extracted
 	}
-	err := gathercli.Run(ctx, args, os.Stdout, os.Stderr, os.Getenv)
+	err := assesscli.Run(ctx, args, os.Stdout, os.Stderr, os.Getenv)
 
 	stopAfter()
 	stop()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "firesync-gather-mongo36: %v\n", err)
-		os.Exit(gathercli.ExitCode(err))
+		if !assesscli.IsAlreadyReported(err) {
+			fmt.Fprintf(os.Stderr, "firesync-assess-mongo36: %v\n", err)
+		}
+		os.Exit(assesscli.ExitCode(err))
 	}
 }

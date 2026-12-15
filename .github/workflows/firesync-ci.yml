@@ -99,13 +99,13 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/firesync
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./cmd/firesync
           GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./pkg/migration
-          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./pkg/gather
+          GOOS=windows GOARCH=amd64 go test -c -o /dev/null ./pkg/assess
           GOOS=freebsd GOARCH=amd64 go build -o /dev/null ./cmd/firesync
           GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./cmd/firesync
           GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./pkg/migration
-          GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./pkg/gather
+          GOOS=freebsd GOARCH=amd64 go test -c -o /dev/null ./pkg/assess
           GOOS=aix GOARCH=ppc64 go test -c -o /dev/null ./pkg/migration
-          GOOS=aix GOARCH=ppc64 go test -c -o /dev/null ./pkg/gather
+          GOOS=aix GOARCH=ppc64 go test -c -o /dev/null ./pkg/assess
 
       - name: Run FireSync unit tests
         if: steps.paths.outputs.run == 'true'
@@ -113,17 +113,18 @@ jobs:
         # on tight timer tests under -race on 2-vCPU CI runners.
         run: go test -p 1 -race -v ./...
 
-      - name: Smoke test firesync gather simulate and inspect
+      - name: Smoke test firesync assess simulate and status
         if: steps.paths.outputs.run == 'true'
         run: |
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
           go build -o "$tmp_dir/firesync" ./cmd/firesync
-          "$tmp_dir/firesync" gather version
-          "$tmp_dir/firesync" gather simulate --duration-hours 24 --out "$tmp_dir/sample.json"
-          "$tmp_dir/firesync" gather inspect --input "$tmp_dir/sample.json"
+          "$tmp_dir/firesync" assess version
+          "$tmp_dir/firesync" assess simulate --duration-hours 24 --out "$tmp_dir/sample.json"
+          "$tmp_dir/firesync" assess status --input "$tmp_dir/sample.json"
+          "$tmp_dir/firesync" assess status --input "$tmp_dir/sample.json" --compatibility --json
 
-      - name: Vet, build, and test legacy MongoDB 3.6-8.0 gather driver
+      - name: Vet, build, and test legacy MongoDB 3.6-8.0 assess driver
         if: steps.paths.outputs.run == 'true'
         working-directory: firesync/legacy/mongo36
         run: |
@@ -133,10 +134,10 @@ jobs:
           GOOS=freebsd GOARCH=amd64 go build -o /dev/null .
           go test -p 1 -race -v ./...
           go test -p 1 -race -count=1 \
-            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/... \
-            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/gather/...
+            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/... \
+            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/...
 
-      - name: Vet, build, and test legacy MongoDB 2.6-6.0 gather driver
+      - name: Vet, build, and test legacy MongoDB 2.6-6.0 assess driver
         if: steps.paths.outputs.run == 'true'
         working-directory: firesync/legacy/mongo26
         run: |
@@ -146,8 +147,8 @@ jobs:
           GOOS=freebsd GOARCH=amd64 go build -tags legacy26 -o /dev/null .
           go test -tags legacy26 -p 1 -race -v ./...
           go test -tags legacy26 -p 1 -race -count=1 \
-            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/... \
-            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/gather/...
+            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/... \
+            github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/...
 
       - name: Vet and test test-infra
         if: steps.paths.outputs.run == 'true'
@@ -164,8 +165,8 @@ jobs:
           go test -race -v ./...
           go test -c -o /dev/null .
 
-  gather-mongo-compat:
-    name: Gather MongoDB ${{ matrix.mongo_version }} (${{ matrix.driver_variant }})
+  assess-mongo-compat:
+    name: Assess MongoDB ${{ matrix.mongo_version }} (${{ matrix.driver_variant }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -195,7 +196,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Check gather paths
+      - name: Check paths
         id: paths
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -208,10 +209,10 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only HEAD^1 HEAD | grep -Eq '^(firesync/(cmd/firesync|internal/gather|pkg/gather|legacy|scripts|go\.mod|go\.sum)|\.github/workflows/firesync-ci\.yml$)'; then
+          if git diff --name-only HEAD^1 HEAD | grep -Eq '^(firesync/(cmd/firesync|internal/assess|internal/firesyncrules|pkg/assess|pkg/config|legacy|scripts|go\.mod|go\.sum)|\.github/workflows/firesync-ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No firesync gather changes detected; skipping live MongoDB compatibility test."
+            echo "No firesync assess changes detected; skipping live MongoDB compatibility test."
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -230,4 +231,4 @@ jobs:
         env:
           MONGO_VERSION: ${{ matrix.mongo_version }}
           DRIVER_VARIANT: ${{ matrix.driver_variant }}
-        run: ./firesync/scripts/test_gather_mongo_compat.sh "$MONGO_VERSION" "$DRIVER_VARIANT"
+        run: ./firesync/scripts/test_assess_mongo_compat.sh "$MONGO_VERSION" "$DRIVER_VARIANT"

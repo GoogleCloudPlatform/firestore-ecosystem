@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	gathercli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/cli"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/mongoclient"
+	assesscli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/cli"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
 )
 
 func TestLegacy26DriverRegistered(t *testing.T) {
@@ -91,16 +91,28 @@ func TestLegacy26WatchTimeoutHelpersAndCLI(t *testing.T) {
 
 	outPath := filepath.Join(t.TempDir(), "sample.json")
 	var out, errBuf bytes.Buffer
-	if err := gathercli.Run(context.Background(), []string{"version"}, &out, &errBuf, func(string) string { return "" }); err != nil {
+	if err := assesscli.Run(context.Background(), []string{"version"}, &out, &errBuf, func(string) string { return "" }); err != nil {
 		t.Fatalf("version: %v", err)
 	}
 	if !strings.Contains(out.String(), "MongoDB 2.6-6.0") {
 		t.Errorf("version output = %q, want MongoDB 2.6-6.0", out.String())
 	}
-	if err := gathercli.Run(context.Background(), []string{"simulate", "--duration-hours", "12", "--out", outPath}, &out, &errBuf, func(string) string { return "" }); err != nil {
+	if err := assesscli.Run(context.Background(), []string{"simulate", "--duration-hours", "12", "--out", outPath}, &out, &errBuf, func(string) string { return "" }); err != nil {
 		t.Fatalf("simulate: %v", err)
 	}
-	if err := gathercli.Run(context.Background(), []string{"inspect", "--input", outPath}, &out, &errBuf, func(string) string { return "" }); err != nil {
-		t.Fatalf("inspect: %v", err)
+	if err := assesscli.Run(context.Background(), []string{"status", "--input", outPath, "--compatibility"}, &out, &errBuf, func(string) string { return "" }); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+
+	extracted, ok := assesscli.ExtractSubcommandArgs([]string{"--json", "assess", "version"}, "assess")
+	if !ok {
+		t.Fatal("ExtractSubcommandArgs failed for --json assess version")
+	}
+	out.Reset()
+	if err := assesscli.Run(context.Background(), extracted, &out, &errBuf, func(string) string { return "" }); err != nil {
+		t.Fatalf("--json assess version: %v", err)
+	}
+	if !strings.Contains(out.String(), `"schema_version": 1`) || !strings.Contains(out.String(), `"legacy26"`) {
+		t.Errorf("unexpected --json assess version output: %q", out.String())
 	}
 }

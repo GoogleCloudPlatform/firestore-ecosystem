@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Binary firesync-gather-mongo26 builds the firesync gather CLI against
+// Binary firesync-assess-mongo26 builds the firesync assess CLI against
 // mongo-driver v1.10.6 for legacy MongoDB 2.6 through 6.0 servers (wire protocol 2..17).
 package main
 
@@ -31,8 +31,8 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
 
-	gathercli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/cli"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/gather/mongoclient"
+	assesscli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/cli"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
 )
 
 const driverV1Module = "go.mongodb.org/mongo-driver"
@@ -46,16 +46,18 @@ func main() {
 	stopAfter := context.AfterFunc(ctx, stop)
 
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "gather" {
-		args = args[1:]
+	if extracted, ok := assesscli.ExtractSubcommandArgs(args, "assess"); ok {
+		args = extracted
 	}
-	err := gathercli.Run(ctx, args, os.Stdout, os.Stderr, os.Getenv)
+	err := assesscli.Run(ctx, args, os.Stdout, os.Stderr, os.Getenv)
 
 	stopAfter()
 	stop()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "firesync-gather-mongo26: %v\n", err)
-		os.Exit(gathercli.ExitCode(err))
+		if !assesscli.IsAlreadyReported(err) {
+			fmt.Fprintf(os.Stderr, "firesync-assess-mongo26: %v\n", err)
+		}
+		os.Exit(assesscli.ExitCode(err))
 	}
 }
 

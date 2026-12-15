@@ -107,15 +107,16 @@ What to know:
 ```text
 firesync/
 ├── cmd/firesync/        # CLI entry point (main.go lifecycle & subcommand dispatch, cli.go flags/validation, rlimit*.go)
-├── internal/gather/     # Read-only MongoDB workload collector (anonymize, cli, collector, inspector, mongoclient, scanner, simulate)
-├── legacy/              # Optional legacy gather wrapper modules for MongoDB 3.6-8.0 (mongo36) and 2.6-6.0 (mongo26)
+├── internal/assess/     # Read-only MongoDB assessment, workload collector, compatibility engine, and lock-free ReportStore (anonymize, capturefile, cli, collector, compat, inspector, mongoclient, reportstore, scanner, simulate)
+├── internal/firesyncrules/ # Stdlib-only shared MongoDB CDC version-floor and Firestore reserved-name/composite-_id rules
+├── legacy/              # Optional legacy assess wrapper modules for MongoDB 3.6-8.0 (mongo36) and 2.6-6.0 (mongo26)
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
-├── pkg/gather/          # Public mongo-capture/1.0 schema and inspection/log-parsing API
+├── pkg/assess/          # Public mongo-capture/1.0 schema and inspection/log-parsing API
 ├── pkg/logger/          # Logging
 ├── pkg/migration/       # Backfill and replication engine (see below)
 ├── pkg/telemetry/       # Opt-in HTTP telemetry (/status) and atomic JSON status file
-├── docs/                # User documentation (including GATHER.md)
+├── docs/                # User documentation (including ASSESS.md)
 ├── e2e/                 # End-to-end tests (separate Go module)
 └── sample_config.json   # Example with every top-level option
 ```
@@ -128,5 +129,5 @@ Main files in `pkg/migration/`:
 | Backfill | `backfill_parallel.go` (work-stealing parallel backfill), `parallel_read.go` (split planning), `backfill_reader.go` (split cursors), `backfill_checkpoint.go`, `backfill_tracker.go`, `backfill_resumption.go` (checkpoints and resume), `bson_compare.go` (BSON ordering), `throttler.go` (write ramp-up) |
 | CDC | `client_stream.go` (client-level change streams), `parallel.go` (event distribution, workers, partition tracking), `resumetoken.go` (resume tokens), `prereq_check.go` (source version/topology checks), `utils.go` (partition pipeline helpers) |
 | Reliability | `retry.go` (retries, backoff, batch splitting), `dlq.go` (dead letter queue) |
-| Data handling | `transform.go` (field and `_id` transformations), `compatibility.go` (dry-run compatibility checks) |
+| Data handling | `transform.go` (field and `_id` transformations), `compatibility.go` (dry-run checklist and opt-in `firesync assess start --probe-writes` target write probes) |
 | Observability | `backfill_stats_manager.go`, `incremental_stats_manager.go`, `lag_tracker.go`, `telemetry.go` (see [README_STATS.md](README_STATS.md)) |
