@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/verifier"
 )
 
 const (
@@ -53,8 +54,21 @@ func defaultRunDeps() runDeps {
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
 		},
-		runVerifier: func(_ context.Context, _ *config.Config, _ cliOptions, _ *logger.Logger) error {
-			return errors.New("verify mode is not yet implemented")
+		runVerifier: func(ctx context.Context, cfg *config.Config, opts cliOptions, log *logger.Logger) error {
+			vOpts := verifier.OptionsFromConfig(cfg)
+			if opts.VerifyRunID != "" {
+				vOpts.RunID = opts.VerifyRunID
+			}
+			v := verifier.New(cfg, vOpts, log)
+			summary, err := v.Run(ctx)
+			if err != nil {
+				return err
+			}
+			if summary.Status != verifier.StatusMatch {
+				return fmt.Errorf("verification completed with status %s (missing_in_target=%d, extra_in_target=%d)",
+					summary.Status, summary.TotalMissingInTarget, summary.TotalExtraInTarget)
+			}
+			return nil
 		},
 	}
 }
