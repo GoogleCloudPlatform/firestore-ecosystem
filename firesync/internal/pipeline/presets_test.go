@@ -15,38 +15,53 @@
 package pipeline_test
 
 import (
-	"fmt"
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/phase"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/pipeline"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 	"github.com/google/go-cmp/cmp"
 )
 
-func mustPresetForMode(t *testing.T, mode config.Mode) pipeline.Preset {
+type stubRuntimePreset struct{}
+
+func (stubRuntimePreset) Start(context.Context, *phase.ExecutionEnv) error { return nil }
+func (stubRuntimePreset) Stop(context.Context) error                       { return nil }
+
+var _ pipeline.Preset = stubRuntimePreset{}
+
+func mustPresetSpecForMode(t *testing.T, mode config.Mode) pipeline.PresetSpec {
 	t.Helper()
 
-	p, err := pipeline.PresetForMode(mode)
+	p, err := pipeline.PresetSpecForMode(mode)
 	if err != nil {
-		t.Fatalf("PresetForMode(%q) error = %v", mode, err)
+		t.Fatalf("PresetSpecForMode(%q) error = %v", mode, err)
 	}
 	return p
 }
 
-func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
+func TestDefaultShutdownTimeout_Contract(t *testing.T) {
+	t.Parallel()
+
+	if got, want := pipeline.DefaultShutdownTimeout, 15*time.Second; got != want {
+		t.Fatalf("DefaultShutdownTimeout = %v, want %v", got, want)
+	}
+}
+
+func TestPresetSpecForMode_MatchesCanonicalDefinitions(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		mode config.Mode
-		want pipeline.Preset
+		want pipeline.PresetSpec
 	}{
 		{
 			mode: config.ModeCaptureResumeToken,
-			want: pipeline.Preset{
+			want: pipeline.PresetSpec{
 				Mode:    config.ModeCaptureResumeToken,
 				Name:    "capture-resume-token",
 				Bounded: true,
@@ -58,18 +73,17 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 						TelemetryPhase: telemetry.PhasePreflight,
 					},
 					{
-						Name:                   "capture-token",
-						Scope:                  pipeline.StepScopeJob,
-						PhaseID:                phase.IDCaptureToken,
-						TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
-						SkipIfValidResumeToken: false,
+						Name:           "capture-token",
+						Scope:          pipeline.StepScopeJob,
+						PhaseID:        phase.IDCaptureToken,
+						TelemetryPhase: telemetry.PhaseCaptureResumeToken,
 					},
 				},
 			},
 		},
 		{
 			mode: config.ModeBackfillOnly,
-			want: pipeline.Preset{
+			want: pipeline.PresetSpec{
 				Mode:    config.ModeBackfillOnly,
 				Name:    "backfill-only",
 				Bounded: true,
@@ -91,7 +105,7 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 		},
 		{
 			mode: config.ModeRetryDLQ,
-			want: pipeline.Preset{
+			want: pipeline.PresetSpec{
 				Mode:    config.ModeRetryDLQ,
 				Name:    "retry-dlq",
 				Bounded: true,
@@ -113,7 +127,7 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 		},
 		{
 			mode: config.ModeCDCOnly,
-			want: pipeline.Preset{
+			want: pipeline.PresetSpec{
 				Mode:                  config.ModeCDCOnly,
 				Name:                  "cdc-only",
 				Bounded:               false,
@@ -139,76 +153,21 @@ func TestPresetForMode_MatchesCanonicalDefinitions(t *testing.T) {
 				},
 			},
 		},
-		{
-			mode: config.ModeBackfillAndCDC,
-			want: pipeline.Preset{
-				Mode:                  config.ModeBackfillAndCDC,
-				Name:                  "backfill-and-cdc",
-				Bounded:               false,
-				CancelSiblingsOnError: true,
-				AllowEpochReset:       true,
-				RecoveryRestartStep:   phase.IDCaptureToken,
-				Steps: []pipeline.Step{
-					{
-						Name:           "preflight",
-						Scope:          pipeline.StepScopeProcess,
-						PhaseID:        phase.IDPreflight,
-						TelemetryPhase: telemetry.PhasePreflight,
-					},
-					{
-						Name:                   "capture-token",
-						Scope:                  pipeline.StepScopeJob,
-						PhaseID:                phase.IDCaptureToken,
-						TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
-						SkipIfValidResumeToken: true,
-					},
-					{
-						Name:                    "backfill",
-						Scope:                   pipeline.StepScopeJob,
-						PhaseID:                 phase.IDBackfill,
-						TelemetryPhase:          telemetry.PhaseBackfill,
-						SkipOnManifestCompleted: true,
-					},
-					{
-						Name:                 "auto-retry-dlq",
-						Scope:                pipeline.StepScopeJob,
-						PhaseID:              phase.IDRetryDLQ,
-						TelemetryPhase:       telemetry.PhaseRetryDLQ,
-						OptionalAutoRetryDLQ: true,
-						Retry: &phase.RetryOptions{
-							TargetPhase:   state.DLQPhaseBackfill,
-							ErrorCategory: phase.DLQErrorCategoryTransient,
-						},
-					},
-					{
-						Name:  "backfill-gate",
-						Scope: pipeline.StepScopeJob,
-						Gate:  pipeline.BackfillGate{},
-					},
-					{
-						Name:           "streaming-cdc",
-						Scope:          pipeline.StepScopeJob,
-						PhaseID:        phase.IDStreamingCDC,
-						TelemetryPhase: telemetry.PhaseStreamingCDC,
-					},
-				},
-			},
-		},
 	}
 
 	for _, tc := range cases {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			t.Parallel()
 
-			got := mustPresetForMode(t, tc.mode)
+			got := mustPresetSpecForMode(t, tc.mode)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Fatalf("PresetForMode(%q) mismatch (-want +got):\n%s", tc.mode, diff)
+				t.Fatalf("PresetSpecForMode(%q) mismatch (-want +got):\n%s", tc.mode, diff)
 			}
 		})
 	}
 }
 
-func TestPresetForMode_RejectsUnsupportedModesStrictly(t *testing.T) {
+func TestPresetSpecForMode_RejectsUnsupportedModesStrictly(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -219,27 +178,28 @@ func TestPresetForMode_RejectsUnsupportedModesStrictly(t *testing.T) {
 		{name: "unknown", mode: "unknown"},
 		{name: "whitespace padded", mode: " backfill-only "},
 		{name: "uppercase", mode: "BACKFILL-ONLY"},
+		{name: "removed legacy backfill-and-cdc", mode: config.ModeBackfillAndCDC},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := pipeline.PresetForMode(tc.mode)
+			got, err := pipeline.PresetSpecForMode(tc.mode)
 			if err == nil {
-				t.Fatalf("PresetForMode(%q) error = nil, want error", tc.mode)
+				t.Fatalf("PresetSpecForMode(%q) error = nil, want error", tc.mode)
 			}
-			if diff := cmp.Diff(pipeline.Preset{}, got); diff != "" {
-				t.Fatalf("PresetForMode(%q) returned non-zero Preset (-want +got):\n%s", tc.mode, diff)
+			if diff := cmp.Diff(pipeline.PresetSpec{}, got); diff != "" {
+				t.Fatalf("PresetSpecForMode(%q) returned non-zero PresetSpec (-want +got):\n%s", tc.mode, diff)
 			}
 			if !strings.Contains(err.Error(), string(tc.mode)) {
-				t.Fatalf("PresetForMode(%q) error = %q, want input mode quoted in error", tc.mode, err.Error())
+				t.Fatalf("PresetSpecForMode(%q) error = %q, want input mode in error", tc.mode, err.Error())
 			}
 		})
 	}
 }
 
-func TestAllPresets_CanonicalOrderAndUniqueStepNames(t *testing.T) {
+func TestAllPresetSpecs_CanonicalOrderAndUniqueStepNames(t *testing.T) {
 	t.Parallel()
 
 	wantOrder := []config.Mode{
@@ -247,111 +207,67 @@ func TestAllPresets_CanonicalOrderAndUniqueStepNames(t *testing.T) {
 		config.ModeBackfillOnly,
 		config.ModeRetryDLQ,
 		config.ModeCDCOnly,
-		config.ModeBackfillAndCDC,
 	}
 
-	presets := pipeline.AllPresets()
+	presets := pipeline.AllPresetSpecs()
 	if len(presets) != len(wantOrder) {
-		t.Fatalf("len(AllPresets()) = %d, want %d", len(presets), len(wantOrder))
+		t.Fatalf("len(AllPresetSpecs()) = %d, want %d", len(presets), len(wantOrder))
 	}
 
 	for i, wantMode := range wantOrder {
 		gotPreset := presets[i]
 		if gotPreset.Mode != wantMode {
-			t.Fatalf("AllPresets()[%d].Mode = %q, want %q", i, gotPreset.Mode, wantMode)
+			t.Fatalf("AllPresetSpecs()[%d].Mode = %q, want %q", i, gotPreset.Mode, wantMode)
 		}
-		wantPreset := mustPresetForMode(t, wantMode)
+		wantPreset := mustPresetSpecForMode(t, wantMode)
 		if diff := cmp.Diff(wantPreset, gotPreset); diff != "" {
-			t.Fatalf("AllPresets()[%d] mismatch vs PresetForMode(%q) (-want +got):\n%s", i, wantMode, diff)
+			t.Fatalf("AllPresetSpecs()[%d] mismatch vs PresetSpecForMode(%q) (-want +got):\n%s", i, wantMode, diff)
 		}
 
 		seenNames := make(map[string]struct{}, len(gotPreset.Steps))
 		for j, step := range gotPreset.Steps {
 			if step.Name == "" {
-				t.Fatalf("AllPresets()[%d].Steps[%d].Name is empty", i, j)
+				t.Fatalf("AllPresetSpecs()[%d].Steps[%d].Name is empty", i, j)
 			}
 			if _, dup := seenNames[step.Name]; dup {
-				t.Fatalf("AllPresets()[%d] has duplicate step name %q", i, step.Name)
+				t.Fatalf("AllPresetSpecs()[%d] has duplicate step name %q", i, step.Name)
 			}
 			seenNames[step.Name] = struct{}{}
 		}
 	}
 }
 
-func TestPresetForMode_DeepCopyIsolation(t *testing.T) {
+func TestPresetSpec_DeepCopyIsolation(t *testing.T) {
 	t.Parallel()
 
-	mutated := mustPresetForMode(t, config.ModeBackfillAndCDC)
-	mutatedRetryPtr := mutated.Steps[3].Retry
-	mutated.Steps[3].Retry.TargetPhase = "mutated-phase"
-	mutated.Steps[3].Retry.ErrorCategory = "mutated-category"
+	mutated := mustPresetSpecForMode(t, config.ModeCDCOnly)
 	mutated.Steps[0].Name = "tampered-step"
 	mutated.Steps = append(mutated.Steps[:1], pipeline.Step{Name: "injected"})
 
-	fresh := mustPresetForMode(t, config.ModeBackfillAndCDC)
-	if fresh.Steps[0].Name != "preflight" {
-		t.Fatalf("fresh.Steps[0].Name = %q, want %q", fresh.Steps[0].Name, "preflight")
-	}
-	if len(fresh.Steps) != 6 {
-		t.Fatalf("len(fresh.Steps) = %d, want 6", len(fresh.Steps))
-	}
-	if fresh.Steps[3].Retry == mutatedRetryPtr {
-		t.Fatal("fresh.Steps[3].Retry shares pointer with previously returned Preset")
-	}
-	wantRetry := &phase.RetryOptions{
-		TargetPhase:   state.DLQPhaseBackfill,
-		ErrorCategory: phase.DLQErrorCategoryTransient,
-	}
-	if diff := cmp.Diff(wantRetry, fresh.Steps[3].Retry); diff != "" {
-		t.Fatalf("fresh.Steps[3].Retry mismatch (-want +got):\n%s", diff)
+	fresh := mustPresetSpecForMode(t, config.ModeCDCOnly)
+	if fresh.Steps[0].Name != "preflight" || len(fresh.Steps) != 3 {
+		t.Fatalf("PresetSpecForMode affected by caller mutation: got %+v", fresh.Steps)
 	}
 
-	all := pipeline.AllPresets()
-	if diff := cmp.Diff(fresh, all[4]); diff != "" {
-		t.Fatalf("AllPresets()[4] affected by PresetForMode mutation (-want +got):\n%s", diff)
+	first := pipeline.AllPresetSpecs()
+	first[3].Steps[0].Name = "tampered"
+	first[0] = pipeline.PresetSpec{Name: "overwritten"}
+
+	second := pipeline.AllPresetSpecs()
+	if second[0].Mode != config.ModeCaptureResumeToken || second[3].Steps[0].Name != "preflight" {
+		t.Fatalf("AllPresetSpecs affected by caller mutation: got [0]=%q [3].Steps[0]=%q", second[0].Mode, second[3].Steps[0].Name)
+	}
+	if diff := cmp.Diff(fresh, second[3]); diff != "" {
+		t.Fatalf("AllPresetSpecs()[3] mismatch vs PresetSpecForMode(cdc-only) (-want +got):\n%s", diff)
 	}
 }
 
-func TestAllPresets_DeepCopyIsolation(t *testing.T) {
-	t.Parallel()
-
-	first := pipeline.AllPresets()
-	mutatedRetryPtr := first[4].Steps[3].Retry
-	first[4].Steps[3].Retry.TargetPhase = "mutated"
-	first[4].Steps[0].Name = "tampered"
-	first[0] = pipeline.Preset{Name: "overwritten"}
-
-	second := pipeline.AllPresets()
-	if second[0].Mode != config.ModeCaptureResumeToken {
-		t.Fatalf("second[0].Mode = %q, want %q", second[0].Mode, config.ModeCaptureResumeToken)
-	}
-	if second[4].Steps[0].Name != "preflight" {
-		t.Fatalf("second[4].Steps[0].Name = %q, want %q", second[4].Steps[0].Name, "preflight")
-	}
-	if second[4].Steps[3].Retry == mutatedRetryPtr {
-		t.Fatal("second[4].Steps[3].Retry shares pointer with first AllPresets() call")
-	}
-	wantRetry := &phase.RetryOptions{
-		TargetPhase:   state.DLQPhaseBackfill,
-		ErrorCategory: phase.DLQErrorCategoryTransient,
-	}
-	if diff := cmp.Diff(wantRetry, second[4].Steps[3].Retry); diff != "" {
-		t.Fatalf("second[4].Steps[3].Retry mismatch (-want +got):\n%s", diff)
-	}
-
-	fromMode := mustPresetForMode(t, config.ModeBackfillAndCDC)
-	if diff := cmp.Diff(second[4], fromMode); diff != "" {
-		t.Fatalf("PresetForMode affected by AllPresets mutation (-want +got):\n%s", diff)
-	}
-}
-
-func TestPreset_RequiredPhaseIDs_AllModesAndFlags(t *testing.T) {
+func TestPresetSpec_RequiredPhaseIDs(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		mode              config.Mode
-		want              []phase.ID
-		wantWithAutoRetry []phase.ID
+		mode config.Mode
+		want []phase.ID
 	}{
 		{
 			mode: config.ModeCaptureResumeToken,
@@ -362,7 +278,6 @@ func TestPreset_RequiredPhaseIDs_AllModesAndFlags(t *testing.T) {
 			want: []phase.ID{phase.IDPreflight, phase.IDBackfill},
 		},
 		{
-			// Explicit retry mode always requires IDRetryDLQ, even on dryRun.
 			mode: config.ModeRetryDLQ,
 			want: []phase.ID{phase.IDPreflight, phase.IDRetryDLQ},
 		},
@@ -371,43 +286,23 @@ func TestPreset_RequiredPhaseIDs_AllModesAndFlags(t *testing.T) {
 			mode: config.ModeCDCOnly,
 			want: []phase.ID{phase.IDPreflight, phase.IDStreamingCDC},
 		},
-		{
-			// IDRetryDLQ included only when autoRetryBackfillDLQ && !dryRun.
-			mode:              config.ModeBackfillAndCDC,
-			want:              []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC},
-			wantWithAutoRetry: []phase.ID{phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC},
-		},
 	}
 
 	for _, tc := range cases {
-		for _, autoRetry := range []bool{false, true} {
-			for _, dryRun := range []bool{false, true} {
-				name := fmt.Sprintf("%s/%t/%t", tc.mode, autoRetry, dryRun)
-				want := tc.want
-				if autoRetry && !dryRun && tc.wantWithAutoRetry != nil {
-					want = tc.wantWithAutoRetry
-				}
-				t.Run(name, func(t *testing.T) {
-					t.Parallel()
+		t.Run(string(tc.mode), func(t *testing.T) {
+			t.Parallel()
 
-					p := mustPresetForMode(t, tc.mode)
-					got := p.RequiredPhaseIDs(autoRetry, dryRun)
-					if diff := cmp.Diff(want, got); diff != "" {
-						t.Fatalf("RequiredPhaseIDs(%v, %v) mismatch (-want +got):\n%s", autoRetry, dryRun, diff)
-					}
-				})
+			got := mustPresetSpecForMode(t, tc.mode).RequiredPhaseIDs()
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("RequiredPhaseIDs() mismatch (-want +got):\n%s", diff)
 			}
-		}
+		})
 	}
-}
-
-func TestPreset_RequiredPhaseIDs_DeduplicatesAndReturnsNonNilEmptySlice(t *testing.T) {
-	t.Parallel()
 
 	t.Run("deduplicates preserving first-seen order and skips gate-only steps", func(t *testing.T) {
 		t.Parallel()
 
-		custom := pipeline.Preset{
+		custom := pipeline.PresetSpec{
 			Steps: []pipeline.Step{
 				{Name: "gate", Gate: pipeline.BackfillGate{}},
 				{Name: "first-backfill", PhaseID: phase.IDBackfill},
@@ -417,9 +312,8 @@ func TestPreset_RequiredPhaseIDs_DeduplicatesAndReturnsNonNilEmptySlice(t *testi
 				{Name: "dup-preflight", PhaseID: phase.IDPreflight},
 			},
 		}
-		got := custom.RequiredPhaseIDs(false, false)
 		want := []phase.ID{phase.IDBackfill, phase.IDPreflight, phase.IDStreamingCDC}
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, custom.RequiredPhaseIDs()); diff != "" {
 			t.Fatalf("RequiredPhaseIDs() mismatch (-want +got):\n%s", diff)
 		}
 	})
@@ -427,53 +321,37 @@ func TestPreset_RequiredPhaseIDs_DeduplicatesAndReturnsNonNilEmptySlice(t *testi
 	t.Run("empty preset returns non-nil empty slice", func(t *testing.T) {
 		t.Parallel()
 
-		got := (pipeline.Preset{}).RequiredPhaseIDs(true, false)
-		if got == nil {
-			t.Fatal("RequiredPhaseIDs() = nil, want non-nil empty slice")
-		}
-		if len(got) != 0 {
-			t.Fatalf("len(RequiredPhaseIDs()) = %d, want 0", len(got))
+		got := (pipeline.PresetSpec{}).RequiredPhaseIDs()
+		if got == nil || len(got) != 0 {
+			t.Fatalf("RequiredPhaseIDs() = %#v, want non-nil empty slice", got)
 		}
 	})
 }
 
-func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
+func TestPhaseRegistry_ValidateForPreset(t *testing.T) {
 	t.Parallel()
 
-	backfillAndCDC := mustPresetForMode(t, config.ModeBackfillAndCDC)
-	backfillOnly := mustPresetForMode(t, config.ModeBackfillOnly)
+	backfillOnly := mustPresetSpecForMode(t, config.ModeBackfillOnly)
+	cdcOnly := mustPresetSpecForMode(t, config.ModeCDCOnly)
 
-	cases := []struct {
-		name                 string
-		preset               pipeline.Preset
-		registry             pipeline.PhaseRegistry
-		autoRetryBackfillDLQ bool
-		dryRun               bool
+	validCases := []struct {
+		name     string
+		preset   pipeline.PresetSpec
+		registry pipeline.PhaseRegistry
 	}{
 		{
-			name:                 "exact required phases without auto-retry",
-			preset:               backfillAndCDC,
-			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
-			autoRetryBackfillDLQ: false,
-			dryRun:               false,
+			name:     "exact required phases",
+			preset:   cdcOnly,
+			registry: stubRegistry(phase.IDPreflight, phase.IDStreamingCDC),
 		},
 		{
-			name:                 "dry-run does not require retry-dlq even when autoRetry is true",
-			preset:               backfillAndCDC,
-			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
-			autoRetryBackfillDLQ: true,
-			dryRun:               true,
-		},
-		{
-			name:                 "extra registered phases permitted",
-			preset:               backfillOnly,
-			registry:             stubRegistry(phase.IDPreflight, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC),
-			autoRetryBackfillDLQ: true,
-			dryRun:               false,
+			name:     "extra registered phases permitted",
+			preset:   backfillOnly,
+			registry: stubRegistry(phase.IDPreflight, phase.IDBackfill, phase.IDRetryDLQ, phase.IDStreamingCDC),
 		},
 		{
 			name: "gate-only preset succeeds on nil registry",
-			preset: pipeline.Preset{
+			preset: pipeline.PresetSpec{
 				Mode: config.ModeCDCOnly,
 				Steps: []pipeline.Step{
 					{Name: "backfill-gate", Scope: pipeline.StepScopeJob, Gate: pipeline.BackfillGate{}},
@@ -483,67 +361,50 @@ func TestPhaseRegistry_ValidateForPreset_ValidCases(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if err := tc.registry.ValidateForPreset(tc.preset, tc.autoRetryBackfillDLQ, tc.dryRun); err != nil {
+			if err := tc.registry.ValidateForPreset(tc.preset); err != nil {
 				t.Fatalf("ValidateForPreset() error = %v, want nil", err)
 			}
 		})
 	}
-}
 
-func TestPhaseRegistry_ValidateForPreset_MissingOrNilPhases(t *testing.T) {
-	t.Parallel()
-
-	backfillAndCDC := mustPresetForMode(t, config.ModeBackfillAndCDC)
-	cdcOnly := mustPresetForMode(t, config.ModeCDCOnly)
-
-	cases := []struct {
-		name                 string
-		preset               pipeline.Preset
-		registry             pipeline.PhaseRegistry
-		autoRetryBackfillDLQ bool
-		dryRun               bool
-		wantMissingSuffix    string
+	invalidCases := []struct {
+		name              string
+		preset            pipeline.PresetSpec
+		registry          pipeline.PhaseRegistry
+		wantMissingSuffix string
 	}{
 		{
-			name:                 "nil registry reports all required phases in step order",
-			preset:               cdcOnly,
-			registry:             nil,
-			autoRetryBackfillDLQ: false,
-			dryRun:               false,
-			wantMissingSuffix:    "preflight, streaming-cdc",
-		},
-		{
-			name:                 "auto-retry active requires retry-dlq",
-			preset:               backfillAndCDC,
-			registry:             stubRegistry(phase.IDPreflight, phase.IDCaptureToken, phase.IDBackfill, phase.IDStreamingCDC),
-			autoRetryBackfillDLQ: true,
-			dryRun:               false,
-			wantMissingSuffix:    "retry-dlq",
+			name:              "nil registry reports all required phases in step order",
+			preset:            cdcOnly,
+			registry:          nil,
+			wantMissingSuffix: "preflight, streaming-cdc",
 		},
 		{
 			name:   "nil phase entry treated as missing in deterministic step order",
-			preset: backfillAndCDC,
+			preset: cdcOnly,
 			registry: pipeline.PhaseRegistry{
-				phase.IDPreflight:    &stubPhase{name: "preflight"},
-				phase.IDCaptureToken: nil,
-				phase.IDBackfill:     &stubPhase{name: "backfill"},
+				phase.IDPreflight:    nil,
 				phase.IDStreamingCDC: nil,
 			},
-			autoRetryBackfillDLQ: true,
-			dryRun:               false,
-			wantMissingSuffix:    "capture-token, retry-dlq, streaming-cdc",
+			wantMissingSuffix: "preflight, streaming-cdc",
+		},
+		{
+			name:              "partial registry reports missing phase",
+			preset:            backfillOnly,
+			registry:          stubRegistry(phase.IDPreflight),
+			wantMissingSuffix: "backfill",
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := tc.registry.ValidateForPreset(tc.preset, tc.autoRetryBackfillDLQ, tc.dryRun)
+			err := tc.registry.ValidateForPreset(tc.preset)
 			if err == nil {
 				t.Fatal("ValidateForPreset() = nil, want non-nil error")
 			}

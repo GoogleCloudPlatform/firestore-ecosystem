@@ -17,14 +17,35 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/phase"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 )
+
+// DefaultShutdownTimeout bounds graceful drain in Preset.Stop when no shorter
+// shutdown timeout is configured on the execution environment or caller context.
+const DefaultShutdownTimeout = 15 * time.Second
+
+// Preset defines the uniform runtime lifecycle contract for executing and
+// gracefully draining any FireSync migration pipeline mode.
+// See PresetSpec for the immutable declarative definition of a pipeline mode.
+type Preset interface {
+	// Start executes the pipeline once and blocks until completion, stop/cancellation,
+	// or failure. Implementations are single-use.
+	Start(ctx context.Context, env *phase.ExecutionEnv) error
+
+	// Stop is safe to call before Start, concurrently with Start, or idempotently
+	// after completion. It initiates graceful cancellation and waits for active
+	// execution to drain within min(ctx deadline, effective shutdown timeout)
+	// (defaulting to DefaultShutdownTimeout).
+	Stop(ctx context.Context) error
+}
 
 // StepScope specifies whether a pipeline Step runs once per FireSync process or
 // independently for each configured database job.
@@ -37,65 +58,39 @@ const (
 	StepScopeJob StepScope = "job"
 )
 
-// Step describes a single ordered phase invocation or transition gate in a Preset.
+// Step describes a single ordered phase invocation or transition gate in a PresetSpec.
 type Step struct {
-	Name                    string
-	Scope                   StepScope
-	PhaseID                 phase.ID
-	Gate                    TransitionGate
-	TelemetryPhase          telemetry.Phase
-	SkipOnManifestCompleted bool
-	SkipIfValidResumeToken  bool
-	OptionalAutoRetryDLQ    bool
-	Retry                   *phase.RetryOptions
+	Name           string
+	Scope          StepScope
+	PhaseID        phase.ID
+	Gate           TransitionGate
+	TelemetryPhase telemetry.Phase
 }
 
-// Preset declares the lifecycle policy and ordered steps for a config.Mode.
-type Preset struct {
+// PresetSpec declares the immutable lifecycle policy and ordered steps for a v1.0 config.Mode.
+// Use a Runner to instantiate a runtime Preset from a PresetSpec.
+type PresetSpec struct {
 	Mode                  config.Mode
 	Name                  string
 	Bounded               bool
 	CancelSiblingsOnError bool
-
-	// AllowEpochReset reports whether a job may advance its 1-based logical recovery epoch
-	// counter (state.JobManifest.ActiveEpoch, not a timestamp) when a phase emits
-	// phase.SignalResetRecoveryEpoch, leaving earlier epoch directories archived on disk.
-	AllowEpochReset bool
-
-	// RecoveryRestartStep is the job-scoped phase.ID re-entered after a recovery epoch reset;
-	// only used when AllowEpochReset is true.
-	RecoveryRestartStep phase.ID
-
-	Steps []Step
+	Steps                 []Step
 }
 
 // PhaseRegistry maps canonical phase IDs to executable Phase implementations.
 type PhaseRegistry map[phase.ID]phase.Phase
 
-// Shared Step value templates; none hold pointer fields, so struct copies stay isolated.
-var (
-	preflightStep = Step{
-		Name:           "preflight",
-		Scope:          StepScopeProcess,
-		PhaseID:        phase.IDPreflight,
-		TelemetryPhase: telemetry.PhasePreflight,
-	}
-	backfillGateStep = Step{
-		Name:  backfillGateName,
-		Scope: StepScopeJob,
-		Gate:  BackfillGate{},
-	}
-	streamingCDCStep = Step{
-		Name:           "streaming-cdc",
-		Scope:          StepScopeJob,
-		PhaseID:        phase.IDStreamingCDC,
-		TelemetryPhase: telemetry.PhaseStreamingCDC,
-	}
-)
+// Shared Step value template reused across all presets; holds no pointer fields, so struct copies stay isolated.
+var preflightStep = Step{
+	Name:           "preflight",
+	Scope:          StepScopeProcess,
+	PhaseID:        phase.IDPreflight,
+	TelemetryPhase: telemetry.PhasePreflight,
+}
 
-// presetTemplates is the single source of truth for all supported pipeline presets,
-// kept in canonical order for both PresetForMode and AllPresets.
-var presetTemplates = []Preset{
+// presetTemplates is the single source of truth for all supported v1.0 pipeline presets,
+// kept in canonical order for both PresetSpecForMode and AllPresetSpecs.
+var presetTemplates = []PresetSpec{
 	{
 		Mode:    config.ModeCaptureResumeToken,
 		Name:    string(config.ModeCaptureResumeToken),
@@ -103,11 +98,10 @@ var presetTemplates = []Preset{
 		Steps: []Step{
 			preflightStep,
 			{
-				Name:                   "capture-token",
-				Scope:                  StepScopeJob,
-				PhaseID:                phase.IDCaptureToken,
-				TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
-				SkipIfValidResumeToken: false,
+				Name:           "capture-token",
+				Scope:          StepScopeJob,
+				PhaseID:        phase.IDCaptureToken,
+				TelemetryPhase: telemetry.PhaseCaptureResumeToken,
 			},
 		},
 	},
@@ -146,108 +140,64 @@ var presetTemplates = []Preset{
 		CancelSiblingsOnError: true,
 		Steps: []Step{
 			preflightStep,
-			backfillGateStep,
-			streamingCDCStep,
-		},
-	},
-	{
-		Mode:                  config.ModeBackfillAndCDC,
-		Name:                  string(config.ModeBackfillAndCDC),
-		Bounded:               false,
-		CancelSiblingsOnError: true,
-		AllowEpochReset:       true,
-		RecoveryRestartStep:   phase.IDCaptureToken,
-		Steps: []Step{
-			preflightStep,
 			{
-				Name:                   "capture-token",
-				Scope:                  StepScopeJob,
-				PhaseID:                phase.IDCaptureToken,
-				TelemetryPhase:         telemetry.PhaseCaptureResumeToken,
-				SkipIfValidResumeToken: true,
+				Name:  backfillGateName,
+				Scope: StepScopeJob,
+				Gate:  BackfillGate{},
 			},
 			{
-				Name:                    "backfill",
-				Scope:                   StepScopeJob,
-				PhaseID:                 phase.IDBackfill,
-				TelemetryPhase:          telemetry.PhaseBackfill,
-				SkipOnManifestCompleted: true,
+				Name:           "streaming-cdc",
+				Scope:          StepScopeJob,
+				PhaseID:        phase.IDStreamingCDC,
+				TelemetryPhase: telemetry.PhaseStreamingCDC,
 			},
-			{
-				Name:                 "auto-retry-dlq",
-				Scope:                StepScopeJob,
-				PhaseID:              phase.IDRetryDLQ,
-				TelemetryPhase:       telemetry.PhaseRetryDLQ,
-				OptionalAutoRetryDLQ: true,
-				Retry: &phase.RetryOptions{
-					TargetPhase:   state.DLQPhaseBackfill,
-					ErrorCategory: phase.DLQErrorCategoryTransient,
-				},
-			},
-			backfillGateStep,
-			streamingCDCStep,
 		},
 	},
 }
 
-// PresetForMode returns a deep-copied Preset for the given config.Mode.
+// PresetSpecForMode returns a deep-copied PresetSpec for the given v1.0 config.Mode.
 //
-// Matching is strict without whitespace trimming or case folding. Mutating the
-// returned Preset's Steps slice, step fields, or Retry pointers never affects
-// subsequent calls to PresetForMode or AllPresets.
-func PresetForMode(mode config.Mode) (Preset, error) {
+// Matching is strict without whitespace trimming or case folding, and legacy
+// backfill-and-cdc mode is rejected. Mutating the returned Steps slice never affects
+// subsequent calls to PresetSpecForMode or AllPresetSpecs.
+func PresetSpecForMode(mode config.Mode) (PresetSpec, error) {
 	for _, p := range presetTemplates {
 		if p.Mode == mode {
-			return clonePreset(p), nil
+			return clonePresetSpec(p), nil
 		}
 	}
-	return Preset{}, fmt.Errorf("unsupported pipeline mode %q", mode)
+	return PresetSpec{}, fmt.Errorf("unsupported pipeline mode %q", mode)
 }
 
-// AllPresets returns all supported pipeline presets in canonical order
-// (capture-resume-token, backfill-only, retry-dlq, cdc-only, backfill-and-cdc).
+// AllPresetSpecs returns all supported v1.0 pipeline preset specs in canonical order
+// (capture-resume-token, backfill-only, retry-dlq, cdc-only).
 //
-// Every returned Preset is deeply copied so caller mutations to the slice,
-// Steps, or Retry options never affect subsequent calls.
-func AllPresets() []Preset {
-	out := make([]Preset, len(presetTemplates))
+// Every returned PresetSpec is deeply copied so caller mutations to the slice or
+// Steps never affect subsequent calls.
+func AllPresetSpecs() []PresetSpec {
+	out := make([]PresetSpec, len(presetTemplates))
 	for i, p := range presetTemplates {
-		out[i] = clonePreset(p)
+		out[i] = clonePresetSpec(p)
 	}
 	return out
 }
 
-func clonePreset(src Preset) Preset {
+func clonePresetSpec(src PresetSpec) PresetSpec {
 	cloned := src
-	if src.Steps != nil {
-		steps := make([]Step, len(src.Steps))
-		for i, s := range src.Steps {
-			if s.Retry != nil {
-				retryCopy := *s.Retry
-				s.Retry = &retryCopy
-			}
-			steps[i] = s
-		}
-		cloned.Steps = steps
-	}
+	cloned.Steps = slices.Clone(src.Steps)
 	return cloned
 }
 
-// RequiredPhaseIDs returns the unique phase.IDs needed to execute p under the
-// given autoRetryBackfillDLQ and dryRun flags.
+// RequiredPhaseIDs returns the unique phase.IDs needed to execute p.
 //
 // Always returns a non-nil slice (empty when no steps require a phase). Blank
-// PhaseIDs (such as gate-only steps) and OptionalAutoRetryDLQ steps when
-// !autoRetryBackfillDLQ || dryRun are omitted; remaining IDs are deduplicated
+// PhaseIDs (such as gate-only steps) are omitted; remaining IDs are deduplicated
 // while preserving first-seen step order.
-func (p Preset) RequiredPhaseIDs(autoRetryBackfillDLQ, dryRun bool) []phase.ID {
+func (p PresetSpec) RequiredPhaseIDs() []phase.ID {
 	required := make([]phase.ID, 0, len(p.Steps))
 	seen := make(map[phase.ID]struct{}, len(p.Steps))
 	for _, step := range p.Steps {
 		if step.PhaseID == "" {
-			continue
-		}
-		if step.OptionalAutoRetryDLQ && (!autoRetryBackfillDLQ || dryRun) {
 			continue
 		}
 		if _, exists := seen[step.PhaseID]; exists {
@@ -259,14 +209,14 @@ func (p Preset) RequiredPhaseIDs(autoRetryBackfillDLQ, dryRun bool) []phase.ID {
 	return required
 }
 
-// ValidateForPreset verifies that every phase required by p under the given
-// autoRetryBackfillDLQ and dryRun flags is registered with a non-nil Phase.
+// ValidateForPreset verifies that every phase required by p is registered with
+// a non-nil Phase implementation.
 //
 // Safe to call on a nil PhaseRegistry map. Uses a standard Go interface == nil
 // check for registered entries, reports missing or nil phases in deterministic
 // step order, and permits extra registered phases not required by p.
-func (r PhaseRegistry) ValidateForPreset(p Preset, autoRetryBackfillDLQ, dryRun bool) error {
-	required := p.RequiredPhaseIDs(autoRetryBackfillDLQ, dryRun)
+func (r PhaseRegistry) ValidateForPreset(p PresetSpec) error {
+	required := p.RequiredPhaseIDs()
 	var missing []string
 	for _, id := range required {
 		impl, ok := r[id]
