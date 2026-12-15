@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package phase defines the shared execution contract, identifiers, signals,
+// Package phase defines the shared execution contract, identifiers,
 // and per-job execution environment for FireSync migration phases.
 package phase
 
@@ -51,15 +51,6 @@ const (
 	Interrupted Status = "interrupted"
 )
 
-// Signal instructs the pipeline runner to perform a lifecycle transition after a Phase returns.
-type Signal string
-
-// Canonical pipeline control signals. An omitted PhaseResult.Signal defaults to SignalNone.
-const (
-	SignalNone               Signal = ""
-	SignalResetRecoveryEpoch Signal = "reset_recovery_epoch"
-)
-
 // Canonical DLQ error categories. These intentionally mirror pkg/migration.DLQCategory*
 // so internal/phase remains decoupled from legacy pkg/migration until it is removed.
 const (
@@ -68,11 +59,10 @@ const (
 	DLQErrorCategoryUnknown   = "unknown"
 )
 
-// PhaseResult captures the outcome, optional control signal, and non-negative failure
-// count reported by a Phase.Run call. FailedCount must be >= 0 (0 when none failed).
+// PhaseResult captures the outcome and non-negative failure count reported by a Phase.Run call.
+// FailedCount must be >= 0 (0 when none failed).
 type PhaseResult struct {
 	Status      Status
-	Signal      Signal
 	FailedCount int64
 	Reason      string
 }
@@ -103,34 +93,29 @@ type RetryOptions struct {
 // remain read-only or concurrency-safe; Job is shallow-copied, so any nested slices on Job
 // (such as Target.Collections and Target.Indexes) remain shared read-only across clones.
 type ExecutionEnv struct {
-	// JobID is the canonical UUID of the active database job ("" for process-scoped steps).
+	// JobID is the canonical UUID v4 of the active database job ("" for process steps).
 	JobID string
 
-	// Job holds the database mapping configuration for the active job (shallow-copied;
-	// nested slices remain shared read-only).
+	// Job holds the shallow-copied database mapping for the active job
+	// (nested slices remain shared read-only).
 	Job config.DatabasePair
 
 	// Epoch is the job's 1-based (>= 1) logical baseline counter (not a timestamp),
-	// matching state.JobManifest.ActiveEpoch (0 for process-scoped steps). It stays unchanged
-	// across normal restarts and resumes and advances only on a recovery epoch reset.
+	// matching state.JobManifest.ActiveEpoch (0 for process steps). It remains unchanged
+	// across restarts and advances only on explicit `firesync reset` archival.
 	Epoch int
 
-	// AllowEpochReset reports whether the phase may emit SignalResetRecoveryEpoch for this
-	// job under the active mode, dry-run setting, and remaining per-process reset budget.
-	AllowEpochReset bool
-
-	Mode                 config.Mode
-	Config               *config.Config
-	Store                *state.StateStore
-	DLQ                  DLQInspector
-	Telemetry            telemetry.Reporter
-	Log                  *logger.Logger
-	WorkDir              string
-	DryRun               bool
-	AutoRetryBackfillDLQ bool
-	CDCStartTimestamp    *primitive.Timestamp
-	ShutdownTimeout      time.Duration
-	Retry                *RetryOptions
+	Mode              config.Mode
+	Config            *config.Config
+	Store             *state.StateStore
+	DLQ               DLQInspector
+	Telemetry         telemetry.Reporter
+	Log               *logger.Logger
+	WorkDir           string
+	DryRun            bool
+	CDCStartTimestamp *primitive.Timestamp
+	ShutdownTimeout   time.Duration
+	Retry             *RetryOptions
 }
 
 // Reporter returns e.Telemetry if non-nil, or telemetry.NoopReporter{} when e or e.Telemetry
@@ -168,11 +153,11 @@ func (e *ExecutionEnv) Logger() *logger.Logger {
 	return e.Log
 }
 
-// ForJob returns a job-scoped copy of e with JobID, Job, Epoch, and AllowEpochReset set
-// verbatim (without trimming or validating jobID, or clamping non-positive epoch). When e is
-// nil, it starts from a zero-value ExecutionEnv. Non-nil Retry and CDCStartTimestamp pointers
-// are copied into fresh allocations (nil remains nil); Job is shallow-copied.
-func (e *ExecutionEnv) ForJob(jobID string, job config.DatabasePair, epoch int, allowEpochReset bool) *ExecutionEnv {
+// ForJob returns a job-scoped clone of e with JobID, Job, and Epoch set verbatim
+// (without trimming/validating jobID or clamping non-positive epoch), starting from a
+// zero-value ExecutionEnv when e is nil. Non-nil Retry and CDCStartTimestamp pointers are
+// copied into fresh allocations (nil remains nil); Job is shallow-copied.
+func (e *ExecutionEnv) ForJob(jobID string, job config.DatabasePair, epoch int) *ExecutionEnv {
 	var clone ExecutionEnv
 	if e != nil {
 		clone = *e
@@ -188,6 +173,5 @@ func (e *ExecutionEnv) ForJob(jobID string, job config.DatabasePair, epoch int, 
 	clone.JobID = jobID
 	clone.Job = job
 	clone.Epoch = epoch
-	clone.AllowEpochReset = allowEpochReset
 	return &clone
 }
