@@ -176,7 +176,7 @@ A complete file that sets every top-level option is in [`sample_config.json`](..
 
 ## Checkpointing
 
-FireSync saves its progress to files in the working directory so it can resume after an interruption. A checkpoint is saved when **either** condition is met, whichever comes first.
+FireSync saves its progress to files in the working directory inside a hidden `.firesync/` directory (configurable via `-state-dir`) so it can resume after an interruption. A checkpoint is saved when **either** condition is met, whichever comes first.
 
 | Key | Default | Description |
 |---|---|---|

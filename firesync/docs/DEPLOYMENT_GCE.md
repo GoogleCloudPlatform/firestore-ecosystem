@@ -195,7 +195,7 @@ To leave the session running, press `Ctrl+B`, then `D`. After you reconnect to t
 
 ## 8. State files
 
-FireSync keeps its state files (resume tokens, backfill checkpoints, and the dead letter queue) in the directory it runs in, on the VM's boot disk. Keep the VM until after cutover: deleting it deletes the boot disk, and the state files and logs with it. The [Architecture](ARCHITECTURE.md#state-files) page lists the files.
+FireSync keeps its state files (resume tokens, backfill checkpoints, and the dead letter queue) inside `.firesync/` in the directory it runs in, on the VM's boot disk (configurable via `-state-dir`). Keep the VM until after cutover: deleting it deletes the boot disk, and the state files and logs with it. The [Architecture](ARCHITECTURE.md#state-files) page lists the files.
 
 ## 9. Clean up
 

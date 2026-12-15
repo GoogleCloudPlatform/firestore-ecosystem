@@ -96,7 +96,7 @@ func SavePartitionCheckpoint(filePath string, checkpoint *PartitionCheckpoint) e
 	}
 
 	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 

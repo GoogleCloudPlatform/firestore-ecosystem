@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -35,12 +36,24 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
+// DefaultStateDir is the default hidden directory in the working directory used
+// for FireSync runtime state files (checkpoints, resume tokens, initial
+// migration state, dead letter queues, and the advisory lock).
+const DefaultStateDir = ".firesync"
+
+// stateDirPerm is the owner-only directory permission applied when lazily
+// creating the runtime state directory.
+const stateDirPerm = 0o700
+
 // Migrator handles the migration and replication process
 type Migrator struct {
 	config        *config.Config
 	log           *logger.Logger
 	LiveStartTime *primitive.Timestamp
 	DryRun        bool
+	// CheckpointDir sets the directory for all per-run runtime state files
+	// (backfill checkpoints, resume tokens, initial migration state, and DLQ
+	// files). When blank, it defaults to DefaultStateDir (".firesync").
 	CheckpointDir string
 	// queueReports lists the dead letter queue files that the current backfill-only run wrote
 	// to, with the number of documents written to each. backfillDatabasePair appends to it and
@@ -59,12 +72,16 @@ type backfillQueueReport struct {
 	count int64
 }
 
-// getCheckpointDir returns the configured checkpoint directory, defaulting to current directory if unset.
+// getCheckpointDir returns the configured state directory, defaulting to
+// DefaultStateDir when blank.
+// Blankness is checked with strings.TrimSpace, while non-blank paths are passed
+// verbatim to filepath.Clean (matching parseCLI) so advisory lock acquisition
+// and migrator state paths always resolve to the exact same directory.
 func (m *Migrator) getCheckpointDir() string {
-	if m.CheckpointDir != "" {
-		return m.CheckpointDir
+	if strings.TrimSpace(m.CheckpointDir) == "" {
+		return DefaultStateDir
 	}
-	return "."
+	return filepath.Clean(m.CheckpointDir)
 }
 
 // NewMigrator creates a new migrator
@@ -225,17 +242,17 @@ func (m *Migrator) runLiveReplication(ctx context.Context, mode config.Mode) err
 // For single database pair configs, it uses the legacy "global" naming for backward compatibility
 func (m *Migrator) getCheckpointPath(prefix string, pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return fmt.Sprintf("%s-global.json", prefix)
+		return filepath.Join(m.getCheckpointDir(), fmt.Sprintf("%s-global.json", prefix))
 	}
-	return fmt.Sprintf("%s-pair%d.json", prefix, pairIndex)
+	return filepath.Join(m.getCheckpointDir(), fmt.Sprintf("%s-pair%d.json", prefix, pairIndex))
 }
 
 // getDLQPath generates a per-pair DLQ file path
 func (m *Migrator) getDLQPath(pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return "dlq-global.jsonl"
+		return filepath.Join(m.getCheckpointDir(), "dlq-global.jsonl")
 	}
-	return fmt.Sprintf("dlq-pair%d.jsonl", pairIndex)
+	return filepath.Join(m.getCheckpointDir(), fmt.Sprintf("dlq-pair%d.jsonl", pairIndex))
 }
 
 // checkNoQueuedBackfillFailures returns an error if the dead letter queue of any database pair
@@ -262,9 +279,9 @@ func (m *Migrator) checkNoQueuedBackfillFailures() error {
 // getInitialMigrationStatePath generates a per-pair initial migration state file path
 func (m *Migrator) getInitialMigrationStatePath(pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return "initialMigrationState-global.json"
+		return filepath.Join(m.getCheckpointDir(), "initialMigrationState-global.json")
 	}
-	return fmt.Sprintf("initialMigrationState-pair%d.json", pairIndex)
+	return filepath.Join(m.getCheckpointDir(), fmt.Sprintf("initialMigrationState-pair%d.json", pairIndex))
 }
 
 // captureResumeToken connects to the source database, captures the current Change Stream resume token,

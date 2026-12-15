@@ -20,12 +20,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -34,6 +36,7 @@ const (
 	programName = "firesync"
 
 	flagConfig                    = "config"
+	flagStateDir                  = "state-dir"
 	flagMode                      = "mode"
 	flagLogLevel                  = "log-level"
 	flagLogFile                   = "log-file"
@@ -63,6 +66,7 @@ var (
 // cliOptions holds parsed and validated command-line options for FireSync.
 type cliOptions struct {
 	ConfigPath                string
+	StateDir                  string
 	Mode                      config.Mode
 	LogLevel                  string
 	LogFile                   string
@@ -83,6 +87,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	fs.Usage = func() {}
 
 	configPath := fs.String(flagConfig, config.DefaultConfigPath, "Path to configuration file")
+	stateDir := fs.String(flagStateDir, migration.DefaultStateDir, "Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock)")
 	modeFlag := fs.String(flagMode, string(config.ModeBackfillOnly),
 		fmt.Sprintf("Operation mode: '%s', '%s', '%s', or '%s'",
 			config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken))
@@ -112,6 +117,10 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	}
 	if fs.NArg() > 0 {
 		return cliOptions{}, false, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
+	}
+
+	if strings.TrimSpace(*stateDir) == "" {
+		return cliOptions{}, false, fmt.Errorf("invalid -%s: path must not be empty", flagStateDir)
 	}
 
 	var allowNonLoopbackFlag *bool
@@ -176,7 +185,11 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	}
 
 	return cliOptions{
-		ConfigPath:                *configPath,
+		ConfigPath: *configPath,
+		// Check blankness with strings.TrimSpace above, then pass non-blank paths
+		// verbatim to filepath.Clean (matching Migrator.getCheckpointDir) so
+		// advisory lock acquisition and migrator state paths never diverge.
+		StateDir:                  filepath.Clean(*stateDir),
 		Mode:                      mode,
 		LogLevel:                  logLevel,
 		LogFile:                   *logFile,
@@ -201,6 +214,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "Options:\n")
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
 	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
+	fmt.Fprintf(w, "  -%s string\n", flagStateDir)
+	fmt.Fprintf(w, "        Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock) (default %q)\n", migration.DefaultStateDir)
 	fmt.Fprintf(w, "  -%s string\n", flagMode)
 	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', or '%s' (default %q)\n",
 		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeBackfillOnly)

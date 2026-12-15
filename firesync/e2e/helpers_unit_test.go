@@ -90,32 +90,46 @@ func TestExtractActiveBackfillSplits(t *testing.T) {
 }
 
 func TestResetLivePhaseCheckpoints(t *testing.T) {
-	dir := t.TempDir()
-	toRemove := []string{
-		"initialMigrationState-global.json",
-		"resumeToken-global.json",
-		"resumeToken-global-0.json",
-	}
-	toKeep := []string{
-		"backfill-checkpoint-db.coll-0-of-4.json",
-		"config.json",
-	}
-	for _, name := range append(toRemove, toKeep...) {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {
-			t.Fatalf("os.WriteFile(%q): %v", name, err)
+	t.Run("removes_live_phase_files_in_default_state_dir_only", func(t *testing.T) {
+		dir := t.TempDir()
+		stateDir := defaultStateDir(dir)
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("os.MkdirAll(%q): %v", stateDir, err)
 		}
-	}
+		toRemove := []string{
+			filepath.Join(stateDir, "initialMigrationState-global.json"),
+			filepath.Join(stateDir, "resumeToken-global.json"),
+			filepath.Join(stateDir, "resumeToken-global-0.json"),
+		}
+		toKeep := []string{
+			filepath.Join(stateDir, "backfill-checkpoint-db.coll-0-of-4.json"),
+			filepath.Join(dir, "config.json"),
+		}
+		for _, path := range append(toRemove, toKeep...) {
+			if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+				t.Fatalf("os.WriteFile(%q): %v", path, err)
+			}
+		}
 
-	resetLivePhaseCheckpoints(t, dir)
+		resetLivePhaseCheckpoints(t, dir)
 
-	for _, name := range toRemove {
-		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-			t.Errorf("expected %q to be removed, stat err = %v", name, err)
+		for _, path := range toRemove {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("expected %q to be removed, stat err = %v", path, err)
+			}
 		}
-	}
-	for _, name := range toKeep {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-			t.Errorf("expected %q to be preserved, stat err = %v", name, err)
+		for _, path := range toKeep {
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("expected %q to be preserved, stat err = %v", path, err)
+			}
 		}
-	}
+	})
+
+	t.Run("missing_state_dir_is_noop", func(t *testing.T) {
+		dir := t.TempDir()
+		resetLivePhaseCheckpoints(t, dir)
+		if _, err := os.Stat(defaultStateDir(dir)); !os.IsNotExist(err) {
+			t.Fatalf("expected missing state dir to remain absent, stat err = %v", err)
+		}
+	})
 }

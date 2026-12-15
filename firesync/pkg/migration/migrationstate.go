@@ -64,7 +64,7 @@ func LoadInitialMigrationState(filePath string) (*InitialMigrationState, error) 
 // SaveInitialMigrationState saves the initial migration state to a file
 func SaveInitialMigrationState(filePath string, status string, failedCount int64) error {
 	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 

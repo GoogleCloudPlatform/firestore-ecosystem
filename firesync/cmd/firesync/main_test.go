@@ -773,7 +773,9 @@ func TestNewMigratorWiresOptions(t *testing.T) {
 	cfg := &config.Config{}
 	log := logger.New()
 	ts := &primitive.Timestamp{T: 1716234000, I: 1}
+	stateDir := filepath.Join("custom", "state")
 	opts := cliOptions{
+		StateDir:          stateDir,
 		CDCStartTimestamp: ts,
 		DryRun:            true,
 	}
@@ -787,6 +789,9 @@ func TestNewMigratorWiresOptions(t *testing.T) {
 	}
 	if !m.DryRun {
 		t.Error("m.DryRun = false, want true")
+	}
+	if m.CheckpointDir != stateDir {
+		t.Errorf("m.CheckpointDir = %q, want %q", m.CheckpointDir, stateDir)
 	}
 }
 
@@ -1430,9 +1435,9 @@ func TestRunDirLock(t *testing.T) {
 		cfgPath := writeTestConfig(t, "")
 		metricsPath := filepath.Join(t.TempDir(), "status.json")
 
-		heldLock, err := migration.AcquireDirLock(".")
+		heldLock, err := migration.AcquireDirLock(migration.DefaultStateDir)
 		if err != nil {
-			t.Fatalf("AcquireDirLock(\".\") error = %v", err)
+			t.Fatalf("AcquireDirLock(%q) error = %v", migration.DefaultStateDir, err)
 		}
 		defer func() { _ = heldLock.Release() }()
 
@@ -1517,10 +1522,12 @@ func TestRunDirLock(t *testing.T) {
 		cfgPath := writeTestConfig(t, "")
 
 		var duringRunErr error
+		var seenCheckpointDir string
 		deps := runDeps{
 			maximizeFDLimit: func(*logger.Logger) {},
-			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
-				unexpected, err := migration.AcquireDirLock(".")
+			runMigrator: func(_ context.Context, m *migration.Migrator, _ *config.Config, _ cliOptions, _ *logger.Logger) error {
+				seenCheckpointDir = m.CheckpointDir
+				unexpected, err := migration.AcquireDirLock(migration.DefaultStateDir)
 				if unexpected != nil {
 					_ = unexpected.Release()
 				}
@@ -1532,16 +1539,112 @@ func TestRunDirLock(t *testing.T) {
 		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only"}, &stdout, nil, deps); err != nil {
 			t.Fatalf("runWithDeps error = %v, want nil", err)
 		}
+		if seenCheckpointDir != migration.DefaultStateDir {
+			t.Errorf("m.CheckpointDir = %q, want %q", seenCheckpointDir, migration.DefaultStateDir)
+		}
 		if !errors.Is(duringRunErr, migration.ErrDirLockHeld) {
-			t.Fatalf("AcquireDirLock(\".\") inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", duringRunErr)
+			t.Fatalf("AcquireDirLock(%q) inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", migration.DefaultStateDir, duringRunErr)
 		}
 
-		reacquired, err := migration.AcquireDirLock(".")
+		info, err := os.Stat(migration.DefaultStateDir)
 		if err != nil {
-			t.Fatalf("AcquireDirLock(\".\") after runWithDeps error = %v, want nil", err)
+			t.Fatalf("os.Stat(%q) error = %v", migration.DefaultStateDir, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("%q is not a directory", migration.DefaultStateDir)
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o700 {
+				t.Errorf("%q perm = %#o, want 0700", migration.DefaultStateDir, perm)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(migration.DefaultStateDir, migration.DirLockFileName)); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v", filepath.Join(migration.DefaultStateDir, migration.DirLockFileName), err)
+		}
+		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(root %q) error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
+		}
+
+		reacquired, err := migration.AcquireDirLock(migration.DefaultStateDir)
+		if err != nil {
+			t.Fatalf("AcquireDirLock(%q) after runWithDeps error = %v, want nil", migration.DefaultStateDir, err)
 		}
 		if err := reacquired.Release(); err != nil {
 			t.Fatalf("Release() error = %v", err)
+		}
+	})
+
+	t.Run("custom_state_dir_creates_isolated_dir_and_wires_migrator", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		for _, tc := range []struct {
+			name    string
+			flagVal string
+			wantDir string
+		}{
+			{name: "cleaned_relative_path", flagVal: "./custom/state/", wantDir: filepath.Join("custom", "state")},
+			{name: "leading_whitespace_path", flagVal: " run1", wantDir: " run1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout bytes.Buffer
+				cfgPath := writeTestConfig(t, "")
+				wantDir := tc.wantDir
+
+				var duringRunErr error
+				var seenCheckpointDir string
+				deps := runDeps{
+					maximizeFDLimit: func(*logger.Logger) {},
+					runMigrator: func(_ context.Context, m *migration.Migrator, _ *config.Config, _ cliOptions, _ *logger.Logger) error {
+						seenCheckpointDir = m.CheckpointDir
+						unexpected, err := migration.AcquireDirLock(wantDir)
+						if unexpected != nil {
+							_ = unexpected.Release()
+						}
+						duringRunErr = err
+						return nil
+					},
+				}
+
+				args := []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=" + tc.flagVal}
+				if err := runWithDeps(t.Context(), args, &stdout, nil, deps); err != nil {
+					t.Fatalf("runWithDeps error = %v, want nil", err)
+				}
+				if seenCheckpointDir != wantDir {
+					t.Errorf("m.CheckpointDir = %q, want %q", seenCheckpointDir, wantDir)
+				}
+				if !errors.Is(duringRunErr, migration.ErrDirLockHeld) {
+					t.Fatalf("AcquireDirLock(%q) inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", wantDir, duringRunErr)
+				}
+
+				info, err := os.Stat(wantDir)
+				if err != nil {
+					t.Fatalf("os.Stat(%q) error = %v", wantDir, err)
+				}
+				if !info.IsDir() {
+					t.Fatalf("%q is not a directory", wantDir)
+				}
+				if runtime.GOOS != "windows" {
+					if perm := info.Mode().Perm(); perm != 0o700 {
+						t.Errorf("%q perm = %#o, want 0700", wantDir, perm)
+					}
+				}
+				if _, err := os.Stat(filepath.Join(wantDir, migration.DirLockFileName)); err != nil {
+					t.Fatalf("os.Stat(%q) error = %v", filepath.Join(wantDir, migration.DirLockFileName), err)
+				}
+				if _, err := os.Stat(migration.DefaultStateDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", migration.DefaultStateDir, err)
+				}
+				if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("os.Stat(root %q) error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
+				}
+
+				reacquired, err := migration.AcquireDirLock(wantDir)
+				if err != nil {
+					t.Fatalf("AcquireDirLock(%q) after runWithDeps error = %v, want nil", wantDir, err)
+				}
+				if err := reacquired.Release(); err != nil {
+					t.Fatalf("Release() error = %v", err)
+				}
+			})
 		}
 	})
 
@@ -1572,9 +1675,9 @@ func TestRunDirLock(t *testing.T) {
 			t.Fatal("runMigrator called despite telemetry startup failure")
 		}
 
-		reacquired, err := migration.AcquireDirLock(".")
+		reacquired, err := migration.AcquireDirLock(migration.DefaultStateDir)
 		if err != nil {
-			t.Fatalf("AcquireDirLock(\".\") after telemetry failure error = %v, want nil", err)
+			t.Fatalf("AcquireDirLock(%q) after telemetry failure error = %v, want nil", migration.DefaultStateDir, err)
 		}
 		if err := reacquired.Release(); err != nil {
 			t.Fatalf("Release() error = %v", err)
@@ -1591,7 +1694,7 @@ func TestRunDirLock(t *testing.T) {
 		deps := runDeps{
 			maximizeFDLimit: func(*logger.Logger) {},
 			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
-				unexpected, err := migration.AcquireDirLock(".")
+				unexpected, err := migration.AcquireDirLock(migration.DefaultStateDir)
 				if unexpected != nil {
 					_ = unexpected.Release()
 				}
@@ -1605,12 +1708,12 @@ func TestRunDirLock(t *testing.T) {
 			t.Fatalf("runWithDeps error = %v, want errors.Is(_, %v)", err, sentinel)
 		}
 		if !errors.Is(duringRunErr, migration.ErrDirLockHeld) {
-			t.Fatalf("AcquireDirLock(\".\") inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", duringRunErr)
+			t.Fatalf("AcquireDirLock(%q) inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", migration.DefaultStateDir, duringRunErr)
 		}
 
-		reacquired, err := migration.AcquireDirLock(".")
+		reacquired, err := migration.AcquireDirLock(migration.DefaultStateDir)
 		if err != nil {
-			t.Fatalf("AcquireDirLock(\".\") after migrator error = %v, want nil", err)
+			t.Fatalf("AcquireDirLock(%q) after migrator error = %v, want nil", migration.DefaultStateDir, err)
 		}
 		if err := reacquired.Release(); err != nil {
 			t.Fatalf("Release() error = %v", err)
@@ -1636,19 +1739,22 @@ func TestRunDirLock(t *testing.T) {
 		if !migratorCalled {
 			t.Fatal("runMigrator was not called in -dry-run mode")
 		}
+		if _, err := os.Stat(migration.DefaultStateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", migration.DefaultStateDir, err)
+		}
 		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
 		}
 	})
 
-	t.Run("dry_run_succeeds_while_lock_is_held", func(t *testing.T) {
+	t.Run("dry_run_succeeds_while_lock_is_held_and_never_creates_default_state_dir", func(t *testing.T) {
 		requireAdvisoryDirLockSupport(t)
 		var stdout bytes.Buffer
 		cfgPath := writeTestConfig(t, "")
 
-		heldLock, err := migration.AcquireDirLock(".")
+		heldLock, err := migration.AcquireDirLock("other-state")
 		if err != nil {
-			t.Fatalf("AcquireDirLock(\".\") error = %v", err)
+			t.Fatalf("AcquireDirLock(\"other-state\") error = %v", err)
 		}
 		defer func() { _ = heldLock.Release() }()
 
@@ -1662,10 +1768,132 @@ func TestRunDirLock(t *testing.T) {
 		}
 
 		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-dry-run"}, &stdout, nil, deps); err != nil {
-			t.Fatalf("runWithDeps(-dry-run) while lock held error = %v, want nil", err)
+			t.Fatalf("runWithDeps(-dry-run) while other lock held error = %v, want nil", err)
 		}
 		if !migratorCalled {
 			t.Fatal("runMigrator was not called in -dry-run mode")
+		}
+		if _, err := os.Stat(migration.DefaultStateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", migration.DefaultStateDir, err)
+		}
+
+		heldDefaultLock, err := migration.AcquireDirLock(migration.DefaultStateDir)
+		if err != nil {
+			t.Fatalf("AcquireDirLock(%q) error = %v", migration.DefaultStateDir, err)
+		}
+		defer func() { _ = heldDefaultLock.Release() }()
+
+		migratorCalled = false
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-dry-run"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps(-dry-run) while default lock held error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator was not called in -dry-run mode while default lock held")
+		}
+	})
+
+	t.Run("distinct_state_dirs_in_same_cwd_do_not_contend", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		cfgPath := writeTestConfig(t, "")
+
+		runAStarted := make(chan struct{})
+		releaseRunA := make(chan struct{})
+		closeReleaseRunA := sync.OnceFunc(func() { close(releaseRunA) })
+		t.Cleanup(closeReleaseRunA)
+		runAErrCh := make(chan error, 1)
+
+		depsA := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				close(runAStarted)
+				<-releaseRunA
+				return nil
+			},
+		}
+		var stdoutA bytes.Buffer
+		go func() {
+			runAErrCh <- runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=run-a"}, &stdoutA, nil, depsA)
+		}()
+
+		select {
+		case <-runAStarted:
+		case errA := <-runAErrCh:
+			t.Fatalf("run A failed before starting migrator: %v", errA)
+		}
+
+		var stdoutB bytes.Buffer
+		runBCalled := false
+		depsB := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				runBCalled = true
+				return nil
+			},
+		}
+		errB := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=run-b"}, &stdoutB, nil, depsB)
+		closeReleaseRunA()
+		errA := <-runAErrCh
+
+		if errA != nil {
+			t.Fatalf("run A error = %v, want nil", errA)
+		}
+		if errB != nil {
+			t.Fatalf("run B error = %v, want nil", errB)
+		}
+		if !runBCalled {
+			t.Fatal("run B migrator was not called")
+		}
+		if _, err := os.Stat(filepath.Join("run-a", migration.DirLockFileName)); err != nil {
+			t.Fatalf("os.Stat(run-a lock) error = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join("run-b", migration.DirLockFileName)); err != nil {
+			t.Fatalf("os.Stat(run-b lock) error = %v", err)
+		}
+		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(root %q) error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
+		}
+	})
+
+	t.Run("log_file_and_metrics_file_remain_verbatim_with_custom_state_dir", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		const stateDir = "custom-state"
+		const logRel = "verbatim.log"
+		const metricsRel = "verbatim_metrics.json"
+
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				return nil
+			},
+		}
+
+		args := []string{
+			"-config=" + cfgPath,
+			"-mode=backfill-only",
+			"-state-dir=" + stateDir,
+			"-log-file=" + logRel,
+			"-metrics-file=" + metricsRel,
+		}
+		if err := runWithDeps(t.Context(), args, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+
+		if _, err := os.Stat(logRel); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v, want verbatim log file", logRel, err)
+		}
+		if _, err := loadSnapshotFile(metricsRel); err != nil {
+			t.Fatalf("loadSnapshotFile(%q) error = %v, want verbatim metrics file", metricsRel, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, logRel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", filepath.Join(stateDir, logRel), err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, metricsRel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", filepath.Join(stateDir, metricsRel), err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, migration.DirLockFileName)); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v", filepath.Join(stateDir, migration.DirLockFileName), err)
 		}
 	})
 
@@ -1697,6 +1925,9 @@ func TestRunDirLock(t *testing.T) {
 		}
 		if migratorCalled {
 			t.Fatal("runMigrator called despite plaintext rejection")
+		}
+		if _, statErr := os.Stat(migration.DefaultStateDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after plaintext rejection error = %v, want os.ErrNotExist", migration.DefaultStateDir, statErr)
 		}
 	})
 

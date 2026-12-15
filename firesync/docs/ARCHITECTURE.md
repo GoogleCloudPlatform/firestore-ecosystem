@@ -38,17 +38,17 @@ Used when `parallelReadsEnabled` is `true` and the collection has at least `minD
 
 ## Checkpoints and recovery
 
-FireSync stores its progress in files in the working directory.
+FireSync stores its progress in files in the working directory inside a hidden `.firesync/` directory (configurable via `-state-dir`).
 
 ### State files
 
 | File | Written by | Purpose |
 |---|---|---|
-| `resumeToken-global.json`, plus one `resumeToken-global-partition-<i>-of-<n>.json` per change stream partition (`resumeToken-pair<N>` with several database pairs) | `capture-resume-token`, `cdc-only` | Change stream resume token: where CDC starts or continues. Backed up before each update to prevent corruption. |
-| `initialMigrationState-*.json` | `capture-resume-token`, `cdc-only` | Backfill state as CDC sees it. Both modes set it to `skipped`, because the backfill runs separately. |
-| `backfillCheckpoint-<db>-<collection>-partition-*.json` | `backfill-only` | Per-split backfill progress, used to resume an interrupted backfill. |
-| `dlq-global.jsonl` (`dlq-pair<N>.jsonl` with several database pairs) | `backfill-only`, `cdc-only`, `retry-dlq` | Dead letter queue: writes that failed after all retries. Retry them with `-mode=retry-dlq`. |
-| `firesync.lock` | `capture-resume-token`, `backfill-only`, `cdc-only`, `retry-dlq` (skipped with `-dry-run`) | 0-byte advisory OS file lock preventing concurrent FireSync processes in the same working directory from corrupting checkpoints or DLQ files. The OS releases the lock automatically on exit or crash, and the file intentionally stays on disk. Never delete `firesync.lock` while FireSync is running. |
+| `.firesync/resumeToken-global.json`, plus one `.firesync/resumeToken-global-partition-<i>-of-<n>.json` per change stream partition (`.firesync/resumeToken-pair<N>` with several database pairs) | `capture-resume-token`, `cdc-only` | Change stream resume token: where CDC starts or continues. Backed up before each update to prevent corruption. |
+| `.firesync/initialMigrationState-*.json` | `capture-resume-token`, `cdc-only` | Backfill state as CDC sees it. Both modes set it to `skipped`, because the backfill runs separately. |
+| `.firesync/backfillCheckpoint-<db>-<collection>-partition-*.json` | `backfill-only` | Per-split backfill progress, used to resume an interrupted backfill. |
+| `.firesync/dlq-global.jsonl` (`.firesync/dlq-pair<N>.jsonl` with several database pairs) | `backfill-only`, `cdc-only`, `retry-dlq` | Dead letter queue: writes that failed after all retries. Retry them with `-mode=retry-dlq`. |
+| `.firesync/firesync.lock` | `capture-resume-token`, `backfill-only`, `cdc-only`, `retry-dlq` (skipped with `-dry-run`) | 0-byte advisory OS file lock preventing concurrent FireSync processes in the same state directory from corrupting checkpoints or DLQ files. The OS releases the lock automatically on exit or crash, and the file intentionally stays on disk. Never delete `firesync.lock` while FireSync is running. |
 
 ### When checkpoints are saved
 
@@ -98,7 +98,7 @@ What to know:
 What to know:
 
 - **The compatibility report is a checklist, not a test.** It lists the `_id` types and field names that a real test would try, and the settings that transform them. It does not try them against the target.
-- **A `cdc-only` dry run saves state files.** If the working directory has no resume token, it saves one, along with the other CDC state files. Use a separate working directory for dry runs, so they cannot change where the real migration starts.
+- **A `cdc-only` dry run does not write state files or create `.firesync/`.** If the working directory has no resume token, it does not create one or write any state files.
 - **A `backfill-only` dry run also logs `Backfill completed successfully`.** Nothing was copied.
 - With `capture-resume-token`, a dry run checks that a change stream can be opened and saves nothing.
 

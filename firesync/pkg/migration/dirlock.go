@@ -22,13 +22,13 @@ import (
 	"sync"
 )
 
-// DirLockFileName is the advisory lock file created in the working directory.
+// DirLockFileName is the advisory lock file created in the state directory.
 const DirLockFileName = "firesync.lock"
 
 // ErrDirLockHeld indicates another FireSync process already holds the directory lock.
 var ErrDirLockHeld = errors.New("working directory is already locked by another firesync process")
 
-// DirLock represents an acquired exclusive advisory OS lock on a working directory.
+// DirLock represents an acquired exclusive advisory OS lock on a state directory.
 type DirLock struct {
 	mu       sync.Mutex
 	path     string
@@ -36,13 +36,17 @@ type DirLock struct {
 	released bool
 }
 
-// AcquireDirLock opens (or creates with 0600 permissions) firesync.lock inside dir
-// and acquires a non-blocking exclusive advisory OS file lock.
+// AcquireDirLock ensures dir exists (creating it with 0700 permissions if needed),
+// opens (or creates with 0600 permissions) firesync.lock inside dir, and acquires
+// a non-blocking exclusive advisory OS file lock.
 // If another holder already owns the lock, it returns an error wrapping ErrDirLockHeld.
 // An empty dir defaults to "." (the current working directory).
 func AcquireDirLock(dir string) (*DirLock, error) {
 	if dir == "" {
 		dir = "."
+	}
+	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
+		return nil, fmt.Errorf("failed to create lock directory %s: %w", dir, err)
 	}
 	lockPath := filepath.Join(dir, DirLockFileName)
 

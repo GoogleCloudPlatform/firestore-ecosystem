@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -407,19 +409,34 @@ func TestIsSystemErrorContextCanceled(t *testing.T) {
 }
 
 func TestMigratorRejectsRetryDLQDryRun(t *testing.T) {
-	seedDir := func(t *testing.T) (string, map[string][]byte) {
+	seedDir := func(t *testing.T) (string, string, map[string][]byte) {
 		t.Helper()
 		dir := t.TempDir()
 		t.Chdir(dir)
+		stateDir := filepath.Join(dir, DefaultStateDir)
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("os.MkdirAll(%q) error = %v", stateDir, err)
+		}
 		files := map[string][]byte{
 			"dlq-global.jsonl":                  []byte("{\"_id\":\"doc-1\",\"phase\":\"initial\"}\n"),
 			"dlq-global.jsonl.retry-temp":       []byte("{\"_id\":\"doc-0\",\"phase\":\"initial\"}\n"),
 			"initialMigrationState-global.json": []byte("{\"status\":\"completed_with_failures\",\"failedCount\":1}\n"),
 		}
 		for name, content := range files {
-			mustWriteFile(t, name, content)
+			mustWriteFile(t, filepath.Join(stateDir, name), content)
 		}
-		return dir, snapshotDirBytes(t, dir)
+		return dir, stateDir, snapshotDirBytes(t, stateDir)
+	}
+
+	assertRootHasOnlyStateDir := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("os.ReadDir(%q) error = %v", dir, err)
+		}
+		if len(entries) != 1 || entries[0].Name() != DefaultStateDir || !entries[0].IsDir() {
+			t.Fatalf("root dir %q entries changed, want only %q dir", dir, DefaultStateDir)
+		}
 	}
 
 	invalidCfg := func() *config.Config {
@@ -434,7 +451,7 @@ func TestMigratorRejectsRetryDLQDryRun(t *testing.T) {
 	}
 
 	t.Run("Start_rejects_before_compat_check_or_db_dial", func(t *testing.T) {
-		dir, wantFiles := seedDir(t)
+		dir, stateDir, wantFiles := seedDir(t)
 
 		log, logBuf := newBufferedLogger()
 		m := NewMigrator(invalidCfg(), log)
@@ -452,11 +469,12 @@ func TestMigratorRejectsRetryDLQDryRun(t *testing.T) {
 				t.Errorf("log output unexpectedly contains %q (expected guard before compat/DB dial):\n%s", unwanted, logs)
 			}
 		}
-		assertDirUnchanged(t, dir, wantFiles)
+		assertDirUnchanged(t, stateDir, wantFiles)
+		assertRootHasOnlyStateDir(t, dir)
 	})
 
 	t.Run("reprocessDLQ_direct_rejects_without_touching_disk", func(t *testing.T) {
-		dir, wantFiles := seedDir(t)
+		dir, stateDir, wantFiles := seedDir(t)
 
 		cfg := invalidCfg()
 		log, logBuf := newBufferedLogger()
@@ -471,7 +489,8 @@ func TestMigratorRejectsRetryDLQDryRun(t *testing.T) {
 		if logs := logBuf.String(); logs != "" {
 			t.Errorf("reprocessDLQ(DryRun=true) emitted unexpected logs:\n%s", logs)
 		}
-		assertDirUnchanged(t, dir, wantFiles)
+		assertDirUnchanged(t, stateDir, wantFiles)
+		assertRootHasOnlyStateDir(t, dir)
 	})
 }
 
@@ -508,21 +527,76 @@ func TestBackfillOnlyCleanCompletionWithDLQExitsZero(t *testing.T) {
 		t.Errorf("FinalizePhase(DONE) = %q, want %q", got, telemetry.PhaseDone)
 	}
 
-	queued, err := CountQueuedBackfillFailures("dlq-global.jsonl", newDiscardLogger())
+	dlqPath := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+	queued, err := CountQueuedBackfillFailures(dlqPath, newDiscardLogger())
 	if err != nil {
-		t.Fatalf("CountQueuedBackfillFailures(dlq-global.jsonl) error = %v", err)
+		t.Fatalf("CountQueuedBackfillFailures(%q) error = %v", dlqPath, err)
 	}
 	if queued != 1 {
-		t.Errorf("CountQueuedBackfillFailures(dlq-global.jsonl) = %d, want 1", queued)
+		t.Errorf("CountQueuedBackfillFailures(%q) = %d, want 1", dlqPath, queued)
+	}
+	if _, err := os.Stat("dlq-global.jsonl"); !os.IsNotExist(err) {
+		t.Errorf("expected zero root dlq-global.jsonl, stat err = %v", err)
 	}
 
 	logs := logBuf.String()
-	if want := "1 document(s) from this run were written to the dead letter queue (dlq-global.jsonl)"; !strings.Contains(logs, want) {
+	if want := fmt.Sprintf("1 document(s) from this run were written to the dead letter queue (%s)", dlqPath); !strings.Contains(logs, want) {
 		t.Errorf("log output missing %q:\n%s", want, logs)
 	}
 	for _, unwanted := range []string{"Backfill finished with failures", "Backfill completed successfully"} {
 		if strings.Contains(logs, unwanted) {
 			t.Errorf("log output unexpectedly contains %q:\n%s", unwanted, logs)
 		}
+	}
+}
+
+func TestBackfillOnlyCustomCheckpointDirIsolatesDLQ(t *testing.T) {
+	t.Chdir(t.TempDir())
+	customDir := filepath.Join(t.TempDir(), "custom-state")
+	var insertCalls atomic.Int32
+	srcDB, dstDB := newMockDBPair(t,
+		newScanCursorHandler("src0", "items", []any{"doc-0", "doc-1"}, false, nil),
+		func(_ context.Context, cmdName string, _ bson.Raw, _ int) bson.D {
+			if cmdName == "insert" {
+				if insertCalls.Add(1) == 1 {
+					return rejectedWriteReply(1, 1, "simulated rejection")
+				}
+				return rejectedWriteReply(0, 0, "simulated rejection")
+			}
+			return bson.D{{Key: "ok", Value: 1}}
+		},
+	)
+
+	cfg := newBaseTestConfig(1)
+	colls := []config.CollectionConfig{{SourceCollection: "items", TargetCollection: "items"}}
+	log, logBuf := newBufferedLogger()
+	m := NewMigrator(cfg, log)
+	m.CheckpointDir = customDir
+	m.processPairFn = func(ctx context.Context, pair config.DatabasePair, pairIndex int, mode config.Mode) error {
+		_, bf := m.newPairStatsManagers(mode, pair, time.Hour)
+		m.registerPairStats(pairIndex, bf, nil)
+		return m.backfillDatabasePair(ctx, srcDB, dstDB, pair, pairIndex, colls, bf)
+	}
+
+	if err := m.Start(t.Context(), config.ModeBackfillOnly); err != nil {
+		t.Fatalf("Migrator.Start(%q) error = %v", config.ModeBackfillOnly, err)
+	}
+
+	dlqPath := filepath.Join(customDir, "dlq-global.jsonl")
+	queued, err := CountQueuedBackfillFailures(dlqPath, newDiscardLogger())
+	if err != nil {
+		t.Fatalf("CountQueuedBackfillFailures(%q) error = %v", dlqPath, err)
+	}
+	if queued != 1 {
+		t.Errorf("CountQueuedBackfillFailures(%q) = %d, want 1", dlqPath, queued)
+	}
+	if _, err := os.Stat("dlq-global.jsonl"); !os.IsNotExist(err) {
+		t.Errorf("expected zero root dlq-global.jsonl, stat err = %v", err)
+	}
+	if _, err := os.Stat(DefaultStateDir); !os.IsNotExist(err) {
+		t.Errorf("expected zero default state dir %q when custom CheckpointDir is set, stat err = %v", DefaultStateDir, err)
+	}
+	if want := fmt.Sprintf("1 document(s) from this run were written to the dead letter queue (%s)", dlqPath); !strings.Contains(logBuf.String(), want) {
+		t.Errorf("log output missing %q:\n%s", want, logBuf.String())
 	}
 }

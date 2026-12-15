@@ -69,14 +69,16 @@ func TestFireSyncBackfillOnlyE2E(t *testing.T) {
 	}
 
 	// backfill-only must not leave CDC state behind: no resume token and no
-	// initial migration state file.
-	for _, pattern := range []string{"resumeToken*.json", "initialMigrationState-*.json"} {
-		matches, err := filepath.Glob(filepath.Join(workDir, pattern))
-		if err != nil {
-			t.Fatalf("filepath.Glob(%q): %v", pattern, err)
-		}
-		if len(matches) > 0 {
-			t.Errorf("firesync -mode=backfill-only wrote CDC state files matching %q: %v\nfiresync output:\n%s", pattern, matches, redactedOut)
+	// initial migration state file in either workDir or defaultStateDir(workDir).
+	for _, dir := range []string{workDir, defaultStateDir(workDir)} {
+		for _, pattern := range []string{"resumeToken*", "initialMigrationState*"} {
+			matches, err := filepath.Glob(filepath.Join(dir, pattern))
+			if err != nil {
+				t.Fatalf("filepath.Glob(%q): %v", pattern, err)
+			}
+			if len(matches) > 0 {
+				t.Errorf("firesync -mode=backfill-only wrote CDC state files matching %q in %q: %v\nfiresync output:\n%s", pattern, dir, matches, redactedOut)
+			}
 		}
 	}
 	// A backfill in which every write succeeds puts nothing in the dead letter queue.
@@ -111,13 +113,14 @@ func TestFireSyncBackfillOnlyE2E(t *testing.T) {
 	})
 }
 
-// queuedBackfillFailures returns the number of documents in workDir's dead letter queue that
-// failed during the backfill and have not been retried successfully since.
+// queuedBackfillFailures returns the number of documents in workDir's default state
+// directory dead letter queue that failed during the backfill and have not been retried
+// successfully since.
 func queuedBackfillFailures(t *testing.T, workDir string) int {
 	t.Helper()
 	log := logger.New()
 	log.SetOutput(io.Discard)
-	dlqPath := filepath.Join(workDir, "dlq-global.jsonl")
+	dlqPath := filepath.Join(defaultStateDir(workDir), "dlq-global.jsonl")
 	count, err := migration.CountQueuedBackfillFailures(dlqPath, log)
 	if err != nil {
 		t.Fatalf("CountQueuedBackfillFailures(%q): %v", dlqPath, err)

@@ -150,7 +150,7 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 	}
 
 	if !opts.DryRun {
-		dirLock, err := deps.acquireDirLock(".")
+		dirLock, err := deps.acquireDirLock(opts.StateDir)
 		if err != nil {
 			log.Errorf("Failed to acquire working directory lock: %v", err)
 			return err
@@ -256,6 +256,7 @@ func newMigrator(cfg *config.Config, opts cliOptions, log *logger.Logger) *migra
 	m := migration.NewMigrator(cfg, log)
 	m.LiveStartTime = opts.CDCStartTimestamp
 	m.DryRun = opts.DryRun
+	m.CheckpointDir = opts.StateDir
 	return m
 }
 

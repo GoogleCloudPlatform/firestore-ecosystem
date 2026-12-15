@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -79,6 +80,11 @@ type DLQWriter struct {
 // NewDLQWriter creates a new DLQ writer that appends to the given file path.
 // The file is created if it doesn't exist, or appended to if it does.
 func NewDLQWriter(filePath string, log *logger.Logger) (*DLQWriter, error) {
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, stateDirPerm); err != nil {
+		return nil, fmt.Errorf("failed to create DLQ directory %s: %w", dir, err)
+	}
+
 	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open DLQ file %s: %w", filePath, err)
