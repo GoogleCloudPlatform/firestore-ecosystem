@@ -37,8 +37,6 @@ type SliceComparator interface {
 	CompareSlice(ctx context.Context, srcColl, tgtColl *mongo.Collection, filter bson.D) SliceResult
 }
 
-var idOnlyProj = bson.D{{Key: "_id", Value: 1}}
-
 type idRecord struct {
 	ID    any
 	IDKey string

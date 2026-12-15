@@ -23,10 +23,10 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// BatchInIDComparator verifies _id presence from Source to Target without requiring
-// a custom `_id ASC` index on Target Firestore Enterprise: it streams Source `_id`s
-// in batches for a slice and checks existence in Target via `{_id: {$in: [...]}}`
-// lookups with `{_id: 1}` projection.
+// BatchInIDComparator verifies Source documents against Target without requiring
+// a custom `_id ASC` index on Target Firestore Enterprise: it streams full Source
+// documents in batches for a slice and fetches matching Target documents via
+// `{_id: {$in: [...]}}` lookups, comparing `_id` presence in this first phase.
 type BatchInIDComparator struct {
 	BatchSize int
 }
@@ -41,7 +41,8 @@ func NewBatchInIDComparator(batchSize int) *BatchInIDComparator {
 
 type idBatchLookupFn func(ctx context.Context, ids []any) (map[string]struct{}, error)
 
-// CompareSlice streams source _ids matching filter and checks each batch against target via $in.
+// CompareSlice streams full source documents matching filter, fetches matching full
+// target documents via $in, and compares _id presence.
 func (c *BatchInIDComparator) CompareSlice(
 	ctx context.Context,
 	srcColl *mongo.Collection,
@@ -54,7 +55,6 @@ func (c *BatchInIDComparator) CompareSlice(
 	}
 
 	srcFindOpts := options.Find().
-		SetProjection(idOnlyProj).
 		SetCollation(&options.Collation{Locale: "simple"}).
 		SetBatchSize(int32(batchSize))
 
@@ -68,7 +68,6 @@ func (c *BatchInIDComparator) CompareSlice(
 	lookupTargetIDs := func(ctx context.Context, ids []any) (map[string]struct{}, error) {
 		inFilter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}
 		tgtOpts := options.Find().
-			SetProjection(idOnlyProj).
 			SetBatchSize(int32(len(ids)))
 		tgtCur, err := tgtColl.Find(ctx, inFilter, tgtOpts)
 		if err != nil {
