@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,65 +30,38 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
-	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-const (
-	// DefaultRecoveryEpochRetryBudget is the default per-job, per-run limit on
-	// recovery epoch rollovers when RunRequest.RecoveryEpochRetryBudget is nil.
-	// It defaults to 0 (fail-closed) unless explicitly opted in.
-	DefaultRecoveryEpochRetryBudget = 0
-
-	// DefaultShutdownTimeout is substituted whenever RunRequest.ShutdownTimeout is <= 0.
-	DefaultShutdownTimeout = 15 * time.Second
-)
-
 var (
-	// ErrRecoveryEpochBudgetExhausted reports that a job requested a recovery epoch
-	// rollover after exhausting its per-run retry budget.
-	ErrRecoveryEpochBudgetExhausted = errors.New("recovery epoch retry budget exhausted")
-
-	// ErrEpochResetNotAllowed reports that a phase emitted SignalResetRecoveryEpoch
-	// during a process-scoped step or in a pipeline mode that disallows epoch resets.
-	ErrEpochResetNotAllowed = errors.New("recovery epoch reset is not allowed for this pipeline mode")
-
-	// ErrEpochResetDryRun reports that a phase emitted SignalResetRecoveryEpoch
-	// while executing in dry-run mode.
-	ErrEpochResetDryRun = errors.New("recovery epoch reset is not allowed during dry run")
-
-	// ErrInvalidResumeState reports that a step marked completed in the manifest
-	// with SkipOnManifestCompleted has no valid active change stream resume token.
-	ErrInvalidResumeState = errors.New("invalid resume state: backfill marked completed without a valid resume token")
-
 	// ErrDuplicateJobIdentity reports that two configured database mappings normalize
-	// to the same Bucket 1 JobIdentity within a single Runner.Run request.
+	// to the same Bucket 1 JobIdentity within a single pipeline execution.
 	ErrDuplicateJobIdentity = errors.New("duplicate job identity in configuration")
+
+	// ErrPresetAlreadyStarted reports that ManagedPreset.Start was invoked on a
+	// single-use preset instance that has already left the Idle state.
+	ErrPresetAlreadyStarted = errors.New("pipeline preset has already been started")
+
+	// ErrShutdownTimeout reports that ManagedPreset.Stop exceeded its bounded
+	// graceful drain window before active execution finished unwinding.
+	ErrShutdownTimeout = errors.New("pipeline graceful stop timed out")
 )
 
 // RunRequest configures a single execution of Runner.Run.
 //
 // Store.IsReadOnly() must match DryRun. ShutdownTimeout <= 0 defaults to DefaultShutdownTimeout.
 type RunRequest struct {
-	Mode                 config.Mode
-	Config               *config.Config
-	Store                *state.StateStore
-	DLQ                  phase.DLQInspector
-	Telemetry            telemetry.Reporter
-	Log                  *logger.Logger
-	WorkDir              string
-	DryRun               bool
-	AutoRetryBackfillDLQ bool
-
-	// RecoveryEpochRetryBudget caps how many times each job may advance its 1-based logical
-	// recovery epoch counter (state.JobManifest.ActiveEpoch, not a timestamp) within a single
-	// Runner.Run invocation, separate from state.JobManifest.EpochResetCount (which is
-	// cumulative across runs). Nil defaults to DefaultRecoveryEpochRetryBudget (0, fail-closed);
-	// a pointer to a positive integer opts into automatic rollovers and negative values are rejected.
-	RecoveryEpochRetryBudget *int
-
+	Mode              config.Mode
+	Config            *config.Config
+	Store             *state.StateStore
+	DLQ               phase.DLQInspector
+	Telemetry         telemetry.Reporter
+	Log               *logger.Logger
+	WorkDir           string
+	DryRun            bool
 	CDCStartTimestamp *primitive.Timestamp
 	ShutdownTimeout   time.Duration
+	Retry             *phase.RetryOptions
 }
 
 // JobResult reports the terminal outcome for a single configured database job.
@@ -102,19 +76,15 @@ type JobResult struct {
 	// completed (including scope drift or a closed-store failure in dry-run verification).
 	Epoch int
 
-	// EpochResets is the number of recovery epoch rollovers performed for this job during
-	// this Runner.Run invocation.
-	EpochResets int
-
 	Status phase.Status
 	Err    error
 }
 
-// RunResult reports the aggregate outcome of Runner.Run.
-// Status is phase.Completed, phase.Interrupted, or empty when Run returns a non-nil
-// error. FinalLifecycleState holds the authoritative lifecycle state returned by
-// reporter.FinalizeLifecycleState (empty when upfront validation rejects the request).
-// Jobs is nil if Run terminates before launching job goroutines; otherwise it has
+// RunResult reports the aggregate outcome of a ManagedPreset execution or Runner.Run call.
+// Status is phase.Completed, phase.Interrupted, or empty when execution fails (including on
+// graceful stop drain timeout). FinalLifecycleState holds the authoritative lifecycle state
+// returned by reporter.FinalizeLifecycleState (empty when upfront validation rejects the call).
+// Jobs is nil if execution terminates before launching job goroutines; otherwise it has
 // one entry per configured database mapping in config order 0..N-1.
 type RunResult struct {
 	Status              phase.Status
@@ -122,23 +92,62 @@ type RunResult struct {
 	Jobs                []JobResult
 }
 
-// Runner executes canonical FireSync pipeline presets across configured database jobs.
-// A Runner returned by NewRunner holds an immutable copy of its PhaseRegistry and is
-// safe for concurrent Run calls with isolated stores and reporters.
+// Runner constructs single-use ManagedPreset instances or runs them directly across
+// configured database jobs. A Runner returned by NewRunner holds an immutable copy
+// of its PhaseRegistry and is safe for concurrent calls with isolated stores and reporters.
 type Runner struct {
 	registry PhaseRegistry
 }
 
+// presetLifecycle tracks the monotonic one-way state transitions of a single-use
+// ManagedPreset: Idle -> Running -> Finalizing -> Done (or Idle -> Finalizing -> Done
+// when stopped or canceled before execution begins).
+type presetLifecycle int
+
+const (
+	// presetIdle indicates NewPreset succeeded and Start has not yet entered execution.
+	presetIdle presetLifecycle = iota
+	// presetRunning indicates Start is executing preflight or job goroutines.
+	presetRunning
+	// presetFinalizing indicates all phases/jobs and the single AfterFunc drain barrier
+	// have finished and Start is committing terminal telemetry and RunResult.
+	// Stop calls observing this state wait on done and return nil so Start and Stop
+	// never disagree on whether a drain timed out.
+	presetFinalizing
+	// presetDone indicates RunResult is immutable and done is closed.
+	presetDone
+)
+
+// ManagedPreset is a single-use runtime Preset created by Runner.NewPreset.
+// It coordinates concurrent Start and bounded graceful Stop calls through the
+// monotonic Idle -> Running -> Finalizing -> Done lifecycle.
+type ManagedPreset struct {
+	runner *Runner
+	spec   PresetSpec
+
+	mu              sync.Mutex
+	state           presetLifecycle
+	stopRequested   bool // latched when Stop requests graceful cancellation (Idle or Running)
+	drainTimedOut   bool // latched on the first Stop drain timeout while Running; forces FAILED finalization
+	drainErr        error
+	shutdownTimeout time.Duration // effective drain cap captured when Start enters presetRunning
+	reporter        telemetry.Reporter
+	cancelStop      context.CancelFunc // cancels stopCtx to trigger Start's single AfterFunc drain barrier
+	done            chan struct{}      // closed only after result and state=presetDone are published under mu
+	result          RunResult
+}
+
+var _ Preset = (*ManagedPreset)(nil)
+
 type validatedPlan struct {
-	preset       Preset
+	spec         PresetSpec
 	processSteps []Step
 	jobSteps     []Step
 	jobs         []jobSpec
-	restartIndex int
-	budget       int
 }
 
 type runCoordinator struct {
+	preset        *ManagedPreset
 	registry      PhaseRegistry
 	plan          validatedPlan
 	baseEnv       *phase.ExecutionEnv
@@ -157,61 +166,181 @@ func NewRunner(registry PhaseRegistry) *Runner {
 	return &Runner{registry: copied}
 }
 
-// Run validates req without side effects, executes process-scoped steps sequentially
-// before initializing job epochs, and then runs job-scoped steps concurrently
-// across all configured database jobs in every supported mode.
-//
-// Once validation succeeds, every terminal exit waits for any active context
-// cancellation drain notification to complete before calling reporter.FinalizeLifecycleState.
-// Parent context.Canceled maps to graceful interruption (Status phase.Interrupted,
-// nil error); context.DeadlineExceeded and stray context.Canceled are always fatal.
+// NewPreset validates mode and required phase registrations against r's registry
+// and returns a fresh, single-use ManagedPreset in the Idle state.
+func (r *Runner) NewPreset(mode config.Mode) (*ManagedPreset, error) {
+	if r == nil {
+		return nil, errors.New("pipeline runner is nil")
+	}
+	spec, err := PresetSpecForMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.registry.ValidateForPreset(spec); err != nil {
+		return nil, err
+	}
+	return &ManagedPreset{
+		runner: r,
+		spec:   spec,
+		done:   make(chan struct{}),
+	}, nil
+}
+
+// Run is a convenience wrapper that instantiates a single-use ManagedPreset via
+// NewPreset, runs Start to completion, and returns Result() along with Start's error.
 func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	plan, err := validateRunRequest(r, ctx, req)
+	if r == nil {
+		return RunResult{}, errors.New("pipeline runner is nil")
+	}
+	if ctx == nil {
+		return RunResult{}, errors.New("pipeline context is nil")
+	}
+	p, err := r.NewPreset(req.Mode)
 	if err != nil {
 		return RunResult{}, err
 	}
-
-	baseEnv, reporter := newBaseExecutionEnv(req)
-
-	stopDrainWait := func() {}
-	finalize := func(candidate telemetry.LifecycleState) telemetry.LifecycleState {
-		stopDrainWait()
-		return reporter.FinalizeLifecycleState(candidate)
+	env := &phase.ExecutionEnv{
+		Mode:              req.Mode,
+		Config:            req.Config,
+		Store:             req.Store,
+		DLQ:               req.DLQ,
+		Telemetry:         req.Telemetry,
+		Log:               req.Log,
+		WorkDir:           req.WorkDir,
+		DryRun:            req.DryRun,
+		CDCStartTimestamp: req.CDCStartTimestamp,
+		ShutdownTimeout:   req.ShutdownTimeout,
+		Retry:             req.Retry,
 	}
-	failRun := func(jobResults []JobResult, runErr error) (RunResult, error) {
+	err = p.Start(ctx, env)
+	return p.Result(), err
+}
+
+// Spec returns a deep copy of the immutable PresetSpec bound to p, or a zero
+// PresetSpec when called on a nil or uninitialized ManagedPreset.
+func (p *ManagedPreset) Spec() PresetSpec {
+	if p == nil {
+		return PresetSpec{}
+	}
+	return clonePresetSpec(p.spec)
+}
+
+// Result returns a defensive copy of the terminal RunResult (or zero RunResult
+// before completion or on a nil/uninitialized ManagedPreset).
+func (p *ManagedPreset) Result() RunResult {
+	if p == nil {
+		return RunResult{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	res := p.result
+	res.Jobs = slices.Clone(p.result.Jobs)
+	return res
+}
+
+func (p *ManagedPreset) isStopRequested() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopRequested
+}
+
+// Start validates ctx and env without side effects, executes process-scoped steps
+// sequentially before resolving job epochs, and runs job-scoped steps concurrently
+// across all configured database pairs.
+//
+// ManagedPreset is single-use: calling Start again after leaving Idle returns
+// ErrPresetAlreadyStarted. Graceful cancellation via Stop or parent context.Canceled
+// drains through a single AfterFunc barrier awaited before FinalizeLifecycleState,
+// yielding Status phase.Interrupted and nil error unless Stop's drain window timed
+// out (which forces LifecycleStateFailed, empty Status, and wrapped ErrShutdownTimeout).
+// Parent context.DeadlineExceeded and stray context.Canceled are always fatal.
+func (p *ManagedPreset) Start(ctx context.Context, env *phase.ExecutionEnv) error {
+	if p == nil {
+		return errors.New("pipeline preset is nil")
+	}
+	if p.runner == nil || p.done == nil {
+		return errors.New("pipeline preset is uninitialized")
+	}
+
+	plan, err := validateStart(p.spec, ctx, env)
+	if err != nil {
+		return err
+	}
+
+	shutdownTimeout := env.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = DefaultShutdownTimeout
+	}
+	baseEnv, reporter := newBaseExecutionEnv(p.spec.Mode, env, shutdownTimeout)
+
+	finishPreset := func(res RunResult, runErr error) error {
+		p.mu.Lock()
+		p.result = res
+		p.state = presetDone
+		p.mu.Unlock()
+		close(p.done)
+		return runErr
+	}
+	finishFailed := func(jobs []JobResult, errs ...error) error {
 		reporter.RecordFailure()
-		return RunResult{FinalLifecycleState: finalize(telemetry.LifecycleStateFailed), Jobs: jobResults}, runErr
+		return finishPreset(RunResult{
+			FinalLifecycleState: reporter.FinalizeLifecycleState(telemetry.LifecycleStateFailed),
+			Jobs:                jobs,
+		}, joinErrors(errs...))
 	}
-	interruptRun := func(jobResults []JobResult) (RunResult, error) {
-		stopDrainWait()
+	finishInterrupted := func(jobs []JobResult) error {
 		reporter.MarkDraining()
-		return RunResult{Status: phase.Interrupted, FinalLifecycleState: finalize(telemetry.LifecycleStateInterrupted), Jobs: jobResults}, nil
+		return finishPreset(RunResult{
+			Status:              phase.Interrupted,
+			FinalLifecycleState: reporter.FinalizeLifecycleState(telemetry.LifecycleStateInterrupted),
+			Jobs:                jobs,
+		}, nil)
 	}
 
-	// Check pre-start context cancellation/expiration before touching the store or
-	// spawning a context.AfterFunc goroutine.
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return interruptRun(nil)
+	p.mu.Lock()
+	if p.state != presetIdle {
+		p.mu.Unlock()
+		return ErrPresetAlreadyStarted
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return failRun(nil, fmt.Errorf("pipeline context expired before execution: %w", ctx.Err()))
+	// Check Stop-before-Start or pre-canceled/pre-expired parent context before
+	// touching the store or spawning an AfterFunc goroutine.
+	ctxErr := ctx.Err()
+	if p.stopRequested || errors.Is(ctxErr, context.Canceled) {
+		p.state = presetFinalizing
+		p.mu.Unlock()
+		return finishInterrupted(nil)
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		p.state = presetFinalizing
+		p.mu.Unlock()
+		return finishFailed(nil, fmt.Errorf("pipeline context expired before execution: %w", ctxErr))
 	}
 
-	// Zero-disk-I/O closed-store guard covering both writable and read-only stores
-	// before process-scoped phases execute.
-	if _, _, _, err := req.Store.ResolveJob(plan.jobs[0].identity); err != nil {
-		return failRun(nil, fmt.Errorf("state store unavailable: %w", err))
-	}
-
+	stopCtx, cancelStop := context.WithCancel(ctx)
 	drainDone := make(chan struct{})
-	stopDrain := context.AfterFunc(ctx, func() {
+	// Single drain-notification barrier shared by Stop() and parent context.Canceled.
+	// Stop() never invokes reporter.MarkDraining() directly; awaiting stopDrainWait()
+	// before entering presetFinalizing guarantees zero post-finalize MarkDraining calls.
+	stopDrain := context.AfterFunc(stopCtx, func() {
 		defer close(drainDone)
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			(p.isStopRequested() || errors.Is(ctx.Err(), context.Canceled)) {
 			reporter.MarkDraining()
 		}
 	})
+	p.cancelStop = cancelStop
+	p.reporter = reporter
+	p.shutdownTimeout = shutdownTimeout
+	p.state = presetRunning
+	p.mu.Unlock()
+
+	// Defer cancelStop before stopDrainWait so LIFO unwind deregisters/awaits the
+	// AfterFunc barrier before canceling stopCtx on any exit path.
+	defer cancelStop()
 	var stopOnce sync.Once
-	stopDrainWait = func() {
+	// stopDrainWait deregisters the AfterFunc callback if not yet triggered, or blocks
+	// until the in-flight MarkDraining notification finishes before finalization begins.
+	stopDrainWait := func() {
 		stopOnce.Do(func() {
 			if !stopDrain() {
 				<-drainDone
@@ -220,20 +349,60 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	defer stopDrainWait()
 
-	processInterrupted, err := r.executeProcessSteps(ctx, plan.processSteps, baseEnv, reporter)
+	finalizeAndComplete := func(jobResults []JobResult, interrupted bool, errs ...error) error {
+		stopDrainWait()
+
+		p.mu.Lock()
+		var drainErr error
+		if p.drainTimedOut {
+			drainErr = p.drainErr
+		}
+		p.state = presetFinalizing
+		p.mu.Unlock()
+
+		if drainErr != nil {
+			errs = append(errs, drainErr)
+		}
+		if len(errs) > 0 {
+			return finishFailed(jobResults, errs...)
+		}
+		if interrupted {
+			return finishInterrupted(jobResults)
+		}
+		return finishPreset(RunResult{
+			Status:              phase.Completed,
+			FinalLifecycleState: reporter.FinalizeLifecycleState(telemetry.LifecycleStateDone),
+			Jobs:                jobResults,
+		}, nil)
+	}
+
+	// Zero-disk-I/O closed-store guard covering both writable and read-only stores
+	// before process-scoped phases execute.
+	if _, _, _, err := env.Store.ResolveJob(plan.jobs[0].identity); err != nil {
+		return finalizeAndComplete(nil, false, fmt.Errorf("state store unavailable: %w", err))
+	}
+
+	processInterrupted, err := p.executeProcessSteps(ctx, stopCtx, plan.processSteps, baseEnv, reporter)
 	if err != nil {
-		return failRun(nil, err)
+		return finalizeAndComplete(nil, false, err)
 	}
 	if processInterrupted {
-		return interruptRun(nil)
+		return finalizeAndComplete(nil, true)
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return finalizeAndComplete(nil, false, fmt.Errorf("pipeline context expired: %w", ctx.Err()))
+	}
+	if p.isStopRequested() || errors.Is(ctx.Err(), context.Canceled) {
+		return finalizeAndComplete(nil, true)
 	}
 	reporter.MarkRunning()
 
-	runCtx, cancelRun := context.WithCancel(ctx)
+	runCtx, cancelRun := context.WithCancel(stopCtx)
 	defer cancelRun()
 
 	coord := &runCoordinator{
-		registry:  r.registry,
+		preset:    p,
+		registry:  p.runner.registry,
 		plan:      plan,
 		baseEnv:   baseEnv,
 		reporter:  reporter,
@@ -266,87 +435,153 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 	}
 	if len(errs) > 0 {
-		return failRun(jobResults, errors.Join(errs...))
+		return finalizeAndComplete(jobResults, false, errs...)
 	}
 	if interrupted {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return failRun(jobResults, fmt.Errorf("pipeline context expired: %w", ctx.Err()))
+			return finalizeAndComplete(jobResults, false, fmt.Errorf("pipeline context expired: %w", ctx.Err()))
 		}
-		return interruptRun(jobResults)
+		return finalizeAndComplete(jobResults, true)
 	}
-	return RunResult{
-		Status:              phase.Completed,
-		FinalLifecycleState: finalize(telemetry.LifecycleStateDone),
-		Jobs:                jobResults,
-	}, nil
+	return finalizeAndComplete(jobResults, false)
 }
 
-func validateRunRequest(r *Runner, ctx context.Context, req RunRequest) (validatedPlan, error) {
-	if r == nil {
-		return validatedPlan{}, errors.New("pipeline runner is nil")
+// Stop initiates graceful cancellation on p and waits for active execution to drain
+// within min(ctx deadline, effective shutdown timeout).
+//
+// Stop is safe to call on a nil receiver (no-op), before Start (records the stop
+// request so a subsequent valid Start exits immediately as INTERRUPTED),
+// concurrently with Start, or idempotently after completion. If the drain window
+// expires while p is still Running, Stop atomically latches ErrShutdownTimeout,
+// marks telemetry failed, and returns the wrapped timeout error so Start and Stop
+// converge on FAILED with zero split-brain.
+func (p *ManagedPreset) Stop(ctx context.Context) error {
+	if p == nil {
+		return nil
 	}
+	if ctx == nil {
+		return errors.New("stop context is nil")
+	}
+	if p.runner == nil || p.done == nil {
+		return errors.New("pipeline preset is uninitialized")
+	}
+
+	p.mu.Lock()
+	switch p.state {
+	case presetIdle:
+		p.stopRequested = true
+		p.mu.Unlock()
+		return nil
+	case presetDone:
+		p.mu.Unlock()
+		return nil
+	case presetFinalizing:
+		done := p.done
+		p.mu.Unlock()
+		<-done
+		return nil
+	case presetRunning:
+		p.stopRequested = true
+		cancel := p.cancelStop
+		rep := p.reporter
+		timeout := p.shutdownTimeout
+		done := p.done
+		p.mu.Unlock()
+
+		// Trigger Start's single AfterFunc barrier rather than calling rep.MarkDraining()
+		// directly so no drain notification can race past FinalizeLifecycleState.
+		cancel()
+
+		drainCtx, cancelDrain := context.WithTimeout(ctx, timeout)
+		defer cancelDrain()
+
+		select {
+		case <-done:
+			return nil
+		case <-drainCtx.Done():
+			p.mu.Lock()
+			if p.state == presetFinalizing || p.state == presetDone {
+				p.mu.Unlock()
+				<-done
+				return nil
+			}
+			if !p.drainTimedOut {
+				p.drainTimedOut = true
+				cause := ctx.Err()
+				if cause == nil {
+					cause = drainCtx.Err()
+				}
+				p.drainErr = fmt.Errorf("%w: %w", ErrShutdownTimeout, cause)
+			}
+			err := p.drainErr
+			p.mu.Unlock()
+			rep.RecordFailure()
+			return err
+		}
+	default:
+		p.mu.Unlock()
+		return fmt.Errorf("pipeline preset in unexpected state %d", p.state)
+	}
+}
+
+func joinErrors(errs ...error) error {
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
+}
+
+func validateStart(spec PresetSpec, ctx context.Context, env *phase.ExecutionEnv) (validatedPlan, error) {
 	if ctx == nil {
 		return validatedPlan{}, errors.New("pipeline context is nil")
 	}
-	if req.Store == nil {
+	if env == nil {
+		return validatedPlan{}, errors.New("execution environment is nil")
+	}
+	if env.Mode != "" && env.Mode != spec.Mode {
+		return validatedPlan{}, fmt.Errorf("execution environment mode %q does not match preset mode %q", env.Mode, spec.Mode)
+	}
+	if env.Store == nil {
 		return validatedPlan{}, errors.New("state store is required")
 	}
-	if req.DryRun && !req.Store.IsReadOnly() {
+	if env.DryRun && !env.Store.IsReadOnly() {
 		return validatedPlan{}, errors.New("dry-run mode requires a read-only state store")
 	}
-	if !req.DryRun && req.Store.IsReadOnly() {
+	if !env.DryRun && env.Store.IsReadOnly() {
 		return validatedPlan{}, errors.New("non-dry-run mode requires a writable state store")
 	}
-	if req.Config == nil {
+	if env.Config == nil {
 		return validatedPlan{}, errors.New("config is required")
 	}
-	if len(req.Config.DatabasePairs) == 0 {
+	if len(env.Config.DatabasePairs) == 0 {
 		return validatedPlan{}, errors.New("config must define at least one database pair")
 	}
 
-	budget := DefaultRecoveryEpochRetryBudget
-	if req.RecoveryEpochRetryBudget != nil {
-		if *req.RecoveryEpochRetryBudget < 0 {
-			return validatedPlan{}, fmt.Errorf("invalid recovery epoch retry budget %d: must be >= 0", *req.RecoveryEpochRetryBudget)
-		}
-		budget = *req.RecoveryEpochRetryBudget
-	}
-
-	preset, err := PresetForMode(req.Mode)
-	if err != nil {
-		return validatedPlan{}, err
-	}
-	if err := r.registry.ValidateForPreset(preset, req.AutoRetryBackfillDLQ, req.DryRun); err != nil {
-		return validatedPlan{}, err
-	}
-
-	processSteps, jobSteps, restartIndex, err := partitionPresetSteps(preset)
+	processSteps, jobSteps, err := partitionPresetSteps(spec)
 	if err != nil {
 		return validatedPlan{}, err
 	}
 
-	jobs := make([]jobSpec, len(req.Config.DatabasePairs))
-	seenIdentities := make(map[string]int, len(req.Config.DatabasePairs))
-	for i, pair := range req.Config.DatabasePairs {
-		spec, err := buildJobSpec(req.Config, pair)
+	jobs := make([]jobSpec, len(env.Config.DatabasePairs))
+	seenIdentities := make(map[string]int, len(env.Config.DatabasePairs))
+	for i, pair := range env.Config.DatabasePairs {
+		js, err := buildJobSpec(env.Config, pair)
 		if err != nil {
 			return validatedPlan{}, fmt.Errorf("database pair %d: %w", i, err)
 		}
-		key := spec.identity.CanonicalKey()
+		key := js.identity.CanonicalKey()
 		if prevIdx, dup := seenIdentities[key]; dup {
-			return validatedPlan{}, fmt.Errorf("%w: entries %d and %d share %s", ErrDuplicateJobIdentity, prevIdx, i, formatSanitizedIdentity(spec.identity))
+			return validatedPlan{}, fmt.Errorf("%w: entries %d and %d share %s", ErrDuplicateJobIdentity, prevIdx, i, formatSanitizedIdentity(js.identity))
 		}
 		seenIdentities[key] = i
-		jobs[i] = spec
+		jobs[i] = js
 	}
 
 	return validatedPlan{
-		preset:       preset,
+		spec:         spec,
 		processSteps: processSteps,
 		jobSteps:     jobSteps,
 		jobs:         jobs,
-		restartIndex: restartIndex,
-		budget:       budget,
 	}, nil
 }
 
@@ -357,139 +592,73 @@ func formatSanitizedIdentity(id state.JobIdentity) string {
 		id.ReplicationMethod)
 }
 
-func partitionPresetSteps(preset Preset) (processSteps, jobSteps []Step, restartIndex int, err error) {
+func partitionPresetSteps(spec PresetSpec) (processSteps, jobSteps []Step, err error) {
 	seenJobStep := false
-	for _, step := range preset.Steps {
+	for _, step := range spec.Steps {
 		switch step.Scope {
 		case StepScopeProcess:
 			if seenJobStep {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: process-scoped step cannot follow a job-scoped step", preset.Mode, step.Name)
+				return nil, nil, fmt.Errorf("preset %q step %q: process-scoped step cannot follow a job-scoped step", spec.Mode, step.Name)
 			}
 			if step.PhaseID == "" || step.Gate != nil {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: process-scoped step must define only a phase", preset.Mode, step.Name)
+				return nil, nil, fmt.Errorf("preset %q step %q: process-scoped step must define only a phase", spec.Mode, step.Name)
 			}
 			processSteps = append(processSteps, step)
 		case StepScopeJob:
 			seenJobStep = true
 			if (step.Gate != nil) == (step.PhaseID != "") {
-				return nil, nil, -1, fmt.Errorf("preset %q step %q: job-scoped step must define exactly one of gate or phase", preset.Mode, step.Name)
+				return nil, nil, fmt.Errorf("preset %q step %q: job-scoped step must define exactly one of gate or phase", spec.Mode, step.Name)
 			}
 			jobSteps = append(jobSteps, step)
 		default:
-			return nil, nil, -1, fmt.Errorf("preset %q step %q: unrecognized step scope %q", preset.Mode, step.Name, step.Scope)
+			return nil, nil, fmt.Errorf("preset %q step %q: unrecognized step scope %q", spec.Mode, step.Name, step.Scope)
 		}
 	}
-
-	restartIndex = -1
-	if preset.AllowEpochReset {
-		if preset.RecoveryRestartStep == "" {
-			return nil, nil, -1, fmt.Errorf("preset %q: recovery restart step is required when epoch reset is enabled", preset.Mode)
-		}
-		for i, step := range jobSteps {
-			if step.PhaseID == preset.RecoveryRestartStep {
-				restartIndex = i
-				break
-			}
-		}
-		if restartIndex < 0 {
-			return nil, nil, -1, fmt.Errorf("preset %q: recovery restart step %q not found in job steps", preset.Mode, preset.RecoveryRestartStep)
-		}
-	}
-	return processSteps, jobSteps, restartIndex, nil
+	return processSteps, jobSteps, nil
 }
 
-func newBaseExecutionEnv(req RunRequest) (*phase.ExecutionEnv, telemetry.Reporter) {
-	shutdownTimeout := req.ShutdownTimeout
-	if shutdownTimeout <= 0 {
-		shutdownTimeout = DefaultShutdownTimeout
-	}
-	var cdcStart *primitive.Timestamp
-	if req.CDCStartTimestamp != nil {
-		tsCopy := *req.CDCStartTimestamp
-		cdcStart = &tsCopy
-	}
-	baseEnv := &phase.ExecutionEnv{
-		Mode:                 req.Mode,
-		Config:               req.Config,
-		Store:                req.Store,
-		DLQ:                  req.DLQ,
-		Telemetry:            req.Telemetry,
-		Log:                  req.Log,
-		WorkDir:              req.WorkDir,
-		DryRun:               req.DryRun,
-		AutoRetryBackfillDLQ: req.AutoRetryBackfillDLQ,
-		CDCStartTimestamp:    cdcStart,
-		ShutdownTimeout:      shutdownTimeout,
-	}
+func newBaseExecutionEnv(mode config.Mode, env *phase.ExecutionEnv, shutdownTimeout time.Duration) (*phase.ExecutionEnv, telemetry.Reporter) {
+	baseEnv := env.ForJob("", config.DatabasePair{}, 0)
+	baseEnv.Mode = mode
+	baseEnv.ShutdownTimeout = shutdownTimeout
 	reporter := baseEnv.Reporter()
 	baseEnv.Telemetry = reporter
 	baseEnv.Log = baseEnv.Logger()
-	baseEnv.Retry = nil
 	return baseEnv, reporter
 }
 
-func newStepExecutionEnv(
-	baseEnv *phase.ExecutionEnv,
-	jobID string,
-	job config.DatabasePair,
-	epoch int,
-	allowEpochReset bool,
-	retry *phase.RetryOptions,
-) *phase.ExecutionEnv {
-	stepEnv := baseEnv.ForJob(jobID, job, epoch, allowEpochReset)
-	if retry != nil {
-		retryCopy := *retry
-		stepEnv.Retry = &retryCopy
-	}
-	return stepEnv
-}
-
-func verifyCompletedStepResumeToken(store *state.StateStore, jobID string, stepName string) error {
-	hasToken, err := store.HasValidResumeToken(jobID)
-	if err != nil {
-		return fmt.Errorf("job %s step %q: check resume token: %w", jobID, stepName, err)
-	}
-	if !hasToken {
-		return fmt.Errorf("job %s step %q: %w", jobID, stepName, ErrInvalidResumeState)
-	}
-	return nil
-}
-
-func (r *Runner) executeProcessSteps(
-	ctx context.Context,
+func (p *ManagedPreset) executeProcessSteps(
+	parentCtx context.Context,
+	stopCtx context.Context,
 	steps []Step,
 	baseEnv *phase.ExecutionEnv,
 	reporter telemetry.Reporter,
 ) (bool, error) {
 	for _, step := range steps {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return true, nil
+		if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+			return false, fmt.Errorf("step %q: %w", step.Name, parentCtx.Err())
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return false, fmt.Errorf("step %q: %w", step.Name, ctx.Err())
+		if p.isStopRequested() || errors.Is(parentCtx.Err(), context.Canceled) {
+			return true, nil
 		}
 		if step.TelemetryPhase != "" {
 			reporter.SetPhase(step.TelemetryPhase)
 		}
-		stepEnv := newStepExecutionEnv(baseEnv, "", config.DatabasePair{}, 0, false, step.Retry)
-		phaseRes, err := r.registry[step.PhaseID].Run(ctx, stepEnv)
+		stepEnv := baseEnv.ForJob("", config.DatabasePair{}, 0)
+		phaseRes, err := p.runner.registry[step.PhaseID].Run(stopCtx, stepEnv)
 		if err != nil {
-			if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+			if errors.Is(err, context.Canceled) &&
+				!errors.Is(parentCtx.Err(), context.DeadlineExceeded) &&
+				(p.isStopRequested() || errors.Is(parentCtx.Err(), context.Canceled)) {
 				return true, nil
 			}
 			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, err)
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ctx.Err())
+		if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, parentCtx.Err())
 		}
 		if phaseRes.FailedCount < 0 {
 			return false, fmt.Errorf("step %q (%s): invalid failed count %d: must be >= 0", step.Name, step.PhaseID, phaseRes.FailedCount)
-		}
-		if phaseRes.Signal == phase.SignalResetRecoveryEpoch {
-			return false, fmt.Errorf("step %q (%s): %w", step.Name, step.PhaseID, ErrEpochResetNotAllowed)
-		}
-		if phaseRes.Signal != phase.SignalNone {
-			return false, fmt.Errorf("step %q (%s): unrecognized control signal %q", step.Name, step.PhaseID, phaseRes.Signal)
 		}
 		switch phaseRes.Status {
 		case phase.Completed, phase.Skipped:
@@ -505,15 +674,23 @@ func (r *Runner) executeProcessSteps(
 	return false, nil
 }
 
+// isExpectedCancel classifies a context.Canceled error returned by a job gate or phase.
+// Graceful shutdown (ManagedPreset.Stop or parent context.Canceled) returns
+// (markDraining=true, expected=true); sibling-error cancellation returns
+// (markDraining=false, expected=true); parent DeadlineExceeded and stray
+// context.Canceled return (false, false) so they fail the job.
 func (c *runCoordinator) isExpectedCancel(err error) (markDraining, expected bool) {
 	if !errors.Is(err, context.Canceled) {
 		return false, false
 	}
 	parentErr := c.parentCtx.Err()
-	if errors.Is(parentErr, context.Canceled) {
+	if errors.Is(parentErr, context.DeadlineExceeded) {
+		return false, false
+	}
+	if c.preset.isStopRequested() || errors.Is(parentErr, context.Canceled) {
 		return true, true
 	}
-	if c.siblingFailed.Load() && !errors.Is(parentErr, context.DeadlineExceeded) {
+	if c.siblingFailed.Load() {
 		return false, true
 	}
 	return false, false
@@ -564,7 +741,6 @@ type jobExecution struct {
 	spec        jobSpec
 	jobID       string
 	jobReporter telemetry.JobReporter
-	manifest    state.JobManifest
 	res         JobResult
 }
 
@@ -572,7 +748,7 @@ func (j *jobExecution) fail(err error) JobResult {
 	j.jobReporter.RecordFailure()
 	j.jobReporter.FinalizeLifecycleState(telemetry.LifecycleStateFailed)
 	j.coord.reporter.RecordFailure()
-	if j.coord.plan.preset.CancelSiblingsOnError {
+	if j.coord.plan.spec.CancelSiblingsOnError {
 		// Store before cancelRun so closing runCtx.Done establishes happens-before
 		// for sibling goroutines inspecting siblingFailed.
 		j.coord.siblingFailed.Store(true)
@@ -601,6 +777,8 @@ func (j *jobExecution) classifyError(wrappedErr error) JobResult {
 	return j.fail(wrappedErr)
 }
 
+// checkStop checks parent deadline expiration, graceful stop/cancellation, and
+// sibling failure between job steps so canceled jobs exit before new work begins.
 func (j *jobExecution) checkStop() (JobResult, bool) {
 	parentErr := j.coord.parentCtx.Err()
 	if errors.Is(parentErr, context.DeadlineExceeded) {
@@ -609,7 +787,7 @@ func (j *jobExecution) checkStop() (JobResult, bool) {
 		}
 		return j.fail(fmt.Errorf("job: %w", parentErr)), true
 	}
-	if errors.Is(parentErr, context.Canceled) {
+	if j.coord.preset.isStopRequested() || errors.Is(parentErr, context.Canceled) {
 		return j.interrupt(true), true
 	}
 	if j.coord.siblingFailed.Load() {
@@ -625,11 +803,6 @@ func (j *jobExecution) recordStep(stepName string, rec state.StepRecord) error {
 	if err := j.coord.baseEnv.Store.RecordStep(j.jobID, stepName, rec); err != nil {
 		return fmt.Errorf("job %s step %q: record step state %q: %w", j.jobID, stepName, rec.State, err)
 	}
-	refreshed, ok := j.coord.baseEnv.Store.JobManifest(j.jobID)
-	if !ok {
-		return fmt.Errorf("job %s step %q: manifest missing after record", j.jobID, stepName)
-	}
-	j.manifest = refreshed
 	return nil
 }
 
@@ -659,33 +832,16 @@ func (j *jobExecution) run() JobResult {
 		return j.fail(err)
 	}
 
-	// 6. On resolution success, mark job running, latch manifest & epoch, and execute steps.
+	// 6. On resolution success, mark job running, latch epoch, and execute steps.
 	j.jobReporter.MarkRunning()
-	j.manifest = resolved
-	j.res.Epoch = j.manifest.ActiveEpoch
+	j.res.Epoch = resolved.ActiveEpoch
 
-	// Verify completed SkipOnManifestCompleted steps before step 0 so an earlier
-	// capture-token step cannot mint a fresh post-backfill token and silently skip
-	// backfill.
 	for _, step := range j.coord.plan.jobSteps {
-		if !step.SkipOnManifestCompleted {
-			continue
-		}
-		if prev, ok := j.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
-			if err := verifyCompletedStepResumeToken(j.coord.baseEnv.Store, j.jobID, step.Name); err != nil {
-				return j.fail(err)
-			}
-		}
-	}
-
-	for stepIdx := 0; stepIdx < len(j.coord.plan.jobSteps); {
 		if stopped, ok := j.checkStop(); ok {
 			return stopped
 		}
 
-		step := j.coord.plan.jobSteps[stepIdx]
-		allowEpochReset := j.coord.plan.preset.AllowEpochReset && !j.coord.baseEnv.DryRun && j.res.EpochResets < j.coord.plan.budget
-		stepEnv := newStepExecutionEnv(j.coord.baseEnv, j.jobID, j.spec.pair, j.manifest.ActiveEpoch, allowEpochReset, step.Retry)
+		stepEnv := j.coord.baseEnv.ForJob(j.jobID, j.spec.pair, j.res.Epoch)
 
 		if step.Gate != nil {
 			if err := step.Gate.Check(j.coord.runCtx, stepEnv); err != nil {
@@ -694,16 +850,6 @@ func (j *jobExecution) run() JobResult {
 			if errors.Is(j.coord.parentCtx.Err(), context.DeadlineExceeded) {
 				return j.fail(fmt.Errorf("job %s step %q: %w", j.jobID, step.Name, j.coord.parentCtx.Err()))
 			}
-			stepIdx++
-			continue
-		}
-
-		skip, done := j.checkAndRecordStepSkip(step)
-		if done {
-			return j.res
-		}
-		if skip {
-			stepIdx++
 			continue
 		}
 
@@ -724,28 +870,12 @@ func (j *jobExecution) run() JobResult {
 		if phaseRes.FailedCount < 0 {
 			return j.fail(fmt.Errorf("job %s step %q (%s): invalid failed count %d: must be >= 0", j.jobID, step.Name, step.PhaseID, phaseRes.FailedCount))
 		}
-		switch phaseRes.Status {
-		case "", phase.Completed, phase.Skipped, phase.Interrupted:
-		default:
-			return j.fail(fmt.Errorf("job %s step %q (%s): invalid phase status %q", j.jobID, step.Name, step.PhaseID, phaseRes.Status))
-		}
-		if phaseRes.Signal == phase.SignalResetRecoveryEpoch {
-			if !j.advanceRecoveryEpoch(step) {
-				return j.res
-			}
-			stepIdx = j.coord.plan.restartIndex
-			continue
-		}
-		if phaseRes.Signal != phase.SignalNone {
-			return j.fail(fmt.Errorf("job %s step %q (%s): unrecognized control signal %q", j.jobID, step.Name, step.PhaseID, phaseRes.Signal))
-		}
 		if !j.recordStepOutcome(step, phaseRes) {
 			return j.res
 		}
 		if step.TelemetryPhase != "" {
 			j.jobReporter.SetPhase("")
 		}
-		stepIdx++
 	}
 
 	j.jobReporter.FinalizeLifecycleState(telemetry.LifecycleStateDone)
@@ -753,48 +883,8 @@ func (j *jobExecution) run() JobResult {
 	return j.res
 }
 
-// advanceRecoveryEpoch validates reset eligibility, rolls the job manifest forward
-// to a new epoch, emits a structured WARN log, and resets job telemetry. On rejection
-// or interruption it stores the terminal JobResult on j.res and returns false.
-func (j *jobExecution) advanceRecoveryEpoch(step Step) bool {
-	if _, ok := j.checkStop(); ok {
-		return false
-	}
-	if !j.coord.plan.preset.AllowEpochReset {
-		j.fail(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, ErrEpochResetNotAllowed))
-		return false
-	}
-	if j.coord.baseEnv.DryRun {
-		j.fail(fmt.Errorf("job %s step %q (%s): %w", j.jobID, step.Name, step.PhaseID, ErrEpochResetDryRun))
-		return false
-	}
-	if j.res.EpochResets >= j.coord.plan.budget {
-		j.fail(fmt.Errorf("job %s step %q (%s): %w (budget %d)", j.jobID, step.Name, step.PhaseID, ErrRecoveryEpochBudgetExhausted, j.coord.plan.budget))
-		return false
-	}
-	fromEpoch := j.manifest.ActiveEpoch
-	nextManifest, err := j.coord.baseEnv.Store.AdvanceEpoch(j.jobID, j.spec.scope, j.spec.tuning)
-	if err != nil {
-		j.fail(fmt.Errorf("job %s step %q (%s): advance recovery epoch: %w", j.jobID, step.Name, step.PhaseID, err))
-		return false
-	}
-	j.coord.baseEnv.Log.WithFields(logrus.Fields{
-		"jobID":           j.jobID,
-		"fromEpoch":       fromEpoch,
-		"toEpoch":         nextManifest.ActiveEpoch,
-		"epochResetCount": nextManifest.EpochResetCount,
-		"step":            step.Name,
-	}).Warn("Advancing job recovery epoch; prior epoch artifacts remain archived")
-	j.res.EpochResets++
-	j.manifest = nextManifest
-	j.res.Epoch = j.manifest.ActiveEpoch
-	j.jobReporter.ClearSources()
-	j.jobReporter.SetPhase("")
-	return true
-}
-
-// recordStepOutcome persists a completed or skipped non-signal PhaseResult. On
-// interruption, empty status, or persistence failure it populates j.res and returns false.
+// recordStepOutcome persists a completed or skipped PhaseResult. On interruption,
+// invalid status, or persistence failure it populates j.res and returns false.
 func (j *jobExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) bool {
 	var stepState state.StepState
 	switch phaseRes.Status {
@@ -806,11 +896,13 @@ func (j *jobExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) 
 	case phase.Skipped:
 		stepState = state.StepSkipped
 	case phase.Interrupted:
-		markDraining := !j.coord.siblingFailed.Load() || errors.Is(j.coord.parentCtx.Err(), context.Canceled)
+		markDraining := !j.coord.siblingFailed.Load() ||
+			j.coord.preset.isStopRequested() ||
+			errors.Is(j.coord.parentCtx.Err(), context.Canceled)
 		j.interrupt(markDraining)
 		return false
 	default:
-		j.fail(fmt.Errorf("job %s step %q (%s): empty phase status without reset signal", j.jobID, step.Name, step.PhaseID))
+		j.fail(fmt.Errorf("job %s step %q (%s): invalid phase status %q", j.jobID, step.Name, step.PhaseID, phaseRes.Status))
 		return false
 	}
 	if err := j.recordStep(step.Name, state.StepRecord{
@@ -822,74 +914,4 @@ func (j *jobExecution) recordStepOutcome(step Step, phaseRes phase.PhaseResult) 
 		return false
 	}
 	return true
-}
-
-func (j *jobExecution) recordSkipped(stepName, reason string) (skip, done bool) {
-	if err := j.recordStep(stepName, state.StepRecord{
-		State:  state.StepSkipped,
-		Reason: reason,
-	}); err != nil {
-		j.fail(err)
-		return false, true
-	}
-	return true, false
-}
-
-// checkAndRecordStepSkip evaluates step skip rules prior to transitioning telemetry
-// or recording StepInProgress. SkipIfValidResumeToken and OptionalAutoRetryDLQ persist
-// StepSkipped via recordStep (no-op during dry run), while SkipOnManifestCompleted
-// re-verifies the active resume token and preserves the existing StepRecord verbatim.
-// When done is true, j.res holds the terminal JobResult.
-func (j *jobExecution) checkAndRecordStepSkip(step Step) (skip, done bool) {
-	if step.SkipIfValidResumeToken {
-		hasToken, err := j.coord.baseEnv.Store.HasValidResumeToken(j.jobID)
-		if err != nil {
-			j.fail(fmt.Errorf("job %s step %q: check resume token: %w", j.jobID, step.Name, err))
-			return false, true
-		}
-		if hasToken {
-			return j.recordSkipped(step.Name, "valid resume token already exists")
-		}
-	}
-
-	if step.SkipOnManifestCompleted {
-		if prev, ok := j.manifest.Steps[step.Name]; ok && prev.State.IsCompleted() {
-			if err := verifyCompletedStepResumeToken(j.coord.baseEnv.Store, j.jobID, step.Name); err != nil {
-				j.fail(err)
-				return false, true
-			}
-			return true, false
-		}
-	}
-
-	if step.OptionalAutoRetryDLQ {
-		if j.coord.baseEnv.DryRun {
-			return true, false
-		}
-		if !j.coord.baseEnv.AutoRetryBackfillDLQ {
-			return j.recordSkipped(step.Name, "auto-retry backfill DLQ disabled")
-		}
-		if j.coord.baseEnv.DLQ == nil {
-			j.fail(fmt.Errorf("job %s step %q: DLQ inspector is nil", j.jobID, step.Name))
-			return false, true
-		}
-		count, err := j.coord.baseEnv.DLQ.CountUnresolved(j.coord.runCtx, j.jobID, state.DLQPhaseBackfill)
-		if err != nil {
-			j.classifyError(fmt.Errorf("job %s step %q: count unresolved backfill DLQ records: %w", j.jobID, step.Name, err))
-			return false, true
-		}
-		if errors.Is(j.coord.parentCtx.Err(), context.DeadlineExceeded) {
-			j.fail(fmt.Errorf("job %s step %q: %w", j.jobID, step.Name, j.coord.parentCtx.Err()))
-			return false, true
-		}
-		if count < 0 {
-			j.fail(fmt.Errorf("job %s step %q: invalid unresolved backfill DLQ count %d: must be >= 0", j.jobID, step.Name, count))
-			return false, true
-		}
-		if count == 0 {
-			return j.recordSkipped(step.Name, "no unresolved backfill DLQ records")
-		}
-	}
-
-	return false, false
 }

@@ -371,38 +371,36 @@ func TestExecutionEnv_ForJob_OverridesJobFieldsAndClonesPointers(t *testing.T) {
 	retry := wantRetry
 
 	base := &phase.ExecutionEnv{
-		JobID:                testJobID0,
-		Job:                  job0,
-		Epoch:                1,
-		AllowEpochReset:      false,
-		Mode:                 config.ModeBackfillAndCDC,
-		Config:               cfg,
-		Store:                store,
-		DLQ:                  dlq,
-		Telemetry:            tracker,
-		Log:                  log,
-		WorkDir:              "/var/tmp/firesync-work",
-		DryRun:               true,
-		AutoRetryBackfillDLQ: true,
-		CDCStartTimestamp:    &ts,
-		ShutdownTimeout:      15 * time.Second,
-		Retry:                &retry,
+		JobID:             testJobID0,
+		Job:               job0,
+		Epoch:             1,
+		Mode:              config.ModeBackfillOnly,
+		Config:            cfg,
+		Store:             store,
+		DLQ:               dlq,
+		Telemetry:         tracker,
+		Log:               log,
+		WorkDir:           "/var/tmp/firesync-work",
+		DryRun:            true,
+		CDCStartTimestamp: &ts,
+		ShutdownTimeout:   15 * time.Second,
+		Retry:             &retry,
 	}
 
-	clone1 := base.ForJob(testJobID1, job1, 2, true)
-	clone2 := base.ForJob(testJobID2, job1, 3, false)
+	clone1 := base.ForJob(testJobID1, job1, 2)
+	clone2 := base.ForJob(testJobID2, job1, 3)
 
 	if clone1 == base {
 		t.Fatal("ForJob returned base pointer instead of a clone")
 	}
-	if clone1.JobID != testJobID1 || clone1.Epoch != 2 || !clone1.AllowEpochReset {
-		t.Fatalf("clone1 job fields = (jobID=%q, epoch=%d, allowReset=%v), want (%q, 2, true)",
-			clone1.JobID, clone1.Epoch, clone1.AllowEpochReset, testJobID1)
+	if clone1.JobID != testJobID1 || clone1.Epoch != 2 {
+		t.Fatalf("clone1 job fields = (jobID=%q, epoch=%d), want (%q, 2)",
+			clone1.JobID, clone1.Epoch, testJobID1)
 	}
 	if diff := cmp.Diff(job1, clone1.Job); diff != "" {
 		t.Fatalf("clone1.Job mismatch (-want +got):\n%s", diff)
 	}
-	if clone1.Mode != config.ModeBackfillAndCDC ||
+	if clone1.Mode != config.ModeBackfillOnly ||
 		clone1.Config != cfg ||
 		clone1.Store != store ||
 		clone1.DLQ != dlq ||
@@ -410,7 +408,6 @@ func TestExecutionEnv_ForJob_OverridesJobFieldsAndClonesPointers(t *testing.T) {
 		clone1.Log != log ||
 		clone1.WorkDir != "/var/tmp/firesync-work" ||
 		!clone1.DryRun ||
-		!clone1.AutoRetryBackfillDLQ ||
 		clone1.ShutdownTimeout != 15*time.Second {
 		t.Fatalf("clone1 did not preserve process-scoped fields and collaborators: %+v", clone1)
 	}
@@ -448,7 +445,7 @@ func TestExecutionEnv_ForJob_OverridesJobFieldsAndClonesPointers(t *testing.T) {
 	if *clone2.CDCStartTimestamp != wantTS {
 		t.Fatalf("sibling clone2.CDCStartTimestamp mutated to %+v, want %+v", *clone2.CDCStartTimestamp, wantTS)
 	}
-	if base.JobID != testJobID0 || base.Epoch != 1 || base.AllowEpochReset || base.Job.Source.Database != "src_zero" {
+	if base.JobID != testJobID0 || base.Epoch != 1 || base.Job.Source.Database != "src_zero" {
 		t.Fatalf("base job fields mutated: %+v", base)
 	}
 }
@@ -459,7 +456,7 @@ func TestExecutionEnv_ForJob_PreservesNilOptionalPointers(t *testing.T) {
 	base := &phase.ExecutionEnv{Mode: config.ModeCDCOnly}
 	job := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
 
-	clone := base.ForJob(testJobID0, job, 1, false)
+	clone := base.ForJob(testJobID0, job, 1)
 	if clone.Retry != nil {
 		t.Fatalf("clone.Retry = %+v, want nil", clone.Retry)
 	}
@@ -480,13 +477,13 @@ func TestExecutionEnv_ForJob_NilReceiver(t *testing.T) {
 		Target: config.TargetConfig{Database: "dst_nil"},
 	}
 
-	clone := nilEnv.ForJob(testJobID2, job, 3, true)
+	clone := nilEnv.ForJob(testJobID2, job, 3)
 	if clone == nil {
 		t.Fatal("nilEnv.ForJob() returned nil, want populated *ExecutionEnv")
 	}
-	if clone.JobID != testJobID2 || clone.Epoch != 3 || !clone.AllowEpochReset {
-		t.Fatalf("clone job fields = (jobID=%q, epoch=%d, allowReset=%v), want (%q, 3, true)",
-			clone.JobID, clone.Epoch, clone.AllowEpochReset, testJobID2)
+	if clone.JobID != testJobID2 || clone.Epoch != 3 {
+		t.Fatalf("clone job fields = (jobID=%q, epoch=%d), want (%q, 3)",
+			clone.JobID, clone.Epoch, testJobID2)
 	}
 	if diff := cmp.Diff(job, clone.Job); diff != "" {
 		t.Fatalf("clone.Job mismatch (-want +got):\n%s", diff)
@@ -516,7 +513,7 @@ func TestExecutionEnv_ForJob_PreservesNonClampedValues(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			clone := base.ForJob(tc.jobID, job, tc.epoch, false)
+			clone := base.ForJob(tc.jobID, job, tc.epoch)
 			if clone.JobID != tc.jobID {
 				t.Fatalf("clone.JobID = %q, want %q verbatim", clone.JobID, tc.jobID)
 			}
@@ -576,7 +573,7 @@ func TestExecutionEnv_ConcurrentReadAndForJob(t *testing.T) {
 			var last *phase.ExecutionEnv
 			for i := range iterations {
 				job := config.DatabasePair{Source: config.SourceConfig{Database: "src"}}
-				last = base.ForJob(jobIDs[workerID], job, i+1, workerID%2 == 0)
+				last = base.ForJob(jobIDs[workerID], job, i+1)
 
 				_ = base.Reporter().Phase()
 				_ = base.JobReporter().Phase()
@@ -607,7 +604,7 @@ func TestExecutionEnv_ConcurrentReadAndForJob(t *testing.T) {
 	if *base.CDCStartTimestamp != origTS {
 		t.Fatalf("base.CDCStartTimestamp mutated to %+v, want %+v", *base.CDCStartTimestamp, origTS)
 	}
-	if base.JobID != "" || base.Epoch != 0 || base.AllowEpochReset || base.Log != nil {
+	if base.JobID != "" || base.Epoch != 0 || base.Log != nil {
 		t.Fatalf("base fields mutated: %+v", base)
 	}
 	raw := tracker.CollectRawCounters()
@@ -651,11 +648,6 @@ func TestCanonicalConstantsAndPhaseResultZeroValue(t *testing.T) {
 			phase.Completed, phase.Skipped, phase.Interrupted)
 	}
 
-	if phase.SignalNone != "" || phase.SignalResetRecoveryEpoch != "reset_recovery_epoch" {
-		t.Fatalf("unexpected Signal constants: %q %q",
-			phase.SignalNone, phase.SignalResetRecoveryEpoch)
-	}
-
 	if phase.DLQErrorCategoryTransient != "transient" ||
 		phase.DLQErrorCategoryPermanent != "permanent" ||
 		phase.DLQErrorCategoryUnknown != "unknown" {
@@ -664,9 +656,6 @@ func TestCanonicalConstantsAndPhaseResultZeroValue(t *testing.T) {
 	}
 
 	var zero phase.PhaseResult
-	if zero.Signal != phase.SignalNone {
-		t.Fatalf("zero PhaseResult.Signal = %q, want %q", zero.Signal, phase.SignalNone)
-	}
 	if zero.FailedCount != 0 {
 		t.Fatalf("zero PhaseResult.FailedCount = %d, want 0", zero.FailedCount)
 	}
