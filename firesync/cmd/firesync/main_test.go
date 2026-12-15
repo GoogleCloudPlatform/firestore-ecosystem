@@ -1763,3 +1763,155 @@ func TestRunDirLock(t *testing.T) {
 		}
 	})
 }
+
+func TestRunWithDeps_VerifyMode(t *testing.T) {
+	verifyEnv := envWith(enableVerifyEnv, enableVerifyValue)
+
+	t.Run("success_bounded_mode_and_telemetry_done", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		metricsPath := filepath.Join(t.TempDir(), "status.json")
+
+		verifierCalled := false
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+			runVerifier: func(_ context.Context, cfg *config.Config, opts cliOptions, _ *logger.Logger) error {
+				verifierCalled = true
+				if opts.Mode != config.ModeVerify {
+					t.Errorf("opts.Mode = %q, want %q", opts.Mode, config.ModeVerify)
+				}
+				if cfg == nil {
+					t.Error("cfg = nil, want loaded config")
+				}
+				return nil
+			},
+		}
+
+		args := []string{"-config=" + cfgPath, "-mode=verify", "-metrics-file=" + metricsPath}
+		if err := runWithDeps(t.Context(), args, &stdout, verifyEnv, deps); err != nil {
+			t.Fatalf("runWithDeps(-mode=verify) error = %v, want nil", err)
+		}
+		if !verifierCalled {
+			t.Fatal("runVerifier was not called")
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator was unexpectedly called in verify mode")
+		}
+		if !strings.Contains(stdout.String(), "Process completed in") {
+			t.Errorf("stdout missing completion duration log for bounded verify mode:\n%s", stdout.String())
+		}
+
+		finalSnap, err := loadSnapshotFile(metricsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalSnap.Phase != telemetry.PhaseDone {
+			t.Errorf("final flushed phase = %q, want %q", finalSnap.Phase, telemetry.PhaseDone)
+		}
+	})
+
+	t.Run("error_propagated_and_telemetry_failed", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		metricsPath := filepath.Join(t.TempDir(), "status.json")
+		wantErr := errors.New("boom verify")
+
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runVerifier: func(context.Context, *config.Config, cliOptions, *logger.Logger) error {
+				return wantErr
+			},
+		}
+
+		args := []string{"-config=" + cfgPath, "-mode=verify", "-metrics-file=" + metricsPath}
+		err := runWithDeps(t.Context(), args, &stdout, verifyEnv, deps)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("runWithDeps(-mode=verify) error = %v, want wrapped %v", err, wantErr)
+		}
+		if strings.Contains(stdout.String(), "Process completed in") {
+			t.Errorf("stdout unexpectedly logged completion duration on error:\n%s", stdout.String())
+		}
+
+		finalSnap, err := loadSnapshotFile(metricsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalSnap.Phase != telemetry.PhaseFailed {
+			t.Errorf("final flushed phase = %q, want %q", finalSnap.Phase, telemetry.PhaseFailed)
+		}
+	})
+
+	t.Run("default_stub_returns_not_implemented_and_telemetry_failed", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		metricsPath := filepath.Join(t.TempDir(), "status.json")
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		args := []string{"-config=" + cfgPath, "-mode=verify", "-metrics-file=" + metricsPath}
+		err := runWithDeps(t.Context(), args, &stdout, verifyEnv, deps)
+		if err == nil || !strings.Contains(err.Error(), "verify mode is not yet implemented") {
+			t.Fatalf("runWithDeps(-mode=verify, default runVerifier) error = %v, want not-yet-implemented error", err)
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator was unexpectedly called when runVerifier was nil")
+		}
+		if strings.Contains(stdout.String(), "Process completed in") {
+			t.Errorf("stdout unexpectedly logged completion duration on default stub error:\n%s", stdout.String())
+		}
+
+		finalSnap, err := loadSnapshotFile(metricsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalSnap.Phase != telemetry.PhaseFailed {
+			t.Errorf("final flushed phase = %q, want %q", finalSnap.Phase, telemetry.PhaseFailed)
+		}
+	})
+
+	t.Run("graceful_interrupt_and_telemetry_interrupted", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		metricsPath := filepath.Join(t.TempDir(), "status.json")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runVerifier: func(runCtx context.Context, _ *config.Config, _ cliOptions, _ *logger.Logger) error {
+				cancel()
+				<-runCtx.Done()
+				return context.Canceled
+			},
+		}
+
+		args := []string{"-config=" + cfgPath, "-mode=verify", "-metrics-file=" + metricsPath}
+		if err := runWithDeps(ctx, args, &stdout, verifyEnv, deps); err != nil {
+			t.Fatalf("runWithDeps(-mode=verify, canceled) error = %v, want nil", err)
+		}
+		if strings.Contains(stdout.String(), "Process completed in") {
+			t.Errorf("stdout unexpectedly logged completion duration on interrupt:\n%s", stdout.String())
+		}
+
+		finalSnap, err := loadSnapshotFile(metricsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalSnap.Phase != telemetry.PhaseInterrupted {
+			t.Errorf("final flushed phase = %q, want %q", finalSnap.Phase, telemetry.PhaseInterrupted)
+		}
+	})
+}

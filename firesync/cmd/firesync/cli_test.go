@@ -176,22 +176,13 @@ func TestParseCLI(t *testing.T) {
 				},
 			},
 			{
-				name: "mode verify defaults",
-				args: []string{"-mode=verify"},
+				name:   "gated verify enabled defaults",
+				args:   []string{"-mode=verify"},
+				getenv: envWith(enableVerifyEnv, enableVerifyValue),
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
 					Mode:       config.ModeVerify,
 					LogLevel:   defaultLogLevel,
-				},
-			},
-			{
-				name: "mode verify with run id",
-				args: []string{"-mode=verify", "-verify-run-id=run-42"},
-				wantOpts: cliOptions{
-					ConfigPath:  config.DefaultConfigPath,
-					Mode:        config.ModeVerify,
-					LogLevel:    defaultLogLevel,
-					VerifyRunID: "run-42",
 				},
 			},
 			{
@@ -518,6 +509,23 @@ func TestParseCLI(t *testing.T) {
 				wantErrSub: "-cdc-start-timestamp can only be specified when -mode is 'cdc-only'",
 			},
 			{
+				name:       "gated verify rejected when env unset",
+				args:       []string{"-mode=verify"},
+				wantErrSub: "mode 'verify' is disabled",
+			},
+			{
+				name:       "gated verify rejected when env not 1",
+				args:       []string{"-mode=verify"},
+				getenv:     envWith(enableVerifyEnv, "true"),
+				wantErrSub: "mode 'verify' is disabled",
+			},
+			{
+				name:       "cdc-start-timestamp rejected in enabled verify",
+				args:       []string{"-mode=verify", "-cdc-start-timestamp=1716234000"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-cdc-start-timestamp can only be specified when -mode is 'cdc-only'",
+			},
+			{
 				name:       "invalid cdc-start-timestamp format in cdc-only",
 				args:       []string{"-mode=cdc-only", "-cdc-start-timestamp=not-a-timestamp"},
 				wantErrAll: []string{"failed to parse -cdc-start-timestamp", "invalid timestamp format"},
@@ -837,6 +845,35 @@ func TestCheckModeEnabled(t *testing.T) {
 		assertBackfillAndCDCDisabledError(t, err)
 	}
 
+	// verify runs only when FIRESYNC_ENABLE_VERIFY is exactly "1".
+	verifyEnv := func(value string) func(string) string {
+		return func(name string) string {
+			if name == enableVerifyEnv {
+				return value
+			}
+			return ""
+		}
+	}
+	for _, value := range []string{"", "0", "true", "yes", " 1", "11"} {
+		err := checkModeEnabled(config.ModeVerify, verifyEnv(value))
+		if err == nil {
+			t.Errorf("checkModeEnabled(%q) with %s=%q = nil, want an error", config.ModeVerify, enableVerifyEnv, value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "'verify' is disabled") {
+			t.Errorf("checkModeEnabled(%q) error = %q, want it to contain %q", config.ModeVerify, err, "'verify' is disabled")
+		}
+		if strings.Contains(err.Error(), enableVerifyEnv) {
+			t.Errorf("checkModeEnabled(%q) error = %q, want it not to name %s", config.ModeVerify, err, enableVerifyEnv)
+		}
+	}
+	if err := checkModeEnabled(config.ModeVerify, verifyEnv(enableVerifyValue)); err != nil {
+		t.Errorf("checkModeEnabled(%q) with %s=%s = %v, want nil", config.ModeVerify, enableVerifyEnv, enableVerifyValue, err)
+	}
+	if err := checkModeEnabled(config.ModeVerify, nil); err == nil {
+		t.Errorf("checkModeEnabled(%q) with nil getenv = nil, want an error", config.ModeVerify)
+	}
+
 	// Every other mode runs whether or not the variable is set.
 	for _, mode := range []config.Mode{config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken} {
 		for _, value := range []string{"", enableBackfillAndCDCValue} {
@@ -870,7 +907,6 @@ func TestPrintUsage(t *testing.T) {
 		"-telemetry-allow-non-loopback",
 		"-allow-insecure-transport",
 		"-metrics-file string",
-		"-verify-run-id string",
 		"-help",
 		"backfill-only:",
 		"Collections or database pairs that encounter fatal errors are listed in the log and cause a non-zero exit status (documents routed to the DLQ do not).",
@@ -889,6 +925,10 @@ func TestPrintUsage(t *testing.T) {
 	forbidden := []string{
 		string(config.ModeBackfillAndCDC),
 		enableBackfillAndCDCEnv,
+		"verify:",
+		"'verify'",
+		"-verify-run-id",
+		enableVerifyEnv,
 	}
 	for _, bad := range forbidden {
 		if strings.Contains(out, bad) {

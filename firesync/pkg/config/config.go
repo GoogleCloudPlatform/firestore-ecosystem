@@ -97,17 +97,37 @@ type Config struct {
 	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
 
 	// Optional verification configuration (-mode=verify)
-	Verify VerifyConfig `json:"verify"`
+	Verify VerifyConfig `json:"verify,omitzero"`
 }
 
-// VerifyConfig holds settings for FireSync's verification mode (-mode=verify).
+// VerifyConfig holds tuning settings for FireSync's verification mode (-mode=verify).
+// Zero values defer to the verifier package's defaults.
 type VerifyConfig struct {
-	RunID                  string `json:"runId,omitempty"`                  // Optional run identifier for ./verify_output/<runId>/ (defaults to UTC timestamp)
-	Workers                int    `json:"workers,omitempty"`                // Number of concurrent goroutines verifying _id slices in parallel on this VM (default 32)
-	BatchSize              int    `json:"batchSize,omitempty"`              // Cursor batch size and $in lookup batch size (default 1000)
-	MaxSplitsPerCollection int    `json:"maxSplitsPerCollection,omitempty"` // Upper bound on _id partition slices planned per collection (default 512)
-	TargetChunkSize        int    `json:"targetChunkSize,omitempty"`        // Target number of documents per _id partition slice; slices = clamp(docs/targetChunkSize, 1, maxSplits) (default 25000)
-	SampleSize             int    `json:"sampleSize,omitempty"`             // Minimum _ids sampled from source via $sample to pick balanced slice boundaries (default 1000)
+	Workers                int `json:"workers,omitempty"`                // Number of concurrent goroutines verifying _id slices in parallel (0 defers to verifier default: 32)
+	BatchSize              int `json:"batchSize,omitempty"`              // Cursor batch size and $in lookup batch size (0 defers to verifier default: 1000)
+	MaxSplitsPerCollection int `json:"maxSplitsPerCollection,omitempty"` // Upper bound on _id partition slices planned per collection (0 defers to verifier default: 512)
+	TargetChunkSize        int `json:"targetChunkSize,omitempty"`        // Target number of documents per _id partition slice (0 defers to verifier default: 25000)
+	SampleSize             int `json:"sampleSize,omitempty"`             // Minimum _ids sampled from source via $sample to pick balanced slice boundaries (0 defers to verifier default: 1000)
+}
+
+// Validate checks that all numeric verification settings are non-negative (0 means unset/default).
+func (c VerifyConfig) Validate() error {
+	if c.Workers < 0 {
+		return fmt.Errorf("invalid verify.workers: %d. Must be >= 0", c.Workers)
+	}
+	if c.BatchSize < 0 {
+		return fmt.Errorf("invalid verify.batchSize: %d. Must be >= 0", c.BatchSize)
+	}
+	if c.MaxSplitsPerCollection < 0 {
+		return fmt.Errorf("invalid verify.maxSplitsPerCollection: %d. Must be >= 0", c.MaxSplitsPerCollection)
+	}
+	if c.TargetChunkSize < 0 {
+		return fmt.Errorf("invalid verify.targetChunkSize: %d. Must be >= 0", c.TargetChunkSize)
+	}
+	if c.SampleSize < 0 {
+		return fmt.Errorf("invalid verify.sampleSize: %d. Must be >= 0", c.SampleSize)
+	}
+	return nil
 }
 
 // TelemetryConfig represents optional HTTP and JSON file telemetry settings.
@@ -427,6 +447,10 @@ func validateConfig(config *Config) error {
 	}
 
 	if err := config.Telemetry.Validate(); err != nil {
+		return err
+	}
+
+	if err := config.Verify.Validate(); err != nil {
 		return err
 	}
 

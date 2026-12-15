@@ -375,4 +375,41 @@ func TestConfigSanitizedJSON(t *testing.T) {
 			t.Errorf("SanitizedJSON() = %q on error, want empty string", got)
 		}
 	})
+
+	t.Run("verify_config_omitted_when_zero_and_preserved_when_set", func(t *testing.T) {
+		unsetCfg := &Config{SaveThreshold: 100}
+		unsetJSON, err := unsetCfg.SanitizedJSON()
+		if err != nil {
+			t.Fatalf("SanitizedJSON() error = %v, want nil", err)
+		}
+		if strings.Contains(unsetJSON, `"verify"`) {
+			t.Errorf("SanitizedJSON() unexpectedly included zero Verify block:\n%s", unsetJSON)
+		}
+
+		wantVerify := VerifyConfig{
+			Workers:                16,
+			BatchSize:              500,
+			MaxSplitsPerCollection: 128,
+			TargetChunkSize:        10000,
+			SampleSize:             2000,
+		}
+		setCfg := &Config{
+			SaveThreshold: 100,
+			Verify:        wantVerify,
+		}
+		if got := setCfg.Sanitized(); got.Verify != wantVerify {
+			t.Errorf("Sanitized().Verify = %+v, want %+v", got.Verify, wantVerify)
+		}
+		setJSON, err := setCfg.SanitizedJSON()
+		if err != nil {
+			t.Fatalf("SanitizedJSON() error = %v, want nil", err)
+		}
+		var decoded Config
+		if err := json.Unmarshal([]byte(setJSON), &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(SanitizedJSON()) error = %v", err)
+		}
+		if decoded.Verify != wantVerify {
+			t.Errorf("decoded Verify = %+v, want %+v", decoded.Verify, wantVerify)
+		}
+	})
 }

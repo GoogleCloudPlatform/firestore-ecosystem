@@ -38,6 +38,8 @@ const (
 	// ModeCaptureResumeToken saves the current change stream resume token, then exits.
 	ModeCaptureResumeToken Mode = "capture-resume-token"
 	// ModeVerify verifies migrated data between source MongoDB and target Firestore.
+	// It is valid but not listed: the command-line tool leaves it out of the help text
+	// and refuses to run it unless it is switched on (see cmd/firesync).
 	ModeVerify Mode = "verify"
 )
 
@@ -45,8 +47,8 @@ const (
 var validModes = []Mode{ModeBackfillOnly, ModeBackfillAndCDC, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken, ModeVerify}
 
 // listedModes lists the modes named in the invalid-mode error, in the order they
-// are shown. ModeBackfillAndCDC is valid but deliberately left out.
-var listedModes = []Mode{ModeBackfillOnly, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken, ModeVerify}
+// are shown. ModeBackfillAndCDC and ModeVerify are valid but deliberately left out.
+var listedModes = []Mode{ModeBackfillOnly, ModeCDCOnly, ModeRetryDLQ, ModeCaptureResumeToken}
 
 // IsValid reports whether m is one of the supported modes.
 func (m Mode) IsValid() bool {
