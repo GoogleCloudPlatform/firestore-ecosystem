@@ -129,6 +129,12 @@ func TestDirLock_SameDirContention_ReturnsErrDirLockHeld(t *testing.T) {
 		if !strings.Contains(err.Error(), first.Path()) {
 			t.Errorf("attempt %d: error %q does not contain lock path %q", i+1, err.Error(), first.Path())
 		}
+		if !strings.Contains(err.Error(), "state directory") {
+			t.Errorf("attempt %d: error %q does not contain \"state directory\"", i+1, err.Error())
+		}
+		if strings.Contains(err.Error(), "working directory") {
+			t.Errorf("attempt %d: error %q incorrectly contains \"working directory\"", i+1, err.Error())
+		}
 	}
 
 	if err := first.Release(); err != nil {

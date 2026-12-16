@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package state defines shared state-directory constants and helpers for
-// FireSync runtime state files (checkpoints, resume tokens, initial migration
-// state, dead letter queues, and the advisory directory lock).
+// Package state defines shared state directory constants, legacy root-state
+// upgrade checks, and helpers for FireSync runtime state files (checkpoints,
+// resume tokens, initial migration state, dead letter queues, telemetry metrics,
+// and the advisory directory lock).
 package state
 
 import (
@@ -30,6 +31,10 @@ const (
 	// state files.
 	DefaultStateDir = ".firesync"
 
+	// DefaultMetricsFileName is the default JSON status snapshot filename
+	// written inside the state directory on non-dry-run runs.
+	DefaultMetricsFileName = "metrics.json"
+
 	// DirPerm is the owner-only permission mode applied when creating state
 	// directories.
 	DirPerm os.FileMode = 0o700
@@ -41,8 +46,8 @@ var ErrEmptyDir = errors.New("state directory path must not be empty")
 // CleanDir validates that dir is non-blank and returns filepath.Clean(dir).
 // Blankness is checked with strings.TrimSpace, while non-blank paths are passed
 // verbatim to filepath.Clean so significant leading or trailing whitespace in
-// directory names is preserved consistently across CLI parsing and migrator
-// state paths.
+// directory names is preserved consistently across config loading, legacy state
+// checks, and migrator state paths.
 func CleanDir(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", ErrEmptyDir

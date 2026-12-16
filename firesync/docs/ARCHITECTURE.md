@@ -38,7 +38,7 @@ Used when `parallelReadsEnabled` is `true` and the collection has at least `minD
 
 ## Checkpoints and recovery
 
-FireSync stores its progress in files in the working directory inside a hidden `.firesync/` directory (configurable via `-state-dir`).
+FireSync stores its progress in files inside a hidden `.firesync/` state directory (configurable via `stateDir` in the config file, relative to the working directory).
 
 ### State files
 
@@ -49,6 +49,7 @@ FireSync stores its progress in files in the working directory inside a hidden `
 | `.firesync/backfillCheckpoint-<db>-<collection>-partition-*.json` | `backfill-only` | Per-split backfill progress, used to resume an interrupted backfill. |
 | `.firesync/dlq-global.jsonl` (`.firesync/dlq-pair<N>.jsonl` with several database pairs) | `backfill-only`, `cdc-only`, `retry-dlq` | Dead letter queue: writes that failed after all retries. Retry them with `-mode=retry-dlq`. |
 | `.firesync/firesync.lock` | `capture-resume-token`, `backfill-only`, `cdc-only`, `retry-dlq` (skipped with `-dry-run`) | 0-byte advisory OS file lock preventing concurrent FireSync processes in the same state directory from corrupting checkpoints or DLQ files. The OS releases the lock automatically on exit or crash, and the file intentionally stays on disk. Never delete `firesync.lock` while FireSync is running. |
+| `.firesync/metrics.json` | `capture-resume-token`, `backfill-only`, `cdc-only`, `retry-dlq` (skipped with `-dry-run` unless `telemetry.metricsFile` / `-metrics-file` is set) | Live atomic `1s` (plus startup `STARTING` and terminal) JSON telemetry status snapshot. Overridable via `telemetry.metricsFile` or `-metrics-file`. |
 
 ### When checkpoints are saved
 
@@ -98,7 +99,7 @@ What to know:
 What to know:
 
 - **The compatibility report is a checklist, not a test.** It lists the `_id` types and field names that a real test would try, and the settings that transform them. It does not try them against the target.
-- **A `cdc-only` dry run does not write state files or create `.firesync/`.** If the working directory has no resume token, it does not create one or write any state files.
+- **A `cdc-only` dry run does not write state files or create `.firesync/`.** If the state directory has no resume token, it does not create one or write any state files.
 - **A `backfill-only` dry run also logs `Backfill completed successfully`.** Nothing was copied.
 - With `capture-resume-token`, a dry run checks that a change stream can be opened and saves nothing.
 
@@ -107,12 +108,12 @@ What to know:
 ```text
 firesync/
 ├── cmd/firesync/        # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
-├── internal/state/      # Shared state-directory constants, normalization, and creation helpers
+├── internal/state/      # Shared state directory constants, normalization, creation helpers, and legacy root-state checks
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
 ├── pkg/logger/          # Logging
 ├── pkg/migration/       # Backfill and replication engine (see below)
-├── pkg/telemetry/       # Opt-in HTTP telemetry (/status) and atomic JSON status file
+├── pkg/telemetry/       # HTTP telemetry (/status) and atomic JSON status file
 ├── docs/                # User documentation
 ├── e2e/                 # End-to-end tests (separate Go module)
 └── sample_config.json   # Example with every top-level option

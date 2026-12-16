@@ -28,7 +28,7 @@ import (
 const DirLockFileName = "firesync.lock"
 
 // ErrDirLockHeld indicates another FireSync process already holds the directory lock.
-var ErrDirLockHeld = errors.New("working directory is already locked by another firesync process")
+var ErrDirLockHeld = errors.New("state directory is already locked by another firesync process")
 
 // DirLock represents an acquired exclusive advisory OS lock on a state directory.
 type DirLock struct {
@@ -54,7 +54,7 @@ func AcquireDirLock(dir string) (*DirLock, error) {
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open working directory lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("failed to open state directory lock %s: %w", lockPath, err)
 	}
 
 	if err := lockDirFile(f); err != nil {
@@ -62,7 +62,7 @@ func AcquireDirLock(dir string) (*DirLock, error) {
 		if errors.Is(err, ErrDirLockHeld) {
 			return nil, fmt.Errorf("%w: %s", ErrDirLockHeld, lockPath)
 		}
-		return nil, fmt.Errorf("failed to acquire working directory lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("failed to acquire state directory lock %s: %w", lockPath, err)
 	}
 
 	return &DirLock{
@@ -102,12 +102,12 @@ func (l *DirLock) Release() error {
 
 	var unlockErr error
 	if err := unlockDirFile(f); err != nil {
-		unlockErr = fmt.Errorf("failed to unlock working directory lock %s: %w", l.path, err)
+		unlockErr = fmt.Errorf("failed to unlock state directory lock %s: %w", l.path, err)
 	}
 
 	var closeErr error
 	if err := f.Close(); err != nil {
-		closeErr = fmt.Errorf("failed to close working directory lock %s: %w", l.path, err)
+		closeErr = fmt.Errorf("failed to close state directory lock %s: %w", l.path, err)
 	}
 
 	return errors.Join(unlockErr, closeErr)

@@ -26,11 +26,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
@@ -123,13 +125,25 @@ func withTelemetry(tel map[string]any) testConfigOption {
 	}
 }
 
+func withStateDir(dir string) testConfigOption {
+	return func(cfg map[string]any) {
+		cfg["stateDir"] = dir
+	}
+}
+
 // writeTestConfig creates a temporary working directory, switches the test's working
 // directory into it via t.Chdir, and writes a minimal valid config.json there.
 func writeTestConfig(t *testing.T, fullDocMode string, opts ...testConfigOption) string {
 	t.Helper()
 	workDir := t.TempDir()
 	t.Chdir(workDir)
-	cfgPath := filepath.Join(workDir, "config.json")
+	return writeTestConfigAt(t, filepath.Join(workDir, "config.json"), fullDocMode, opts...)
+}
+
+// writeTestConfigAt writes a minimal valid config JSON at cfgPath without changing
+// the working directory.
+func writeTestConfigAt(t *testing.T, cfgPath, fullDocMode string, opts ...testConfigOption) string {
+	t.Helper()
 	cfg := map[string]any{
 		"databasePairs": []map[string]any{
 			{
@@ -160,6 +174,40 @@ func writeTestConfig(t *testing.T, fullDocMode string, opts ...testConfigOption)
 		t.Fatalf("os.WriteFile config: %v", err)
 	}
 	return cfgPath
+}
+
+func parseActiveConfigFromLog(t *testing.T, logOut string) (config.Config, string) {
+	t.Helper()
+	const quotedPrefix = `msg="Active Configuration:`
+	if idx := strings.Index(logOut, quotedPrefix); idx >= 0 {
+		rest := logOut[idx+len("msg="):]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[:nl]
+		}
+		rest = strings.TrimRight(rest, "\r")
+		msg, err := strconv.Unquote(rest)
+		if err != nil {
+			t.Fatalf("strconv.Unquote Active Configuration log line %q: %v", rest, err)
+		}
+		rawJSON := strings.TrimPrefix(msg, "Active Configuration:\n")
+		var cfg config.Config
+		if err := json.Unmarshal([]byte(rawJSON), &cfg); err != nil {
+			t.Fatalf("json.Unmarshal Active Configuration: %v\nraw:\n%s", err, rawJSON)
+		}
+		return cfg, rawJSON
+	}
+
+	const rawPrefix = "Active Configuration:\n"
+	idx := strings.Index(logOut, rawPrefix)
+	if idx < 0 {
+		t.Fatalf("log output missing Active Configuration:\n%s", logOut)
+	}
+	var cfg config.Config
+	rawTail := logOut[idx+len(rawPrefix):]
+	if err := json.NewDecoder(strings.NewReader(rawTail)).Decode(&cfg); err != nil {
+		t.Fatalf("decode raw Active Configuration: %v\nraw:\n%s", err, rawTail)
+	}
+	return cfg, rawTail
 }
 
 func assertFileClosed(t *testing.T, f *os.File) {
@@ -770,12 +818,11 @@ func TestRun(t *testing.T) {
 }
 
 func TestNewMigratorWiresOptions(t *testing.T) {
-	cfg := &config.Config{}
+	stateDir := filepath.Join("custom", "state")
+	cfg := &config.Config{StateDir: stateDir}
 	log := logger.New()
 	ts := &primitive.Timestamp{T: 1716234000, I: 1}
-	stateDir := filepath.Join("custom", "state")
 	opts := cliOptions{
-		StateDir:          stateDir,
 		CDCStartTimestamp: ts,
 		DryRun:            true,
 	}
@@ -1040,41 +1087,101 @@ func (r *cancelOnStartRunner) waitDone(t *testing.T) {
 }
 
 func TestMergeAndValidateTelemetryConfig(t *testing.T) {
+	defaultMetrics := filepath.Join(state.DefaultStateDir, state.DefaultMetricsFileName)
+	customStateDir := filepath.Join("custom", "state")
+	customMetrics := filepath.Join(customStateDir, state.DefaultMetricsFileName)
+	absMetrics := filepath.Join(t.TempDir(), "abs_status.json")
+
 	tests := []struct {
-		name    string
-		base    config.TelemetryConfig
-		opts    cliOptions
-		want    config.TelemetryConfig
-		wantErr string
+		name     string
+		base     config.TelemetryConfig
+		opts     cliOptions
+		stateDir string
+		want     config.TelemetryConfig
+		wantErr  string
 	}{
 		{
-			name: "preserves_config_when_cli_omitted",
-			base: config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", AllowNonLoopback: true, MetricsFile: "/tmp/a.json"},
-			want: config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", AllowNonLoopback: true, MetricsFile: "/tmp/a.json"},
+			name:     "non_dry_run_defaults_metrics_file_for_empty_state_dir",
+			stateDir: "",
+			want:     config.TelemetryConfig{MetricsFile: defaultMetrics},
 		},
 		{
-			name: "cli_overrides_http_addr_and_metrics_file",
-			base: config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", MetricsFile: "/tmp/a.json"},
-			opts: cliOptions{TelemetryAddr: "127.0.0.1:9191", MetricsFile: "/tmp/b.json"},
-			want: config.TelemetryConfig{HTTPAddr: "127.0.0.1:9191", MetricsFile: "/tmp/b.json"},
+			name:     "non_dry_run_defaults_metrics_file_for_default_state_dir",
+			stateDir: state.DefaultStateDir,
+			want:     config.TelemetryConfig{MetricsFile: defaultMetrics},
+		},
+		{
+			name:     "non_dry_run_defaults_metrics_file_for_custom_state_dir",
+			stateDir: "./custom/state/",
+			want:     config.TelemetryConfig{MetricsFile: customMetrics},
+		},
+		{
+			name:     "non_dry_run_defaults_metrics_file_for_dot_state_dir",
+			stateDir: ".",
+			want:     config.TelemetryConfig{MetricsFile: state.DefaultMetricsFileName},
+		},
+		{
+			name:     "dry_run_skips_default_metrics_file_when_unconfigured",
+			opts:     cliOptions{DryRun: true},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{MetricsFile: ""},
+		},
+		{
+			name:     "dry_run_preserves_explicit_config_metrics_file",
+			base:     config.TelemetryConfig{MetricsFile: "config_status.json"},
+			opts:     cliOptions{DryRun: true},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{MetricsFile: "config_status.json"},
+		},
+		{
+			name:     "dry_run_preserves_explicit_cli_metrics_file",
+			opts:     cliOptions{DryRun: true, MetricsFile: absMetrics},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{MetricsFile: absMetrics},
+		},
+		{
+			name:     "preserves_config_when_cli_omitted",
+			base:     config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", AllowNonLoopback: true, MetricsFile: "/tmp/a.json"},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", AllowNonLoopback: true, MetricsFile: "/tmp/a.json"},
+		},
+		{
+			name:     "preserves_relative_config_metrics_file_verbatim_with_custom_state_dir",
+			base:     config.TelemetryConfig{MetricsFile: "rel_config.json"},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{MetricsFile: "rel_config.json"},
+		},
+		{
+			name:     "cli_overrides_http_addr_and_metrics_file",
+			base:     config.TelemetryConfig{HTTPAddr: "127.0.0.1:9090", MetricsFile: "/tmp/a.json"},
+			opts:     cliOptions{TelemetryAddr: "127.0.0.1:9191", MetricsFile: "/tmp/b.json"},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{HTTPAddr: "127.0.0.1:9191", MetricsFile: "/tmp/b.json"},
+		},
+		{
+			name:     "cli_relative_metrics_file_overrides_config_verbatim",
+			base:     config.TelemetryConfig{MetricsFile: "rel_config.json"},
+			opts:     cliOptions{MetricsFile: "cli_status.json"},
+			stateDir: customStateDir,
+			want:     config.TelemetryConfig{MetricsFile: "cli_status.json"},
 		},
 		{
 			name: "cli_allow_non_loopback_true_overrides_config_false",
 			base: config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: false},
 			opts: cliOptions{TelemetryAllowNonLoopback: boolPtr(true)},
-			want: config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: true},
+			want: config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: true, MetricsFile: defaultMetrics},
 		},
 		{
 			name: "config_allow_non_loopback_true_authorizes_cli_non_loopback_addr",
 			base: config.TelemetryConfig{AllowNonLoopback: true},
 			opts: cliOptions{TelemetryAddr: "0.0.0.0:9090"},
-			want: config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: true},
+			want: config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: true, MetricsFile: defaultMetrics},
 		},
 		{
 			name:    "explicit_allow_non_loopback_false_overrides_config_true_and_rejects_non_loopback",
 			base:    config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: true},
 			opts:    cliOptions{TelemetryAllowNonLoopback: boolPtr(false)},
-			want:    config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: false},
+			want:    config.TelemetryConfig{HTTPAddr: "0.0.0.0:9090", AllowNonLoopback: false, MetricsFile: defaultMetrics},
 			wantErr: "non-loopback",
 		},
 		{
@@ -1087,9 +1194,9 @@ func TestMergeAndValidateTelemetryConfig(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := mergeTelemetryConfig(tc.base, tc.opts)
+			got := mergeTelemetryConfig(tc.base, tc.opts, tc.stateDir)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Fatalf("mergeTelemetryConfig(%+v, %+v) mismatch (-want +got):\n%s", tc.base, tc.opts, diff)
+				t.Fatalf("mergeTelemetryConfig(%+v, %+v, %q) mismatch (-want +got):\n%s", tc.base, tc.opts, tc.stateDir, diff)
 			}
 			err := got.Validate()
 			if tc.wantErr != "" {
@@ -1461,7 +1568,7 @@ func TestRunDirLock(t *testing.T) {
 			t.Fatalf("runWithDeps error = %v, want errors.Is(_, ErrDirLockHeld)", err)
 		}
 		if migratorCalled {
-			t.Fatal("runMigrator called while working-directory lock was held")
+			t.Fatal("runMigrator called while state directory lock was held")
 		}
 		if _, statErr := os.Stat(metricsPath); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", metricsPath, statErr)
@@ -1469,8 +1576,86 @@ func TestRunDirLock(t *testing.T) {
 		if strings.Contains(stdout.String(), "Telemetry HTTP server listening on ") {
 			t.Fatalf("telemetry HTTP server started despite lock failure:\n%s", stdout.String())
 		}
-		if !strings.Contains(stdout.String(), "Failed to acquire working directory lock") {
+		if !strings.Contains(stdout.String(), "Failed to acquire state directory lock") {
 			t.Fatalf("stdout missing lock error log:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("held_lock_does_not_create_default_metrics_file", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		defaultMetricsPath := filepath.Join(state.DefaultStateDir, state.DefaultMetricsFileName)
+
+		heldLock, err := migration.AcquireDirLock(state.DefaultStateDir)
+		if err != nil {
+			t.Fatalf("AcquireDirLock(%q) error = %v", state.DefaultStateDir, err)
+		}
+		defer func() { _ = heldLock.Release() }()
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err = runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only"}, &stdout, nil, deps)
+		if !errors.Is(err, migration.ErrDirLockHeld) {
+			t.Fatalf("runWithDeps error = %v, want errors.Is(_, ErrDirLockHeld)", err)
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator called while state directory lock was held")
+		}
+		if !strings.Contains(stdout.String(), "Failed to acquire state directory lock") {
+			t.Fatalf("stdout missing lock error log:\n%s", stdout.String())
+		}
+		if _, statErr := os.Stat(defaultMetricsPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", defaultMetricsPath, statErr)
+		}
+	})
+
+	t.Run("held_lock_does_not_overwrite_default_metrics_file", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		defaultMetricsPath := filepath.Join(state.DefaultStateDir, state.DefaultMetricsFileName)
+
+		heldLock, err := migration.AcquireDirLock(state.DefaultStateDir)
+		if err != nil {
+			t.Fatalf("AcquireDirLock(%q) error = %v", state.DefaultStateDir, err)
+		}
+		defer func() { _ = heldLock.Release() }()
+
+		const seededContent = `{"phase":"RUNNING","marker":"active-process"}`
+		if err := os.WriteFile(defaultMetricsPath, []byte(seededContent), 0o600); err != nil {
+			t.Fatalf("os.WriteFile(%q): %v", defaultMetricsPath, err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err = runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only"}, &stdout, nil, deps)
+		if !errors.Is(err, migration.ErrDirLockHeld) {
+			t.Fatalf("runWithDeps error = %v, want errors.Is(_, ErrDirLockHeld)", err)
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator called while state directory lock was held")
+		}
+		if !strings.Contains(stdout.String(), "Failed to acquire state directory lock") {
+			t.Fatalf("stdout missing lock error log:\n%s", stdout.String())
+		}
+		got := readFileString(t, defaultMetricsPath)
+		if got != seededContent {
+			t.Fatalf("%s modified while lock held: got %q, want %q", defaultMetricsPath, got, seededContent)
 		}
 	})
 
@@ -1511,7 +1696,7 @@ func TestRunDirLock(t *testing.T) {
 		if strings.Contains(stdout.String(), "Telemetry HTTP server listening on ") {
 			t.Fatalf("telemetry HTTP server started despite lock failure:\n%s", stdout.String())
 		}
-		if !strings.Contains(stdout.String(), "Failed to acquire working directory lock") {
+		if !strings.Contains(stdout.String(), "Failed to acquire state directory lock") {
 			t.Fatalf("stdout missing lock error log:\n%s", stdout.String())
 		}
 	})
@@ -1520,6 +1705,7 @@ func TestRunDirLock(t *testing.T) {
 		requireAdvisoryDirLockSupport(t)
 		var stdout bytes.Buffer
 		cfgPath := writeTestConfig(t, "")
+		wantMetricsPath := filepath.Join(state.DefaultStateDir, state.DefaultMetricsFileName)
 
 		var duringRunErr error
 		var seenCheckpointDir string
@@ -1546,6 +1732,14 @@ func TestRunDirLock(t *testing.T) {
 			t.Fatalf("AcquireDirLock(%q) inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", migration.DefaultStateDir, duringRunErr)
 		}
 
+		activeCfg, _ := parseActiveConfigFromLog(t, stdout.String())
+		if activeCfg.StateDir != state.DefaultStateDir {
+			t.Errorf("Active Configuration stateDir = %q, want %q", activeCfg.StateDir, state.DefaultStateDir)
+		}
+		if activeCfg.Telemetry.MetricsFile != wantMetricsPath {
+			t.Errorf("Active Configuration telemetry.metricsFile = %q, want %q", activeCfg.Telemetry.MetricsFile, wantMetricsPath)
+		}
+
 		info, err := os.Stat(migration.DefaultStateDir)
 		if err != nil {
 			t.Fatalf("os.Stat(%q) error = %v", migration.DefaultStateDir, err)
@@ -1560,6 +1754,22 @@ func TestRunDirLock(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(migration.DefaultStateDir, migration.DirLockFileName)); err != nil {
 			t.Fatalf("os.Stat(%q) error = %v", filepath.Join(migration.DefaultStateDir, migration.DirLockFileName), err)
+		}
+		metricsInfo, err := os.Stat(wantMetricsPath)
+		if err != nil {
+			t.Fatalf("os.Stat(%q) error = %v", wantMetricsPath, err)
+		}
+		if runtime.GOOS != "windows" {
+			if perm := metricsInfo.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%q perm = %#o, want 0600", wantMetricsPath, perm)
+			}
+		}
+		snap, err := loadSnapshotFile(wantMetricsPath)
+		if err != nil {
+			t.Fatalf("loadSnapshotFile(%q) error = %v", wantMetricsPath, err)
+		}
+		if snap.Phase != telemetry.PhaseDone {
+			t.Errorf("default metrics phase = %q, want %q", snap.Phase, telemetry.PhaseDone)
 		}
 		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(root %q) error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
@@ -1578,16 +1788,17 @@ func TestRunDirLock(t *testing.T) {
 		requireAdvisoryDirLockSupport(t)
 		for _, tc := range []struct {
 			name    string
-			flagVal string
+			cfgVal  string
 			wantDir string
 		}{
-			{name: "cleaned_relative_path", flagVal: "./custom/state/", wantDir: filepath.Join("custom", "state")},
-			{name: "leading_whitespace_path", flagVal: " run1", wantDir: " run1"},
+			{name: "cleaned_relative_path", cfgVal: "./custom/state/", wantDir: filepath.Join("custom", "state")},
+			{name: "leading_whitespace_path", cfgVal: " run1", wantDir: " run1"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var stdout bytes.Buffer
-				cfgPath := writeTestConfig(t, "")
+				cfgPath := writeTestConfig(t, "", withStateDir(tc.cfgVal))
 				wantDir := tc.wantDir
+				wantMetricsPath := filepath.Join(wantDir, state.DefaultMetricsFileName)
 
 				var duringRunErr error
 				var seenCheckpointDir string
@@ -1604,7 +1815,7 @@ func TestRunDirLock(t *testing.T) {
 					},
 				}
 
-				args := []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=" + tc.flagVal}
+				args := []string{"-config=" + cfgPath, "-mode=backfill-only"}
 				if err := runWithDeps(t.Context(), args, &stdout, nil, deps); err != nil {
 					t.Fatalf("runWithDeps error = %v, want nil", err)
 				}
@@ -1613,6 +1824,14 @@ func TestRunDirLock(t *testing.T) {
 				}
 				if !errors.Is(duringRunErr, migration.ErrDirLockHeld) {
 					t.Fatalf("AcquireDirLock(%q) inside runMigrator error = %v, want errors.Is(_, ErrDirLockHeld)", wantDir, duringRunErr)
+				}
+
+				activeCfg, _ := parseActiveConfigFromLog(t, stdout.String())
+				if activeCfg.StateDir != wantDir {
+					t.Errorf("Active Configuration stateDir = %q, want %q", activeCfg.StateDir, wantDir)
+				}
+				if activeCfg.Telemetry.MetricsFile != wantMetricsPath {
+					t.Errorf("Active Configuration telemetry.metricsFile = %q, want %q", activeCfg.Telemetry.MetricsFile, wantMetricsPath)
 				}
 
 				info, err := os.Stat(wantDir)
@@ -1629,6 +1848,22 @@ func TestRunDirLock(t *testing.T) {
 				}
 				if _, err := os.Stat(filepath.Join(wantDir, migration.DirLockFileName)); err != nil {
 					t.Fatalf("os.Stat(%q) error = %v", filepath.Join(wantDir, migration.DirLockFileName), err)
+				}
+				metricsInfo, err := os.Stat(wantMetricsPath)
+				if err != nil {
+					t.Fatalf("os.Stat(%q) error = %v", wantMetricsPath, err)
+				}
+				if runtime.GOOS != "windows" {
+					if perm := metricsInfo.Mode().Perm(); perm != 0o600 {
+						t.Errorf("%q perm = %#o, want 0600", wantMetricsPath, perm)
+					}
+				}
+				snap, err := loadSnapshotFile(wantMetricsPath)
+				if err != nil {
+					t.Fatalf("loadSnapshotFile(%q) error = %v", wantMetricsPath, err)
+				}
+				if snap.Phase != telemetry.PhaseDone {
+					t.Errorf("custom state dir metrics phase = %q, want %q", snap.Phase, telemetry.PhaseDone)
 				}
 				if _, err := os.Stat(migration.DefaultStateDir); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", migration.DefaultStateDir, err)
@@ -1720,7 +1955,7 @@ func TestRunDirLock(t *testing.T) {
 		}
 	})
 
-	t.Run("dry_run_skips_lock_file_creation", func(t *testing.T) {
+	t.Run("dry_run_skips_lock_file_and_default_metrics_creation", func(t *testing.T) {
 		var stdout bytes.Buffer
 		cfgPath := writeTestConfig(t, "")
 
@@ -1739,11 +1974,24 @@ func TestRunDirLock(t *testing.T) {
 		if !migratorCalled {
 			t.Fatal("runMigrator was not called in -dry-run mode")
 		}
+		activeCfg, rawJSON := parseActiveConfigFromLog(t, stdout.String())
+		if activeCfg.StateDir != state.DefaultStateDir {
+			t.Errorf("Active Configuration stateDir = %q, want %q", activeCfg.StateDir, state.DefaultStateDir)
+		}
+		if activeCfg.Telemetry.MetricsFile != "" {
+			t.Errorf("Active Configuration telemetry.metricsFile = %q, want empty on -dry-run", activeCfg.Telemetry.MetricsFile)
+		}
+		if !strings.Contains(rawJSON, `"metricsFile": ""`) {
+			t.Errorf("Active Configuration JSON missing empty metricsFile:\n%s", rawJSON)
+		}
 		if _, err := os.Stat(migration.DefaultStateDir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", migration.DefaultStateDir, err)
 		}
 		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
+		}
+		if _, err := os.Stat(state.DefaultMetricsFileName); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", state.DefaultMetricsFileName, err)
 		}
 	})
 
@@ -1794,7 +2042,8 @@ func TestRunDirLock(t *testing.T) {
 
 	t.Run("distinct_state_dirs_in_same_cwd_do_not_contend", func(t *testing.T) {
 		requireAdvisoryDirLockSupport(t)
-		cfgPath := writeTestConfig(t, "")
+		cfgPathA := writeTestConfig(t, "", withStateDir("run-a"))
+		cfgPathB := writeTestConfigAt(t, filepath.Join(filepath.Dir(cfgPathA), "config-b.json"), "", withStateDir("run-b"))
 
 		runAStarted := make(chan struct{})
 		releaseRunA := make(chan struct{})
@@ -1812,7 +2061,7 @@ func TestRunDirLock(t *testing.T) {
 		}
 		var stdoutA bytes.Buffer
 		go func() {
-			runAErrCh <- runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=run-a"}, &stdoutA, nil, depsA)
+			runAErrCh <- runWithDeps(t.Context(), []string{"-config=" + cfgPathA, "-mode=backfill-only"}, &stdoutA, nil, depsA)
 		}()
 
 		select {
@@ -1830,7 +2079,7 @@ func TestRunDirLock(t *testing.T) {
 				return nil
 			},
 		}
-		errB := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-state-dir=run-b"}, &stdoutB, nil, depsB)
+		errB := runWithDeps(t.Context(), []string{"-config=" + cfgPathB, "-mode=backfill-only"}, &stdoutB, nil, depsB)
 		closeReleaseRunA()
 		errA := <-runAErrCh
 
@@ -1849,6 +2098,12 @@ func TestRunDirLock(t *testing.T) {
 		if _, err := os.Stat(filepath.Join("run-b", migration.DirLockFileName)); err != nil {
 			t.Fatalf("os.Stat(run-b lock) error = %v", err)
 		}
+		if _, err := loadSnapshotFile(filepath.Join("run-a", state.DefaultMetricsFileName)); err != nil {
+			t.Fatalf("loadSnapshotFile(run-a metrics) error = %v", err)
+		}
+		if _, err := loadSnapshotFile(filepath.Join("run-b", state.DefaultMetricsFileName)); err != nil {
+			t.Fatalf("loadSnapshotFile(run-b metrics) error = %v", err)
+		}
 		if _, err := os.Stat(migration.DirLockFileName); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(root %q) error = %v, want os.ErrNotExist", migration.DirLockFileName, err)
 		}
@@ -1857,10 +2112,10 @@ func TestRunDirLock(t *testing.T) {
 	t.Run("log_file_and_metrics_file_remain_verbatim_with_custom_state_dir", func(t *testing.T) {
 		requireAdvisoryDirLockSupport(t)
 		var stdout bytes.Buffer
-		cfgPath := writeTestConfig(t, "")
 		const stateDir = "custom-state"
 		const logRel = "verbatim.log"
 		const metricsRel = "verbatim_metrics.json"
+		cfgPath := writeTestConfig(t, "", withStateDir(stateDir))
 
 		deps := runDeps{
 			maximizeFDLimit: func(*logger.Logger) {},
@@ -1872,7 +2127,6 @@ func TestRunDirLock(t *testing.T) {
 		args := []string{
 			"-config=" + cfgPath,
 			"-mode=backfill-only",
-			"-state-dir=" + stateDir,
 			"-log-file=" + logRel,
 			"-metrics-file=" + metricsRel,
 		}
@@ -1892,8 +2146,93 @@ func TestRunDirLock(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(stateDir, metricsRel)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", filepath.Join(stateDir, metricsRel), err)
 		}
+		if _, err := os.Stat(filepath.Join(stateDir, state.DefaultMetricsFileName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist when -metrics-file overrides default", filepath.Join(stateDir, state.DefaultMetricsFileName), err)
+		}
 		if _, err := os.Stat(filepath.Join(stateDir, migration.DirLockFileName)); err != nil {
 			t.Fatalf("os.Stat(%q) error = %v", filepath.Join(stateDir, migration.DirLockFileName), err)
+		}
+	})
+
+	t.Run("config_telemetry_metrics_file_remains_verbatim_with_custom_state_dir", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		const stateDir = "custom-state"
+		const logRel = "verbatim.log"
+		const cfgMetricsRel = "config_metrics.json"
+		cfgPath := writeTestConfig(
+			t,
+			"",
+			withStateDir(stateDir),
+			withTelemetry(map[string]any{"metricsFile": cfgMetricsRel}),
+		)
+
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				return nil
+			},
+		}
+
+		args := []string{
+			"-config=" + cfgPath,
+			"-mode=backfill-only",
+			"-log-file=" + logRel,
+		}
+		if err := runWithDeps(t.Context(), args, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+
+		if _, err := os.Stat(logRel); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v, want verbatim log file", logRel, err)
+		}
+		if _, err := loadSnapshotFile(cfgMetricsRel); err != nil {
+			t.Fatalf("loadSnapshotFile(%q) error = %v, want verbatim config metrics file", cfgMetricsRel, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, cfgMetricsRel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", filepath.Join(stateDir, cfgMetricsRel), err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, state.DefaultMetricsFileName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist when telemetry.metricsFile overrides default", filepath.Join(stateDir, state.DefaultMetricsFileName), err)
+		}
+	})
+
+	t.Run("default_metrics_file_uses_custom_state_dir_while_log_file_stays_verbatim", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		const stateDir = "custom-state"
+		const logRel = "verbatim.log"
+		cfgPath := writeTestConfig(t, "", withStateDir(stateDir))
+		wantMetricsPath := filepath.Join(stateDir, state.DefaultMetricsFileName)
+
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				return nil
+			},
+		}
+
+		args := []string{
+			"-config=" + cfgPath,
+			"-mode=backfill-only",
+			"-log-file=" + logRel,
+		}
+		if err := runWithDeps(t.Context(), args, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+
+		if _, err := os.Stat(logRel); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v, want verbatim log file", logRel, err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, logRel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", filepath.Join(stateDir, logRel), err)
+		}
+		snap, err := loadSnapshotFile(wantMetricsPath)
+		if err != nil {
+			t.Fatalf("loadSnapshotFile(%q) error = %v", wantMetricsPath, err)
+		}
+		if snap.Phase != telemetry.PhaseDone {
+			t.Errorf("default metrics phase = %q, want %q", snap.Phase, telemetry.PhaseDone)
 		}
 	})
 
@@ -1991,6 +2330,195 @@ func TestRunDirLock(t *testing.T) {
 		}
 		if migratorCalled {
 			t.Fatal("runMigrator called despite -allow-insecure-transport=false")
+		}
+	})
+}
+
+func TestRunLegacyRootStateGuard(t *testing.T) {
+	t.Run("legacy_root_file_fails_fast_before_lock_and_state_dir_creation", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		logPath := filepath.Join(t.TempDir(), "firesync.log")
+		if err := os.WriteFile("resumeToken-global.json", []byte(`{"token":"secret"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile legacy file: %v", err)
+		}
+
+		var openedFile *os.File
+		lockCalled := false
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			openLogFile: func(l *logger.Logger, p string) (*os.File, error) {
+				f, err := l.SetOutputFile(p)
+				openedFile = f
+				return f, err
+			},
+			acquireDirLock: func(dir string) (*migration.DirLock, error) {
+				lockCalled = true
+				return migration.AcquireDirLock(dir)
+			},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=cdc-only", "-log-file=" + logPath}, &stdout, nil, deps)
+		if !errors.Is(err, state.ErrLegacyStateDetected) {
+			t.Fatalf("runWithDeps error = %v, want errors.Is(_, state.ErrLegacyStateDetected)", err)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("error leaked legacy file payload: %q", err.Error())
+		}
+		assertFileClosed(t, openedFile)
+		if lockCalled {
+			t.Fatal("acquireDirLock called despite legacy root state detection")
+		}
+		if migratorCalled {
+			t.Fatal("runMigrator called despite legacy root state detection")
+		}
+		if _, statErr := os.Stat(state.DefaultStateDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", state.DefaultStateDir, statErr)
+		}
+		if _, statErr := os.Stat(migration.DirLockFileName); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", migration.DirLockFileName, statErr)
+		}
+		if _, statErr := os.Stat(state.DefaultMetricsFileName); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) error = %v, want os.ErrNotExist", state.DefaultMetricsFileName, statErr)
+		}
+
+		fileContent := readFileString(t, logPath)
+		for _, out := range []string{stdout.String(), fileContent} {
+			for _, want := range []string{"State directory check failed", "resumeToken-global.json", ".firesync", `\"stateDir\": \".\"`} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "secret") {
+				t.Errorf("output leaked legacy file payload:\n%s", out)
+			}
+		}
+	})
+
+	t.Run("same_state_dir_dot_succeeds_with_legacy_root_files", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "", withStateDir("."))
+		if err := os.WriteFile("resumeToken-global.json", []byte(`{"token":"v1"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile legacy file: %v", err)
+		}
+
+		migratorCalled := false
+		var seenCheckpointDir string
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(_ context.Context, m *migration.Migrator, _ *config.Config, _ cliOptions, _ *logger.Logger) error {
+				migratorCalled = true
+				seenCheckpointDir = m.CheckpointDir
+				return nil
+			},
+		}
+
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=cdc-only"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator was not called")
+		}
+		if seenCheckpointDir != "." {
+			t.Errorf("m.CheckpointDir = %q, want \".\"", seenCheckpointDir)
+		}
+		if _, err := loadSnapshotFile(state.DefaultMetricsFileName); err != nil {
+			t.Fatalf("loadSnapshotFile(%q) error = %v", state.DefaultMetricsFileName, err)
+		}
+	})
+
+	t.Run("initialized_state_dir_succeeds_with_leftover_legacy_root_files", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		if err := os.WriteFile("resumeToken-global.json", []byte(`{"token":"old"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile legacy file: %v", err)
+		}
+		if err := os.MkdirAll(state.DefaultStateDir, state.DirPerm); err != nil {
+			t.Fatalf("os.MkdirAll(%q): %v", state.DefaultStateDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(state.DefaultStateDir, "resumeToken-global.json"), []byte(`{"token":"migrated"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile initialized state file: %v", err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=cdc-only"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator was not called")
+		}
+	})
+
+	t.Run("root_only_firesync_lock_does_not_trigger_false_positive", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		if err := os.WriteFile(migration.DirLockFileName, []byte{}, 0o600); err != nil {
+			t.Fatalf("os.WriteFile(%q): %v", migration.DirLockFileName, err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator was not called")
+		}
+		if _, err := os.Stat(filepath.Join(state.DefaultStateDir, migration.DirLockFileName)); err != nil {
+			t.Fatalf("os.Stat(%q) error = %v", filepath.Join(state.DefaultStateDir, migration.DirLockFileName), err)
+		}
+	})
+
+	t.Run("dry_run_skips_legacy_root_state_guard", func(t *testing.T) {
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+		if err := os.WriteFile("resumeToken-global.json", []byte(`{"token":"old"}`), 0o600); err != nil {
+			t.Fatalf("os.WriteFile legacy file: %v", err)
+		}
+
+		migratorCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			runMigrator: func(context.Context, *migration.Migrator, *config.Config, cliOptions, *logger.Logger) error {
+				migratorCalled = true
+				return nil
+			},
+		}
+
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=backfill-only", "-dry-run"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps(-dry-run) error = %v, want nil", err)
+		}
+		if !migratorCalled {
+			t.Fatal("runMigrator was not called in -dry-run mode")
+		}
+		if _, statErr := os.Stat(state.DefaultStateDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", state.DefaultStateDir, statErr)
+		}
+		if _, statErr := os.Stat(state.DefaultMetricsFileName); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("os.Stat(%q) after -dry-run error = %v, want os.ErrNotExist", state.DefaultMetricsFileName, statErr)
 		}
 	})
 }

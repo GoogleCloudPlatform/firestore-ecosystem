@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 )
 
@@ -39,6 +40,7 @@ const (
 // Config represents the main configuration structure
 type Config struct {
 	DatabasePairs             []DatabasePair `json:"databasePairs"`
+	StateDir                  string         `json:"stateDir,omitempty"`        // Directory for runtime state files (relative to working directory; defaults to ".firesync")
 	SaveThreshold             int            `json:"saveThreshold"`             // Number of processed events before saving a resume token checkpoint
 	CheckpointIntervalMinutes int            `json:"checkpointIntervalMinutes"` // Checkpoint interval in minutes
 	ForceOrderedOperations    bool           `json:"forceOrderedOperations"`    // Force ordered operations for all types
@@ -214,6 +216,8 @@ func LoadConfigWithOptions(configPath string, opts LoadOptions) (*Config, error)
 	if err := validateConfig(&config); err != nil {
 		return nil, err
 	}
+
+	config.StateDir = state.ResolveDir(config.StateDir)
 
 	// Set default save threshold if not provided
 	if config.SaveThreshold <= 0 {
@@ -411,6 +415,12 @@ func validateConfig(config *Config) error {
 
 	if config.MaxBackfillSplits < 0 {
 		return fmt.Errorf("invalid maxBackfillSplits: %d. Must be >= 0", config.MaxBackfillSplits)
+	}
+
+	if config.StateDir != "" {
+		if _, err := state.CleanDir(config.StateDir); err != nil {
+			return fmt.Errorf("invalid stateDir: %w", err)
+		}
 	}
 
 	if err := config.Telemetry.Validate(); err != nil {

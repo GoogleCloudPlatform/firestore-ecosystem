@@ -55,12 +55,12 @@ func LoadInitialMigrationState(filePath string) (*InitialMigrationState, error) 
 		return nil, fmt.Errorf("failed to read initial migration state file: %w", err)
 	}
 
-	var state InitialMigrationState
-	if err := json.Unmarshal(data, &state); err != nil {
+	var migState InitialMigrationState
+	if err := json.Unmarshal(data, &migState); err != nil {
 		return nil, fmt.Errorf("failed to parse initial migration state: %w", err)
 	}
 
-	return &state, nil
+	return &migState, nil
 }
 
 // SaveInitialMigrationState saves the initial migration state to a file
@@ -69,15 +69,15 @@ func SaveInitialMigrationState(filePath string, status string, failedCount int64
 		return err
 	}
 
-	state := InitialMigrationState{
+	migState := InitialMigrationState{
 		Status:      status,
 		FailedCount: failedCount,
 	}
 	if status == StatusCompleted || status == StatusCompletedWithFailures {
-		state.CompletedAt = time.Now()
+		migState.CompletedAt = time.Now()
 	}
 
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.MarshalIndent(migState, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal initial migration state: %w", err)
 	}

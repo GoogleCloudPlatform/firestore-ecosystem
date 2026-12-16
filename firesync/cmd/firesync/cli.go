@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
@@ -35,7 +34,6 @@ const (
 	programName = "firesync"
 
 	flagConfig                    = "config"
-	flagStateDir                  = "state-dir"
 	flagMode                      = "mode"
 	flagLogLevel                  = "log-level"
 	flagLogFile                   = "log-file"
@@ -65,7 +63,6 @@ var (
 // cliOptions holds parsed and validated command-line options for FireSync.
 type cliOptions struct {
 	ConfigPath                string
-	StateDir                  string
 	Mode                      config.Mode
 	LogLevel                  string
 	LogFile                   string
@@ -86,7 +83,6 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	fs.Usage = func() {}
 
 	configPath := fs.String(flagConfig, config.DefaultConfigPath, "Path to configuration file")
-	stateDir := fs.String(flagStateDir, state.DefaultStateDir, "Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock)")
 	modeFlag := fs.String(flagMode, string(config.ModeBackfillOnly),
 		fmt.Sprintf("Operation mode: '%s', '%s', '%s', or '%s'",
 			config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken))
@@ -102,7 +98,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	telemetryAddr := fs.String(flagTelemetryAddr, "", "Listen address (host:port) for telemetry HTTP server (/status)")
 	telemetryAllowNonLoopback := fs.Bool(flagTelemetryAllowNonLoopback, false, "Allow -telemetry-addr to bind to non-loopback interfaces")
 	allowInsecureTransport := fs.Bool(flagAllowInsecureTransport, false, "Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)")
-	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots")
+	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots (defaults to <stateDir>/metrics.json on non-dry-run runs; skipped on -dry-run unless explicitly configured; overrides telemetry.metricsFile)")
 	help := fs.Bool(flagHelp, false, "Display help information")
 
 	if err := fs.Parse(args); err != nil {
@@ -116,11 +112,6 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	}
 	if fs.NArg() > 0 {
 		return cliOptions{}, false, fmt.Errorf("unexpected positional arguments: %q", fs.Args())
-	}
-
-	cleanedStateDir, err := state.CleanDir(*stateDir)
-	if err != nil {
-		return cliOptions{}, false, fmt.Errorf("invalid -%s: path must not be empty", flagStateDir)
 	}
 
 	var allowNonLoopbackFlag *bool
@@ -186,7 +177,6 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 
 	return cliOptions{
 		ConfigPath:                *configPath,
-		StateDir:                  cleanedStateDir,
 		Mode:                      mode,
 		LogLevel:                  logLevel,
 		LogFile:                   *logFile,
@@ -211,8 +201,6 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "Options:\n")
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
 	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
-	fmt.Fprintf(w, "  -%s string\n", flagStateDir)
-	fmt.Fprintf(w, "        Directory for runtime state files (checkpoints, resume tokens, DLQ, and lock) (default %q)\n", state.DefaultStateDir)
 	fmt.Fprintf(w, "  -%s string\n", flagMode)
 	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', or '%s' (default %q)\n",
 		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeBackfillOnly)
@@ -273,7 +261,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  -%s\n", flagAllowInsecureTransport)
 	fmt.Fprintf(w, "        Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)\n")
 	fmt.Fprintf(w, "  -%s string\n", flagMetricsFile)
-	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots\n")
+	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots (defaults to\n")
+	fmt.Fprintf(w, "        <stateDir>/metrics.json on non-dry-run runs; skipped on -%s unless explicitly\n", flagDryRun)
+	fmt.Fprintf(w, "        configured; overrides telemetry.metricsFile)\n")
 	fmt.Fprintf(w, "  -%s\n", flagHelp)
 	fmt.Fprintf(w, "        Display this help information\n")
 	fmt.Fprintf(w, "Examples:\n")

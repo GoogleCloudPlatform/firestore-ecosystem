@@ -17,7 +17,6 @@ package main
 import (
 	"bytes"
 	"math"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -25,7 +24,6 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
@@ -76,7 +74,6 @@ func TestParseCLI(t *testing.T) {
 				getenv: nil,
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -87,7 +84,6 @@ func TestParseCLI(t *testing.T) {
 				getenv: nil,
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -96,7 +92,6 @@ func TestParseCLI(t *testing.T) {
 				name: "all explicit valid flags",
 				args: []string{
 					"-config=custom.json",
-					"-state-dir=./custom-state/",
 					"-mode=cdc-only",
 					"-log-level=debug",
 					"-log-file=out.log",
@@ -107,7 +102,6 @@ func TestParseCLI(t *testing.T) {
 				},
 				wantOpts: cliOptions{
 					ConfigPath:             "custom.json",
-					StateDir:               "custom-state",
 					Mode:                   config.ModeCDCOnly,
 					LogLevel:               logger.LevelDebug,
 					LogFile:                "out.log",
@@ -118,41 +112,10 @@ func TestParseCLI(t *testing.T) {
 				},
 			},
 			{
-				name: "state-dir cleaned",
-				args: []string{"-state-dir=./custom/state/"},
-				wantOpts: cliOptions{
-					ConfigPath: config.DefaultConfigPath,
-					StateDir:   filepath.Join("custom", "state"),
-					Mode:       config.ModeBackfillOnly,
-					LogLevel:   defaultLogLevel,
-				},
-			},
-			{
-				name: "state-dir whitespace padded non-blank preserved and cleaned",
-				args: []string{"-state-dir= ./run1 "},
-				wantOpts: cliOptions{
-					ConfigPath: config.DefaultConfigPath,
-					StateDir:   filepath.Join(" .", "run1 "),
-					Mode:       config.ModeBackfillOnly,
-					LogLevel:   defaultLogLevel,
-				},
-			},
-			{
-				name: "state-dir current working directory",
-				args: []string{"-state-dir=."},
-				wantOpts: cliOptions{
-					ConfigPath: config.DefaultConfigPath,
-					StateDir:   ".",
-					Mode:       config.ModeBackfillOnly,
-					LogLevel:   defaultLogLevel,
-				},
-			},
-			{
 				name: "double dash flag",
 				args: []string{"--mode=retry-dlq"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeRetryDLQ,
 					LogLevel:   defaultLogLevel,
 				},
@@ -162,7 +125,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"--"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -172,7 +134,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-mode=backfill-only"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -182,7 +143,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-mode=cdc-only"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeCDCOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -192,7 +152,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-mode=retry-dlq"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeRetryDLQ,
 					LogLevel:   defaultLogLevel,
 				},
@@ -202,7 +161,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-mode=retry-dlq", "-dry-run=false"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeRetryDLQ,
 					LogLevel:   defaultLogLevel,
 					DryRun:     false,
@@ -213,7 +171,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-mode=capture-resume-token"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeCaptureResumeToken,
 					LogLevel:   defaultLogLevel,
 				},
@@ -224,7 +181,6 @@ func TestParseCLI(t *testing.T) {
 				getenv: envWith(enableBackfillAndCDCEnv, enableBackfillAndCDCValue),
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillAndCDC,
 					LogLevel:   defaultLogLevel,
 				},
@@ -269,7 +225,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-help=false"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   defaultLogLevel,
 				},
@@ -279,7 +234,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-log-level=DEBUG"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   logger.LevelDebug,
 				},
@@ -289,7 +243,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-log-level=Warn"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   logger.LevelWarn,
 				},
@@ -299,7 +252,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-log-level=ErRoR"},
 				wantOpts: cliOptions{
 					ConfigPath: config.DefaultConfigPath,
-					StateDir:   migration.DefaultStateDir,
 					Mode:       config.ModeBackfillOnly,
 					LogLevel:   logger.LevelError,
 				},
@@ -309,7 +261,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-full-document-mode=UPDATELOOKUP"},
 				wantOpts: cliOptions{
 					ConfigPath:       config.DefaultConfigPath,
-					StateDir:         migration.DefaultStateDir,
 					Mode:             config.ModeBackfillOnly,
 					LogLevel:         defaultLogLevel,
 					FullDocumentMode: config.FullDocumentModeUpdateLookup,
@@ -320,7 +271,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-full-document-mode=whenavailable"},
 				wantOpts: cliOptions{
 					ConfigPath:       config.DefaultConfigPath,
-					StateDir:         migration.DefaultStateDir,
 					Mode:             config.ModeBackfillOnly,
 					LogLevel:         defaultLogLevel,
 					FullDocumentMode: config.FullDocumentModeWhenAvailable,
@@ -331,7 +281,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-full-document-mode=REQUIRED"},
 				wantOpts: cliOptions{
 					ConfigPath:       config.DefaultConfigPath,
-					StateDir:         migration.DefaultStateDir,
 					Mode:             config.ModeBackfillOnly,
 					LogLevel:         defaultLogLevel,
 					FullDocumentMode: config.FullDocumentModeRequired,
@@ -342,7 +291,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-full-document-mode=Default"},
 				wantOpts: cliOptions{
 					ConfigPath:       config.DefaultConfigPath,
-					StateDir:         migration.DefaultStateDir,
 					Mode:             config.ModeBackfillOnly,
 					LogLevel:         defaultLogLevel,
 					FullDocumentMode: config.FullDocumentModeDefault,
@@ -353,7 +301,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-full-document-mode="},
 				wantOpts: cliOptions{
 					ConfigPath:       config.DefaultConfigPath,
-					StateDir:         migration.DefaultStateDir,
 					Mode:             config.ModeBackfillOnly,
 					LogLevel:         defaultLogLevel,
 					FullDocumentMode: "",
@@ -368,7 +315,6 @@ func TestParseCLI(t *testing.T) {
 				},
 				wantOpts: cliOptions{
 					ConfigPath:                config.DefaultConfigPath,
-					StateDir:                  migration.DefaultStateDir,
 					Mode:                      config.ModeBackfillOnly,
 					LogLevel:                  defaultLogLevel,
 					TelemetryAddr:             "127.0.0.1:9090",
@@ -381,7 +327,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-telemetry-addr=0.0.0.0:9090", "-telemetry-allow-non-loopback"},
 				wantOpts: cliOptions{
 					ConfigPath:                config.DefaultConfigPath,
-					StateDir:                  migration.DefaultStateDir,
 					Mode:                      config.ModeBackfillOnly,
 					LogLevel:                  defaultLogLevel,
 					TelemetryAddr:             "0.0.0.0:9090",
@@ -393,7 +338,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-telemetry-addr=0.0.0.0:9090"},
 				wantOpts: cliOptions{
 					ConfigPath:    config.DefaultConfigPath,
-					StateDir:      migration.DefaultStateDir,
 					Mode:          config.ModeBackfillOnly,
 					LogLevel:      defaultLogLevel,
 					TelemetryAddr: "0.0.0.0:9090",
@@ -404,7 +348,6 @@ func TestParseCLI(t *testing.T) {
 				args: []string{"-telemetry-addr=127.0.0.1:9090", "-telemetry-allow-non-loopback=false"},
 				wantOpts: cliOptions{
 					ConfigPath:                config.DefaultConfigPath,
-					StateDir:                  migration.DefaultStateDir,
 					Mode:                      config.ModeBackfillOnly,
 					LogLevel:                  defaultLogLevel,
 					TelemetryAddr:             "127.0.0.1:9090",
@@ -463,6 +406,11 @@ func TestParseCLI(t *testing.T) {
 				name:       "unknown flag",
 				args:       []string{"-unknown"},
 				wantErrSub: "flag provided but not defined: -unknown",
+			},
+			{
+				name:       "removed state dir CLI flag rejected",
+				args:       []string{"-" + "state-dir=custom"},
+				wantErrSub: "flag provided but not defined",
 			},
 			{
 				name:       "invalid mode live",
@@ -584,16 +532,6 @@ func TestParseCLI(t *testing.T) {
 				name:       "metrics-file whitespace-only rejected",
 				args:       []string{"-metrics-file=   \t "},
 				wantErrAll: []string{"invalid -metrics-file", "whitespace-only"},
-			},
-			{
-				name:       "state-dir empty rejected",
-				args:       []string{"-state-dir="},
-				wantErrSub: "invalid -state-dir: path must not be empty",
-			},
-			{
-				name:       "state-dir whitespace-only rejected",
-				args:       []string{"-state-dir=   \t "},
-				wantErrSub: "invalid -state-dir: path must not be empty",
 			},
 		}
 
@@ -906,8 +844,6 @@ func TestPrintUsage(t *testing.T) {
 	required := []string{
 		"FireSync - MongoDB to Firestore Migration Tool",
 		"-config string",
-		"-state-dir string",
-		migration.DefaultStateDir,
 		"-mode string",
 		"-log-level string",
 		"-log-file string",
@@ -920,6 +856,9 @@ func TestPrintUsage(t *testing.T) {
 		"-telemetry-allow-non-loopback",
 		"-allow-insecure-transport",
 		"-metrics-file string",
+		"<stateDir>/metrics.json on non-dry-run runs",
+		"skipped on -dry-run unless explicitly",
+		"overrides telemetry.metricsFile",
 		"-help",
 		"backfill-only:",
 		"Collections or database pairs that encounter fatal errors are listed in the log and cause a non-zero exit status (documents routed to the DLQ do not).",
@@ -936,6 +875,8 @@ func TestPrintUsage(t *testing.T) {
 	}
 
 	forbidden := []string{
+		// Concatenated so repo-wide grep checks for the removed flag stay clean.
+		"-" + "state-dir",
 		string(config.ModeBackfillAndCDC),
 		enableBackfillAndCDCEnv,
 	}

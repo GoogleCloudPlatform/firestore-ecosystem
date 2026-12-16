@@ -247,7 +247,7 @@ rm -rf .firesync
 ```
 
 > [!NOTE]
-> Non-dry-run modes acquire an advisory OS lock on `.firesync/firesync.lock` in the working directory so only one FireSync process can run per state directory (`-dry-run` does not acquire or create `.firesync/` or `firesync.lock`). The OS releases the lock automatically on exit or crash, while the 0-byte `firesync.lock` file remains in `.firesync/`. Never delete `firesync.lock` while FireSync is active.
+> Non-dry-run modes acquire an advisory OS lock on `firesync.lock` inside the configured state directory (`.firesync/firesync.lock` by default) so only one FireSync process can run per state directory (`-dry-run` does not acquire the lock or create `.firesync/`). The OS releases the lock automatically on exit or crash, while the 0-byte `firesync.lock` file remains in `.firesync/`. Never delete `firesync.lock` while FireSync is active.
 
 ### 5.1 Capture the CDC Resume Token
 
@@ -259,7 +259,7 @@ Do not skip this step. Save the current change stream position so Step 5.4 repla
 
 ### 5.2 Run the Backfill
 
-Copy existing documents with backfill mode. The `-telemetry-addr` and `-metrics-file` flags are optional. If indexes are configured, FireSync creates and waits on them before copying data:
+Copy existing documents with backfill mode. The `-telemetry-addr` and `-metrics-file` flags are optional (non-dry-run runs write `.firesync/metrics.json` automatically unless overridden by `telemetry.metricsFile` or `-metrics-file`). If indexes are configured, FireSync creates and waits on them before copying data:
 
 ```bash
 ./firesync -mode=backfill-only -log-file=backfill.log \
@@ -293,7 +293,7 @@ Start continuous replication from Step 5.1's saved position until you press Ctrl
   -telemetry-addr=127.0.0.1:9090 -metrics-file=/tmp/firesync-metrics.json
 ```
 
-See [Real-Time Queryable Telemetry](README_STATS.md#3-real-time-queryable-telemetry) for all fields. Monitor progress and lag from a second tmux pane or SSH shell on the **Migration VM**:
+See [Real-Time Queryable Telemetry](README_STATS.md#3-real-time-queryable-telemetry) for all fields (if you omit `-metrics-file` and `telemetry.metricsFile`, live runs still write `.firesync/metrics.json`). Monitor progress and lag from a second tmux pane or SSH shell on the **Migration VM**:
 
 ```bash
 curl -fsS http://127.0.0.1:9090/status | jq '{phase, cdc_10s_eps: .rates.window_10s.cdc_applied_events_per_sec, cdc_e2e_lag_ms: .cdc.lag.end_to_end_ms, samples: .cdc.lag.samples, in_flight: .cdc.in_flight_events, errors: .errors_total, dlq: .dlq_count}'
@@ -380,7 +380,7 @@ Inspect the failure reason in the DLQ file on the **Migration VM**. Because `-mo
 
 ## Recovery and Tuning
 
-- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `.firesync/firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position. Operators upgrading mid-migration from `firesync/v0.1.0` can move existing root state files into `.firesync/` (`mkdir -m 0700 -p .firesync && for f in resumeToken* initialMigrationState* backfillCheckpoint* dlq*; do [ -e "$f" ] && mv "$f" .firesync/; done`) or pass `-state-dir=.` to finish the in-progress migration.
+- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `.firesync/firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position. On non-dry-run startup, FireSync checks the working directory for legacy `firesync/v0.1.0` state files and fails fast before creating `.firesync/` if any remain while the configured `stateDir` is uninitialized. Operators upgrading mid-migration from `firesync/v0.1.0` must **stop FireSync first**, then move existing root state files into `.firesync/` (`mkdir -m 0700 -p .firesync && chmod 700 .firesync && for f in resumeToken-*.json* initialMigrationState-*.json* backfillCheckpoint-*.json* dlq-*.jsonl*; do if [ -e "$f" ]; then mv -- "$f" .firesync/; fi; done`; `chmod 700 .firesync` ensures owner-only permissions if `.firesync` already existed) or set `"stateDir": "."` in your config file to finish the in-progress migration.
 - **Expired oplog**: On `ChangeStreamHistoryLost`, CDC stops immediately with exit code 1 rather than skipping changes. Because backfill skips existing documents and does not remove deleted ones, empty the target Firestore collections or switch to a fresh database. Then clear local state files with `rm -rf .firesync` and restart from Step 5.1 through Step 5.4.
 - **Backfill tuning between restarts**: You can adjust backfill parallelism settings between backfill runs. See [Parallel Backfill](CONFIGURATION.md#parallel-backfill-for-large-collections) for options.
 - **CDC partition tuning**: Settle `incrementalStreamPartitions` during Step 4. Changing it between CDC restarts forces replay from the oldest saved partition position, which must still be inside the source oplog window. See [Configuration Reference](CONFIGURATION.md) and [Telemetry & Statistics Guide](README_STATS.md).
