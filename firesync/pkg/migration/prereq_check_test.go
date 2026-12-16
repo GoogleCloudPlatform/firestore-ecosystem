@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/firesyncrules"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"go.mongodb.org/mongo-driver/bson"
@@ -224,28 +225,28 @@ func TestParseMongoVersion(t *testing.T) {
 	tests := []struct {
 		name      string
 		buildInfo bson.M
-		want      mongoVersion
+		want      firesyncrules.MongoVersion
 		wantErr   bool
 	}{
 		{
 			name:      "versionArray_primitiveA",
 			buildInfo: bson.M{"versionArray": primitive.A{int32(4), int32(0), int32(21), int32(0)}, "version": "4.0.21"},
-			want:      mongoVersion{major: 4, minor: 0, patch: 21},
+			want:      firesyncrules.MongoVersion{Major: 4, Minor: 0, Patch: 21},
 		},
 		{
 			name:      "versionArray_sliceInterface",
 			buildInfo: bson.M{"versionArray": []interface{}{7, 0, 14, 0}},
-			want:      mongoVersion{major: 7, minor: 0, patch: 14},
+			want:      firesyncrules.MongoVersion{Major: 7, Minor: 0, Patch: 14},
 		},
 		{
 			name:      "version_string_with_prerelease_suffix",
 			buildInfo: bson.M{"version": "4.4.2-rc0"},
-			want:      mongoVersion{major: 4, minor: 4, patch: 2},
+			want:      firesyncrules.MongoVersion{Major: 4, Minor: 4, Patch: 2},
 		},
 		{
 			name:      "version_string_with_build_metadata",
 			buildInfo: bson.M{"version": "6.0.15+ent"},
-			want:      mongoVersion{major: 6, minor: 0, patch: 15},
+			want:      firesyncrules.MongoVersion{Major: 6, Minor: 0, Patch: 15},
 		},
 		{
 			name:      "missing_fields",
@@ -282,29 +283,29 @@ func TestValidateMongoServerVersion(t *testing.T) {
 	log := logger.New()
 	tests := []struct {
 		name    string
-		ver     mongoVersion
+		ver     firesyncrules.MongoVersion
 		mode    string
 		wantErr bool
 	}{
-		{name: "3.6_rejected", ver: mongoVersion{3, 6, 23}, mode: "updatelookup", wantErr: true},
-		{name: "4.0.20_rejected", ver: mongoVersion{4, 0, 20}, mode: "updatelookup", wantErr: true},
-		{name: "4.0.21_accepted", ver: mongoVersion{4, 0, 21}, mode: "updatelookup", wantErr: false},
-		{name: "4.1.0_odd_dev_rejected", ver: mongoVersion{4, 1, 0}, mode: "updatelookup", wantErr: true},
-		{name: "4.2.9_rejected", ver: mongoVersion{4, 2, 9}, mode: "updatelookup", wantErr: true},
-		{name: "4.2.10_accepted", ver: mongoVersion{4, 2, 10}, mode: "updatelookup", wantErr: false},
-		{name: "4.3.0_odd_dev_rejected", ver: mongoVersion{4, 3, 0}, mode: "updatelookup", wantErr: true},
-		{name: "4.4.1_rejected", ver: mongoVersion{4, 4, 1}, mode: "updatelookup", wantErr: true},
-		{name: "4.4.2_accepted", ver: mongoVersion{4, 4, 2}, mode: "updatelookup", wantErr: false},
-		{name: "5.0.0_updatelookup_accepted", ver: mongoVersion{5, 0, 0}, mode: "updatelookup", wantErr: false},
-		{name: "5.0.0_default_accepted", ver: mongoVersion{5, 0, 0}, mode: "default", wantErr: false},
-		{name: "5.0.30_whenavailable_rejected", ver: mongoVersion{5, 0, 30}, mode: "whenavailable", wantErr: true},
-		{name: "5.0.30_required_rejected", ver: mongoVersion{5, 0, 30}, mode: "required", wantErr: true},
-		{name: "4.4.2_whenavailable_rejected", ver: mongoVersion{4, 4, 2}, mode: "whenavailable", wantErr: true},
-		{name: "6.0.0_whenavailable_accepted", ver: mongoVersion{6, 0, 0}, mode: "whenavailable", wantErr: false},
-		{name: "6.0.0_required_accepted", ver: mongoVersion{6, 0, 0}, mode: "required", wantErr: false},
-		{name: "7.0.14_accepted", ver: mongoVersion{7, 0, 14}, mode: "required", wantErr: false},
-		{name: "8.0.4_accepted", ver: mongoVersion{8, 0, 4}, mode: "updatelookup", wantErr: false},
-		{name: "9.0.0_warn_and_accepted", ver: mongoVersion{9, 0, 0}, mode: "updatelookup", wantErr: false},
+		{name: "3.6_rejected", ver: firesyncrules.MongoVersion{Major: 3, Minor: 6, Patch: 23}, mode: "updatelookup", wantErr: true},
+		{name: "4.0.20_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 0, Patch: 20}, mode: "updatelookup", wantErr: true},
+		{name: "4.0.21_accepted", ver: firesyncrules.MongoVersion{Major: 4, Minor: 0, Patch: 21}, mode: "updatelookup", wantErr: false},
+		{name: "4.1.0_odd_dev_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 1, Patch: 0}, mode: "updatelookup", wantErr: true},
+		{name: "4.2.9_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 2, Patch: 9}, mode: "updatelookup", wantErr: true},
+		{name: "4.2.10_accepted", ver: firesyncrules.MongoVersion{Major: 4, Minor: 2, Patch: 10}, mode: "updatelookup", wantErr: false},
+		{name: "4.3.0_odd_dev_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 3, Patch: 0}, mode: "updatelookup", wantErr: true},
+		{name: "4.4.1_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 4, Patch: 1}, mode: "updatelookup", wantErr: true},
+		{name: "4.4.2_accepted", ver: firesyncrules.MongoVersion{Major: 4, Minor: 4, Patch: 2}, mode: "updatelookup", wantErr: false},
+		{name: "5.0.0_updatelookup_accepted", ver: firesyncrules.MongoVersion{Major: 5, Minor: 0, Patch: 0}, mode: "updatelookup", wantErr: false},
+		{name: "5.0.0_default_accepted", ver: firesyncrules.MongoVersion{Major: 5, Minor: 0, Patch: 0}, mode: "default", wantErr: false},
+		{name: "5.0.30_whenavailable_rejected", ver: firesyncrules.MongoVersion{Major: 5, Minor: 0, Patch: 30}, mode: "whenavailable", wantErr: true},
+		{name: "5.0.30_required_rejected", ver: firesyncrules.MongoVersion{Major: 5, Minor: 0, Patch: 30}, mode: "required", wantErr: true},
+		{name: "4.4.2_whenavailable_rejected", ver: firesyncrules.MongoVersion{Major: 4, Minor: 4, Patch: 2}, mode: "whenavailable", wantErr: true},
+		{name: "6.0.0_whenavailable_accepted", ver: firesyncrules.MongoVersion{Major: 6, Minor: 0, Patch: 0}, mode: "whenavailable", wantErr: false},
+		{name: "6.0.0_required_accepted", ver: firesyncrules.MongoVersion{Major: 6, Minor: 0, Patch: 0}, mode: "required", wantErr: false},
+		{name: "7.0.14_accepted", ver: firesyncrules.MongoVersion{Major: 7, Minor: 0, Patch: 14}, mode: "required", wantErr: false},
+		{name: "8.0.4_accepted", ver: firesyncrules.MongoVersion{Major: 8, Minor: 0, Patch: 4}, mode: "updatelookup", wantErr: false},
+		{name: "9.0.0_warn_and_accepted", ver: firesyncrules.MongoVersion{Major: 9, Minor: 0, Patch: 0}, mode: "updatelookup", wantErr: false},
 	}
 
 	for _, tc := range tests {
