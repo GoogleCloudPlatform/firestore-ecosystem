@@ -156,7 +156,8 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 		return err
 	}
 
-	if !opts.DryRun {
+	// Skip the directory lock for dry runs and verify mode (neither mutates migration checkpoints or DLQ files).
+	if !opts.DryRun && opts.Mode != config.ModeVerify {
 		dirLock, err := deps.acquireDirLock(".")
 		if err != nil {
 			log.Errorf("Failed to acquire working directory lock: %v", err)

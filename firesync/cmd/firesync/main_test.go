@@ -1914,4 +1914,40 @@ func TestRunWithDeps_VerifyMode(t *testing.T) {
 			t.Errorf("final flushed phase = %q, want %q", finalSnap.Phase, telemetry.PhaseInterrupted)
 		}
 	})
+
+	t.Run("skips_dir_lock_and_succeeds_while_lock_is_held", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		var stdout bytes.Buffer
+		cfgPath := writeTestConfig(t, "")
+
+		heldLock, err := migration.AcquireDirLock(".")
+		if err != nil {
+			t.Fatalf("AcquireDirLock(\".\") error = %v", err)
+		}
+		defer func() { _ = heldLock.Release() }()
+
+		lockCalled := false
+		verifierCalled := false
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			acquireDirLock: func(dir string) (*migration.DirLock, error) {
+				lockCalled = true
+				return migration.AcquireDirLock(dir)
+			},
+			runVerifier: func(context.Context, *config.Config, cliOptions, *logger.Logger) error {
+				verifierCalled = true
+				return nil
+			},
+		}
+
+		if err := runWithDeps(t.Context(), []string{"-config=" + cfgPath, "-mode=verify"}, &stdout, verifyEnv, deps); err != nil {
+			t.Fatalf("runWithDeps(-mode=verify) while lock held error = %v, want nil", err)
+		}
+		if lockCalled {
+			t.Fatal("acquireDirLock was unexpectedly called in verify mode")
+		}
+		if !verifierCalled {
+			t.Fatal("runVerifier was not called")
+		}
+	})
 }

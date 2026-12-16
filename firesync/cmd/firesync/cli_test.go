@@ -186,6 +186,17 @@ func TestParseCLI(t *testing.T) {
 				},
 			},
 			{
+				name:   "gated verify enabled with explicit dry-run=false",
+				args:   []string{"-mode=verify", "-dry-run=false"},
+				getenv: envWith(enableVerifyEnv, enableVerifyValue),
+				wantOpts: cliOptions{
+					ConfigPath: config.DefaultConfigPath,
+					Mode:       config.ModeVerify,
+					LogLevel:   defaultLogLevel,
+					DryRun:     false,
+				},
+			},
+			{
 				name:   "gated backfill-and-cdc enabled",
 				args:   []string{"-mode=backfill-and-cdc"},
 				getenv: envWith(enableBackfillAndCDCEnv, enableBackfillAndCDCValue),
@@ -524,6 +535,18 @@ func TestParseCLI(t *testing.T) {
 				args:       []string{"-mode=verify", "-cdc-start-timestamp=1716234000"},
 				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
 				wantErrSub: "-cdc-start-timestamp can only be specified when -mode is 'cdc-only'",
+			},
+			{
+				name:       "dry-run rejected in enabled verify",
+				args:       []string{"-mode=verify", "-dry-run"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-dry-run is not supported when -mode is 'verify'",
+			},
+			{
+				name:       "dry-run=true rejected in enabled verify",
+				args:       []string{"-mode=verify", "-dry-run=true"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-dry-run is not supported when -mode is 'verify'",
 			},
 			{
 				name:       "invalid cdc-start-timestamp format in cdc-only",

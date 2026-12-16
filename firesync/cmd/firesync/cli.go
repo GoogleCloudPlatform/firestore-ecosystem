@@ -141,8 +141,8 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	if err := checkModeEnabled(mode, getenv); err != nil {
 		return cliOptions{}, false, err
 	}
-	if *dryRun && mode == config.ModeRetryDLQ {
-		return cliOptions{}, false, fmt.Errorf("-%s is not supported when -%s is '%s'", flagDryRun, flagMode, config.ModeRetryDLQ)
+	if *dryRun && (mode == config.ModeRetryDLQ || mode == config.ModeVerify) {
+		return cliOptions{}, false, fmt.Errorf("-%s is not supported when -%s is '%s'", flagDryRun, flagMode, mode)
 	}
 
 	logLevel, err := parseLogLevel(*logLevelFlag)
