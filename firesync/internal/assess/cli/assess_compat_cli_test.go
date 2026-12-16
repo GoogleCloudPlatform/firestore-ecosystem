@@ -156,13 +156,16 @@ func TestAssessStartAndStatus_CompatibilityFlagGatingAndReportStore(t *testing.T
 		Status        string              `json:"status"`
 		Data          compat.AssessReport `json:"data"`
 		Error         *EnvelopeError      `json:"error"`
-		NextActions   []compat.NextAction `json:"next_actions"`
+		NextActions   []string            `json:"next_actions"`
 	}
 	if err := json.Unmarshal(outOn.Bytes(), &startEnv); err != nil {
 		t.Fatalf("unmarshal start --json: %v (raw=%q)", err, outOn.String())
 	}
 	if startEnv.SchemaVersion != 1 || startEnv.Command != "assess start" || startEnv.Status != "ok" || startEnv.Error != nil {
 		t.Fatalf("unexpected start JSON envelope: %+v", startEnv)
+	}
+	if len(startEnv.NextActions) == 0 || !strings.Contains(startEnv.NextActions[0], startEnv.Data.ReportID) {
+		t.Errorf("start JSON envelope NextActions should be command strings referencing ReportID %q, got %+v", startEnv.Data.ReportID, startEnv.NextActions)
 	}
 	if !startEnv.Data.CompatibilityChecked || startEnv.Data.Compatibility == nil {
 		t.Fatalf("expected Compatibility result in --compatibility output")
@@ -225,8 +228,9 @@ func TestAssessStartAndStatus_CompatibilityFlagGatingAndReportStore(t *testing.T
 		t.Fatalf("assess status --list --json: %v", err)
 	}
 	var listEnv struct {
-		Status string `json:"status"`
-		Data   struct {
+		Status      string   `json:"status"`
+		NextActions []string `json:"next_actions"`
+		Data        struct {
 			Reports []map[string]any `json:"reports"`
 		} `json:"data"`
 	}
@@ -235,6 +239,9 @@ func TestAssessStartAndStatus_CompatibilityFlagGatingAndReportStore(t *testing.T
 	}
 	if listEnv.Status != "ok" || len(listEnv.Data.Reports) != 3 {
 		t.Errorf("expected 3 stored reports, got %+v", listEnv)
+	}
+	if len(listEnv.NextActions) != 1 || !strings.HasPrefix(listEnv.NextActions[0], "firesync assess status --report-id ") {
+		t.Errorf("list JSON envelope NextActions = %+v, want single status command string", listEnv.NextActions)
 	}
 
 	// 6. `firesync assess status --report-id <first> --compatibility` hydrates offline compatibility
@@ -390,6 +397,35 @@ func TestAssessStart_OptInProbeWritesAndJSONErrorEnvelope(t *testing.T) {
 	}
 	if env.SchemaVersion != 1 || env.Status != "error" || env.Error == nil || env.Error.Code != "USAGE_ERROR" {
 		t.Errorf("unexpected JSON error envelope: %+v", env)
+	}
+	if env.NextActions == nil || len(env.NextActions) != 0 {
+		t.Errorf("JSON error envelope NextActions = %#v, want non-nil empty []string", env.NextActions)
+	}
+
+	// Missing report-id error envelope includes string command in next_actions.
+	var notFoundOut, notFoundErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"status",
+		"--report-id", "assess-20260101-000000z",
+		"--state-dir", stateDir,
+		"--json",
+	}, RuntimeOptions{
+		Stdout: &notFoundOut,
+		Stderr: &notFoundErr,
+		Getenv: func(string) string { return "" },
+	})
+	if err == nil || !IsAlreadyReported(err) {
+		t.Fatalf("expected reported error for missing report-id, got %v", err)
+	}
+	var notFoundEnv JSONEnvelope
+	if uerr := json.Unmarshal(notFoundOut.Bytes(), &notFoundEnv); uerr != nil {
+		t.Fatalf("unmarshal missing report-id envelope: %v (raw=%q)", uerr, notFoundOut.String())
+	}
+	if notFoundEnv.Error == nil || notFoundEnv.Error.Code != "REPORT_NOT_FOUND" {
+		t.Errorf("unexpected missing report-id error: %+v", notFoundEnv)
+	}
+	if len(notFoundEnv.NextActions) != 1 || notFoundEnv.NextActions[0] != "firesync assess status --list" {
+		t.Errorf("missing report-id NextActions = %#v, want [firesync assess status --list]", notFoundEnv.NextActions)
 	}
 }
 

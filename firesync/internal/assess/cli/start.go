@@ -465,7 +465,7 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	}
 
 	if rt.JSONOutput {
-		return writeJSONEnvelopeOK(rt.Stdout, "assess start", report, report.NextActions)
+		return writeJSONEnvelopeOK(rt.Stdout, "assess start", report, nextActionCommands(report.NextActions))
 	}
 	renderAssessReportHuman(rt.Stdout, report, capture)
 	return nil

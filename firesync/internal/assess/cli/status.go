@@ -98,7 +98,7 @@ func newStatusCommand(baseRT RuntimeOptions) *ucli.Command {
 func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 	rt = normalizeRuntime(rt)
 
-	fail := func(err error, remediation string, actions []compat.NextAction) error {
+	fail := func(err error, remediation string, actions []string) error {
 		if rt.JSONOutput {
 			return writeJSONEnvelopeError(rt.Stdout, "assess status", err, remediation, actions)
 		}
@@ -127,17 +127,11 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 		if items == nil {
 			items = []reportstore.Summary{}
 		}
-		var actions []compat.NextAction
+		var actions []string
 		if len(items) > 0 {
-			actions = []compat.NextAction{{
-				Command:     fmt.Sprintf("firesync assess status --report-id %s", items[0].ReportID),
-				Description: "View the most recent saved assessment report.",
-			}}
+			actions = []string{fmt.Sprintf("firesync assess status --report-id %s", items[0].ReportID)}
 		} else {
-			actions = []compat.NextAction{{
-				Command:     "firesync assess start --uri <mongo-uri>",
-				Description: "Run a read-only assessment to generate the first report.",
-			}}
+			actions = []string{"firesync assess start --uri <mongo-uri>"}
 		}
 		if rt.JSONOutput {
 			return writeJSONEnvelopeOK(rt.Stdout, "assess status", map[string]any{
@@ -188,18 +182,12 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 	case opts.ReportID != "":
 		report, _, err = store.Get(opts.ReportID)
 		if err != nil {
-			return fail(err, "Run `firesync assess status --list` to view available report IDs.", []compat.NextAction{{
-				Command:     "firesync assess status --list",
-				Description: "List saved assessment reports.",
-			}})
+			return fail(err, "Run `firesync assess status --list` to view available report IDs.", []string{"firesync assess status --list"})
 		}
 	default:
 		report, _, err = store.Latest()
 		if err != nil {
-			return fail(err, "Run `firesync assess start --uri <mongo-uri>` first, or pass --input <workload_capture.json>.", []compat.NextAction{{
-				Command:     "firesync assess start --compatibility --uri <mongo-uri>",
-				Description: "Run a read-only preflight and compatibility check.",
-			}})
+			return fail(err, "Run `firesync assess start --uri <mongo-uri>` first, or pass --input <workload_capture.json>.", []string{"firesync assess start --compatibility --uri <mongo-uri>"})
 		}
 	}
 
@@ -230,7 +218,7 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 	report.NextActions = buildNextActions(report)
 
 	if rt.JSONOutput {
-		return writeJSONEnvelopeOK(rt.Stdout, "assess status", report, report.NextActions)
+		return writeJSONEnvelopeOK(rt.Stdout, "assess status", report, nextActionCommands(report.NextActions))
 	}
 	renderAssessReportHuman(rt.Stdout, report, capture)
 	return nil

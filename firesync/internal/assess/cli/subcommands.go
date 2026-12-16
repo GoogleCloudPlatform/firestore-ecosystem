@@ -315,10 +315,7 @@ func RunSimulate(opts SimulateOptions, rt RuntimeOptions) error {
 	if err := collector.WriteCaptureJSON(opts.OutputPath, capture); err != nil {
 		return fail(err, "Verify output directory permissions.")
 	}
-	actions := []compat.NextAction{{
-		Command:     fmt.Sprintf("firesync assess status --input %s --compatibility", opts.OutputPath),
-		Description: "Inspect the simulated capture and run offline compatibility checks.",
-	}}
+	actions := []string{fmt.Sprintf("firesync assess status --input %s --compatibility", opts.OutputPath)}
 	if rt.JSONOutput {
 		return writeJSONEnvelopeOK(rt.Stdout, "assess simulate", map[string]any{
 			"output_path":    opts.OutputPath,

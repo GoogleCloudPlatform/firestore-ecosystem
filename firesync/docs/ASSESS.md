@@ -200,11 +200,9 @@ Pass the persistent `--json` flag (for example `./firesync --json assess start .
   "command": "assess status",
   "status": "ok",
   "data": { ... },
+  "error": null,
   "next_actions": [
-    {
-      "command": "firesync assess status --report-id assess-20261215-024500z --json",
-      "description": "Inspect this saved assessment report in machine-readable JSON."
-    }
+    "firesync assess status --report-id assess-20261215-024500z --json"
   ]
 }
 ```

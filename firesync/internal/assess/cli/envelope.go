@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/anonymize"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
@@ -37,12 +38,12 @@ type EnvelopeError struct {
 
 // JSONEnvelope is the flat versioned JSON output envelope emitted on stdout when --json is active.
 type JSONEnvelope struct {
-	SchemaVersion int                 `json:"schema_version"`
-	Command       string              `json:"command"`
-	Status        string              `json:"status"` // "ok" or "error"
-	Data          any                 `json:"data"`
-	Error         *EnvelopeError      `json:"error"`
-	NextActions   []compat.NextAction `json:"next_actions"`
+	SchemaVersion int            `json:"schema_version"`
+	Command       string         `json:"command"`
+	Status        string         `json:"status"` // "ok" or "error"
+	Data          any            `json:"data"`
+	Error         *EnvelopeError `json:"error"`
+	NextActions   []string       `json:"next_actions"`
 }
 
 // reportedError marks an error whose structured JSON envelope has already been written to stdout,
@@ -76,9 +77,22 @@ func IsAlreadyReported(err error) bool {
 	return errors.As(err, &re)
 }
 
-func writeJSONEnvelopeOK(w io.Writer, command string, data any, nextActions []compat.NextAction) error {
+func nextActionCommands(actions []compat.NextAction) []string {
+	if len(actions) == 0 {
+		return []string{}
+	}
+	cmds := make([]string, 0, len(actions))
+	for _, act := range actions {
+		if cmd := strings.TrimSpace(act.Command); cmd != "" {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return cmds
+}
+
+func writeJSONEnvelopeOK(w io.Writer, command string, data any, nextActions []string) error {
 	if nextActions == nil {
-		nextActions = []compat.NextAction{}
+		nextActions = []string{}
 	}
 	env := JSONEnvelope{
 		SchemaVersion: JSONEnvelopeSchemaVersion,
@@ -91,7 +105,7 @@ func writeJSONEnvelopeOK(w io.Writer, command string, data any, nextActions []co
 	return writeJSONStdout(w, env)
 }
 
-func writeJSONEnvelopeError(w io.Writer, command string, err error, remediation string, nextActions []compat.NextAction) error {
+func writeJSONEnvelopeError(w io.Writer, command string, err error, remediation string, nextActions []string) error {
 	if err == nil {
 		return nil
 	}
@@ -105,7 +119,7 @@ func writeJSONEnvelopeError(w io.Writer, command string, err error, remediation 
 		code = "REPORT_NOT_FOUND"
 	}
 	if nextActions == nil {
-		nextActions = []compat.NextAction{}
+		nextActions = []string{}
 	}
 	scrubbedMsg := anonymize.New(false, "").SanitizeWarning(err.Error(), nil)
 	env := JSONEnvelope{
