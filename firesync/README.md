@@ -140,12 +140,12 @@ export MONGO_URI="mongodb+srv://readonly_user:password@cluster.example.mongodb.n
 ./firesync assess status
 ```
 
-See [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md) for `--compatibility`, `--recommend-config`, `--config-out`, `--apply-config`, `--probe-writes`, local `ReportStore` (`./.firesync/reports/`), structured `--json` output, legacy MongoDB 2.6-4.2 driver builds (`legacy/mongo36` and `legacy/mongo26`), and required read-only privileges.
+See [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md) for `--compatibility`, `--recommend-config`, `--config-out`, `--apply-config`, local `ReportStore` (`./.firesync/reports/`), structured `--json` output, legacy MongoDB 2.6-4.2 driver builds (`legacy/mongo36` and `legacy/mongo26`), and required read-only privileges.
 
 ## Documentation
 
 - [User Guide](docs/USER_GUIDE.md): production runbook, from pre-flight tests to cutover.
-- [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md): zero-PII `firesync assess` subcommand (`start`, `status`, `--compatibility`, `--recommend-config`, `--probe-writes`), multi-version driver builds (MongoDB 2.6-9.0+), and sampling guidance.
+- [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md): zero-PII `firesync assess` subcommand (`start`, `status`, `--compatibility`, `--recommend-config`), multi-version driver builds (MongoDB 2.6-9.0+), and sampling guidance.
 - [Deploying on Compute Engine](docs/DEPLOYMENT_GCE.md): create a VM, give it access to Firestore, and build FireSync on it.
 - [VPC Networking and Security Guide](docs/NETWORKING_SECURITY.md): private-IP GCE VMs, Private Google Access, VPC peering/PSC, firewall rules, and TLS 1.2+ hardening.
 - [Configuration Reference](docs/CONFIGURATION.md): every option, with defaults and examples.

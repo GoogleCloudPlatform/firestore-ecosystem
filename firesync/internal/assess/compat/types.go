@@ -83,16 +83,6 @@ type CompatibilityResult struct {
 	ProposedConfig         []ProposedConfigChange `json:"proposed_config,omitempty"`
 }
 
-// TargetProbeResult records one opt-in target Firestore write probe case (--probe-writes).
-type TargetProbeResult struct {
-	PairIndex      int    `json:"pair_index"`
-	TargetDatabase string `json:"target_database"`
-	Category       string `json:"category"`
-	TestName       string `json:"test_name"`
-	Supported      bool   `json:"supported"`
-	Error          string `json:"error,omitempty"`
-}
-
 // CaptureSummary gives high-level neutral counts of a WorkloadCapture.
 type CaptureSummary struct {
 	Label                 string   `json:"label,omitempty"`
@@ -142,14 +132,12 @@ type AssessReport struct {
 	Anonymized           bool                   `json:"anonymized"`
 	CompatibilityChecked bool                   `json:"compatibility_checked"`
 	ConfigRecommended    bool                   `json:"config_recommended,omitempty"`
-	TargetWriteProbesRun bool                   `json:"target_write_probes_run"`
 	Cluster              schema.ClusterMetadata `json:"cluster"`
 	Prerequisites        []PrerequisiteCheck    `json:"prerequisites"`
 	CaptureSummary       CaptureSummary         `json:"capture_summary"`
 	PrivacyAudit         PrivacyAuditSummary    `json:"privacy_audit"`
 	Compatibility        *CompatibilityResult   `json:"compatibility,omitempty"`
 	ConfigRecommendation *recommend.Result      `json:"config_recommendation,omitempty"`
-	TargetProbes         []TargetProbeResult    `json:"target_probes,omitempty"`
 	Warnings             []string               `json:"warnings,omitempty"`
 	NextActions          []NextAction           `json:"next_actions,omitempty"`
 }

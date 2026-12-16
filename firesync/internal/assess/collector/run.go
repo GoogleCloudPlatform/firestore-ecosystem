@@ -61,7 +61,6 @@ type Options struct {
 	OnSourceCapacity       func(*recommend.SourceClusterCapacity) // Optional in-memory sink for aggregated source capacity (never persisted into mongo-capture/1.0)
 	AnonymizeNames         bool
 	AnonymizeSalt          string
-	Redactor               *anonymize.Redactor // Optional pre-initialized redactor shared with caller (preserves single ephemeral salt)
 	CheckpointPath         string
 	OutputPath             string
 	ToolVersion            string

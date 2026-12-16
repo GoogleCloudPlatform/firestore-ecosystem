@@ -105,10 +105,7 @@ func newCaptureSession(opts Options) (*captureSession, error) {
 	if toolVer == "" {
 		toolVer = mongoclient.CurrentDriverInfo().Summary()
 	}
-	redactor := opts.Redactor
-	if redactor == nil {
-		redactor = anonymize.New(opts.AnonymizeNames, opts.AnonymizeSalt)
-	}
+	redactor := anonymize.New(opts.AnonymizeNames, opts.AnonymizeSalt)
 	capture := &schema.WorkloadCapture{
 		SchemaVersion:          schema.CurrentSchemaVersion,
 		ToolVersion:            toolVer,

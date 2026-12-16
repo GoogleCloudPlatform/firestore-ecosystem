@@ -30,7 +30,6 @@ import (
 	ucli "github.com/urfave/cli/v3"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/hostenv"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
@@ -105,22 +104,17 @@ func ExitCode(err error) int {
 	return ExitCodeRuntime
 }
 
-// TargetProbeFunc runs opt-in target Firestore write probes (--probe-writes) using a FireSync
-// config path. Injected by cmd/firesync so legacy driver wrappers never depend on pkg/migration.
-type TargetProbeFunc func(ctx context.Context, cfgPath string, allowInsecure *bool, stderr io.Writer) ([]compat.TargetProbeResult, error)
-
-// RuntimeOptions holds host-CLI streams, inherited global persistent options
-// (--json, --log-level, --state-dir), and optional target probe hooks.
+// RuntimeOptions holds host-CLI streams and inherited global persistent options
+// (--json, --log-level, --state-dir).
 type RuntimeOptions struct {
-	Stdout            io.Writer
-	Stderr            io.Writer
-	Getenv            func(string) string
-	JSONOutput        bool
-	LogLevel          string
-	StateDir          string
-	TargetProbeRunner TargetProbeFunc
-	CollectorFunc     func(ctx context.Context, opts collector.Options) (*schema.WorkloadCapture, error)
-	DetectHostFunc    func(dir string) hostenv.HostProfile
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Getenv         func(string) string
+	JSONOutput     bool
+	LogLevel       string
+	StateDir       string
+	CollectorFunc  func(ctx context.Context, opts collector.Options) (*schema.WorkloadCapture, error)
+	DetectHostFunc func(dir string) hostenv.HostProfile
 }
 
 func normalizeRuntime(rt RuntimeOptions) RuntimeOptions {
@@ -680,7 +674,7 @@ func resolveConfigSource(cfgPath, currentURI string, currentDBs []string, allowI
 	if loaded.v1 != nil {
 		// For schemaVersion 1, resolve only the source URI (if not already provided by
 		// --uri/MONGO_URI) so read-only assess start never requires target.connectionStringFile
-		// to exist locally unless --probe-writes explicitly connects to target Firestore.
+		// to exist locally.
 		resolvedURI := currentURI
 		if resolvedURI == "" {
 			var srcErr error

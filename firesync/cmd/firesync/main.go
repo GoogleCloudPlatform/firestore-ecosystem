@@ -25,7 +25,6 @@ import (
 	"time"
 
 	assesscli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/cli"
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
@@ -57,41 +56,8 @@ func defaultRunDeps() runDeps {
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
 		},
-		runAssess: func(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) error {
-			return assesscli.RunWithOptions(ctx, args, assesscli.RuntimeOptions{
-				Stdout:            stdout,
-				Stderr:            stderr,
-				Getenv:            getenv,
-				TargetProbeRunner: runTargetWriteProbesAdapter,
-			})
-		},
+		runAssess: assesscli.Run,
 	}
-}
-
-func runTargetWriteProbesAdapter(ctx context.Context, cfgPath string, allowInsecure *bool, stderr io.Writer) ([]compat.TargetProbeResult, error) {
-	cfg, err := config.LoadConfigWithOptions(cfgPath, config.LoadOptions{
-		AllowInsecureTransport: allowInsecure,
-	})
-	if err != nil {
-		return nil, err
-	}
-	log := logger.New()
-	if stderr != nil {
-		log.SetOutput(stderr)
-	}
-	outcomes, err := migration.RunTargetWriteProbes(ctx, cfg, log)
-	res := make([]compat.TargetProbeResult, 0, len(outcomes))
-	for _, o := range outcomes {
-		res = append(res, compat.TargetProbeResult{
-			PairIndex:      o.PairIndex,
-			TargetDatabase: o.TargetDatabase,
-			Category:       o.Category,
-			TestName:       o.TestName,
-			Supported:      o.Supported,
-			Error:          o.Error,
-		})
-	}
-	return res, err
 }
 
 func main() {

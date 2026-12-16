@@ -13,12 +13,12 @@ You can review saved reports or audit any capture file offline with `firesync as
 
 - Zero PII / Zero Business Data: Document field values, query filter literals, and connection credentials are never persisted. Document sampling inspects raw BSON in memory and stores only numeric structural counts (field count, UTF-8 byte lengths, BSON type census, nesting depth, array fanout, and, when `--compatibility` is enabled, anonymous compatibility violation counters).
 - Optional Name Anonymization: Pass `--anonymize-names` to deterministically SHA-256 hash database, collection, index, field, replica-set, and host names before anything is written to disk.
-- Read-Only by Default: Connects with `readPreference=secondaryPreferred`. Never modifies database configuration unless you explicitly opt in to `--enable-profiler` (which records the prior profiler configuration and restores it automatically on exit or `SIGINT`/`SIGTERM`) or `--probe-writes` (which writes and deletes temporary test documents on the target Firestore database configured in `--config`).
+- Read-Only by Default: Connects with `readPreference=secondaryPreferred`. Never modifies database configuration unless you explicitly opt in to `--enable-profiler` (which records the prior profiler configuration and restores it automatically on exit or `SIGINT`/`SIGTERM`).
 - Strict Feature Gating (`--compatibility` and `--recommend-config`): Compatibility evaluation and extra compatibility inspection run only when `--compatibility` is passed. Source cluster capacity probing (`serverStatus` capacity headroom and best-effort `admin.hostInfo`), local migration host sizing inspection, and migration configuration recommendations run only when `--recommend-config` (or `--config-out` / `--apply-config`) is passed. With both flags omitted, `firesync assess` executes only baseline workload telemetry collection and source prerequisite verification.
 - Credential-Safe Config Recommendations: Assessment reports, `--json` output, and `--config-out` starter files never contain real database passwords or host credentials (they emit TLS 1.2+ placeholders and write new starter files with `0600` permissions, refusing to overwrite existing files unless `--overwrite` is passed). In-place updates (`--apply-config --config <path>`) atomically update tunables and monotonic transform flags while preserving existing credentials, custom collection/index mappings, telemetry settings, and transport flags verbatim, and refuse anonymized captures.
 - Transport Security (TLS 1.2+ by Default): Enforces `tls.VersionTLS12` minimum on TLS connections and rejects plaintext `mongodb://` URIs and URIs disabling certificate or hostname verification (`tlsInsecure=true`, `tlsAllowInvalidCertificates=true`, `tlsAllowInvalidHostnames=true`) unless `--allow-insecure-transport` (or `"allowInsecureTransport": true` in a `--config` file) is explicitly set for local or debug environments. See the [VPC Networking and Security Guide](NETWORKING_SECURITY.md) for private VPC and TLS setup.
 - Strictly Optional Source Scanning: Application source-code scanning (`--source-dir` / `firesync assess scan-source`) is off by default and runs only when explicitly requested.
-- Zero Outbound Network Calls: Connects only to the source MongoDB URI you specify (plus the target Firestore database only when `--probe-writes` is explicitly set) and writes only to local disk (`0600` file permissions).
+- Zero Outbound Network Calls: Connects only to the source MongoDB URI you specify and writes only to local disk (`0600` file permissions).
 
 ## MongoDB Version Compatibility (Multi-Driver Builds)
 
@@ -31,8 +31,6 @@ MongoDB Go Driver releases drop older server wire protocols over time. To cover 
 | `firesync-assess-mongo26` | `mongo-driver` `v1.10.6` | 2.6 - 6.0 | `2..17` | `cd firesync/legacy/mongo26 && go build -tags legacy26 -o ../../firesync-assess-mongo26 .` |
 
 Run `firesync assess version` (or `./firesync-assess-mongo36 version` / `./firesync-assess-mongo26 version`) to verify which driver variant is compiled into a binary. All three builds share automatic server-command fallbacks (`hello` to `isMaster`, `$collStats` to `collStats` to `EstimatedDocumentCount`, `$sample` to bounded `Find`, `$currentOp` to `currentOp`, MongoDB 3.6 collection-level Change Stream fallback, legacy `system.profile` fields, and pre-4.4 plain-text `--mongo-log-file` parsing). Sampled profiling (`--enable-profiler`) requires MongoDB 3.6+ and refuses to fall back to unsampled `slowms=0` profiling on older versions to protect production clusters.
-
-Note: `--probe-writes` is supported only in the main `firesync` binary (legacy driver builds remain read-only source-only tools).
 
 ## Quick Start
 
@@ -120,27 +118,14 @@ Pass `--recommend-config` to size FireSync backfill, CDC, connection pool, ramp-
   --config-out ./recommended_n2_highmem_32.yaml
 ```
 
-### 5. Opt-In Target Firestore Write Probes
-
-To run live write probes against the target Firestore database configured in `--config` (testing `_id` types and edge-case field names by writing and deleting temporary documents), explicitly pass `--probe-writes`:
-
-```bash
-./firesync assess start \
-  --compatibility \
-  --probe-writes \
-  --config ./mongodb_replication_config.json
-```
-
-`--probe-writes` requires `--config` and never runs unless explicitly requested.
-
-### 6. Dry-Run Simulation (No MongoDB Cluster Required)
+### 5. Dry-Run Simulation (No MongoDB Cluster Required)
 
 ```bash
 ./firesync assess simulate --duration-hours 24 --out ./sample_capture.json
 ./firesync assess status --input ./sample_capture.json --compatibility --recommend-config
 ```
 
-### 7. Optional Source Code Operator and Command Inventory
+### 6. Optional Source Code Operator and Command Inventory
 
 ```bash
 # Baseline $-operator inventory
@@ -211,7 +196,7 @@ Pass the persistent `--json` flag (for example `./firesync --json assess start .
 Semantic exit codes:
 
 - `0`: Command succeeded.
-- `1`: Runtime error (connection failure, permission failure, I/O error, or failed target write probe).
+- `1`: Runtime error (connection failure, permission failure, or I/O error).
 - `2`: CLI usage or configuration error (invalid flags, conflicting options, missing URI/config, or insecure transport rejected).
 
 ## Recommended Sampling Windows

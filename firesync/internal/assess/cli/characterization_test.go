@@ -222,7 +222,7 @@ func TestValidateStartOptions_GuardsNaNInfAndBounds(t *testing.T) {
 		SampleDocsPerColl:  200,
 		ProfilerSampleRate: 0.02,
 	}
-	if err := validateStartOptions(base, RuntimeOptions{}); err != nil {
+	if err := validateStartOptions(base); err != nil {
 		t.Fatalf("validateStartOptions(valid) unexpected error: %v", err)
 	}
 
@@ -242,14 +242,13 @@ func TestValidateStartOptions_GuardsNaNInfAndBounds(t *testing.T) {
 		{"inf_rate", func(o *StartOptions) { o.ProfilerSampleRate = math.Inf(-1) }, "--profiler-sample-rate"},
 		{"zero_rate", func(o *StartOptions) { o.ProfilerSampleRate = 0 }, "--profiler-sample-rate"},
 		{"gt1_rate", func(o *StartOptions) { o.ProfilerSampleRate = 1.5 }, "--profiler-sample-rate"},
-		{"probe_writes_no_config", func(o *StartOptions) { o.ProbeWrites = true }, "--probe-writes requires --config"},
 	}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			opts := base
 			tc.mutate(&opts)
-			err := validateStartOptions(opts, RuntimeOptions{})
+			err := validateStartOptions(opts)
 			if err == nil {
 				t.Fatalf("validateStartOptions(%s) = nil, want error containing %q", tc.name, tc.wantSub)
 			}

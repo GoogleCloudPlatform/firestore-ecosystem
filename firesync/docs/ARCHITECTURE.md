@@ -129,5 +129,5 @@ Main files in `pkg/migration/`:
 | Backfill | `backfill_parallel.go` (work-stealing parallel backfill), `parallel_read.go` (split planning), `backfill_reader.go` (split cursors), `backfill_checkpoint.go`, `backfill_tracker.go`, `backfill_resumption.go` (checkpoints and resume), `bson_compare.go` (BSON ordering), `throttler.go` (write ramp-up) |
 | CDC | `client_stream.go` (client-level change streams), `parallel.go` (event distribution, workers, partition tracking), `resumetoken.go` (resume tokens), `prereq_check.go` (source version/topology checks), `utils.go` (partition pipeline helpers) |
 | Reliability | `retry.go` (retries, backoff, batch splitting), `dlq.go` (dead letter queue) |
-| Data handling | `transform.go` (field and `_id` transformations), `compatibility.go` (dry-run checklist and opt-in `firesync assess start --probe-writes` target write probes) |
+| Data handling | `transform.go` (field and `_id` transformations), `compatibility.go` (dry-run compatibility checks) |
 | Observability | `backfill_stats_manager.go`, `incremental_stats_manager.go`, `lag_tracker.go`, `telemetry.go` (see [README_STATS.md](README_STATS.md)) |

@@ -16,7 +16,6 @@ package migration
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -28,17 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
-
-const targetCloseTimeout = 5 * time.Second
-
-type targetProbeCollection interface {
-	InsertOne(ctx context.Context, document interface{}, opts ...*options.InsertOneOptions) (*mongo.InsertOneResult, error)
-	DeleteOne(ctx context.Context, filter interface{}, opts ...*options.DeleteOptions) (*mongo.DeleteResult, error)
-	Drop(ctx context.Context) error
-}
 
 // CompatibilityTestCase represents a test case for target validation
 type CompatibilityTestCase struct {
@@ -48,161 +37,51 @@ type CompatibilityTestCase struct {
 	ValueDesc string
 }
 
-// TargetWriteProbeOutcome records the structured result of one target Firestore write probe.
-type TargetWriteProbeOutcome struct {
-	PairIndex      int
-	TargetDatabase string
-	Category       string
-	TestName       string
-	Supported      bool
-	Error          string
-}
-
-func defaultCompatibilityTestCases() []CompatibilityTestCase {
-	longFieldName := strings.Repeat("a", 1001)
-	return []CompatibilityTestCase{
-		// 1. ID Datatype Tests
-		{Category: "ID Type Support", TestName: "ObjectID as _id", Document: bson.D{{Key: "_id", Value: primitive.NewObjectID()}}, ValueDesc: "standard BSON ObjectID"},
-		{Category: "ID Type Support", TestName: "String as _id", Document: bson.D{{Key: "_id", Value: "test_string_id"}}, ValueDesc: "\"test_string_id\""},
-		{Category: "ID Type Support", TestName: "Int64 (Long) as _id", Document: bson.D{{Key: "_id", Value: int64(1234567890)}}, ValueDesc: "1234567890 (int64)"},
-		{Category: "ID Type Support", TestName: "Int32 as _id", Document: bson.D{{Key: "_id", Value: int32(12345)}}, ValueDesc: "12345 (int32)"},
-		{Category: "ID Type Support", TestName: "Int as _id", Document: bson.D{{Key: "_id", Value: int(9876)}}, ValueDesc: "9876 (int)"},
-		{Category: "ID Type Support", TestName: "Float64 (Double) as _id", Document: bson.D{{Key: "_id", Value: float64(3.14159)}}, ValueDesc: "3.14159 (double)"},
-		{Category: "ID Type Support", TestName: "Boolean as _id", Document: bson.D{{Key: "_id", Value: true}}, ValueDesc: "true (boolean)"},
-		{Category: "ID Type Support", TestName: "DateTime as _id", Document: bson.D{{Key: "_id", Value: primitive.NewDateTimeFromTime(time.Now())}}, ValueDesc: "current datetime"},
-		{Category: "ID Type Support", TestName: "Binary (Bytes) as _id", Document: bson.D{{Key: "_id", Value: primitive.Binary{Subtype: 0, Data: []byte{1, 2, 3, 4}}}}, ValueDesc: "[1, 2, 3, 4] bytes"},
-		{Category: "ID Type Support", TestName: "Array as _id", Document: bson.D{{Key: "_id", Value: bson.A{1, 2, 3}}}, ValueDesc: "[1, 2, 3] (array)"},
-		{Category: "ID Type Support", TestName: "Empty String as _id", Document: bson.D{{Key: "_id", Value: ""}}, ValueDesc: "\"\""},
-		{Category: "ID Type Support", TestName: "Empty Array as _id", Document: bson.D{{Key: "_id", Value: bson.A{}}}, ValueDesc: "[]"},
-		{Category: "ID Type Support", TestName: "Empty Subdocument as _id", Document: bson.D{{Key: "_id", Value: bson.D{}}}, ValueDesc: "{}"},
-		{Category: "ID Type Support", TestName: "Null as _id", Document: bson.D{{Key: "_id", Value: nil}}, ValueDesc: "null"},
-
-		// 2. Key Length & Name Validation
-		{Category: "Document Key Support", TestName: "Long Nested Field Name", Document: bson.D{{Key: "_id", Value: "test_long_field_key"}, {Key: "nested", Value: bson.D{{Key: longFieldName, Value: "value"}}}}, ValueDesc: "field name length = 1001 chars"},
-		{Category: "Document Key Support", TestName: "Empty Field Name", Document: bson.D{{Key: "_id", Value: "test_empty_field_key"}, {Key: "", Value: "empty-value"}}, ValueDesc: "field name length = 0 chars"},
-	}
-}
-
-// RunTargetWriteProbes executes opt-in live compatibility write probes against each configured
-// target database using a temporary collection that is dropped on completion, and returns
-// structured per-case outcomes without writing to stdout.
-func RunTargetWriteProbes(ctx context.Context, cfg *config.Config, log *logger.Logger) ([]TargetWriteProbeOutcome, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil || len(cfg.DatabasePairs) == 0 {
-		return nil, fmt.Errorf("config contains no databasePairs")
-	}
-	var outcomes []TargetWriteProbeOutcome
-	for pairIdx, pair := range cfg.DatabasePairs {
-		if err := ctx.Err(); err != nil {
-			return outcomes, err
-		}
-		targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(cfg.TargetMinPoolSize), uint64(cfg.TargetMaxPoolSize), 0, nil, log)
-		if err != nil {
-			return outcomes, fmt.Errorf("[Pair %d] failed to connect to target database %q: %w", pairIdx+1, pair.Target.Database, err)
-		}
-		pairOutcomes, err := runTargetWriteProbesOnDB(ctx, pairIdx+1, pair.Target.Database, targetDB, log)
-		closeTargetDBWithTimeout(targetDB)
-		outcomes = append(outcomes, pairOutcomes...)
-		if err != nil {
-			return outcomes, err
-		}
-	}
-	return outcomes, nil
-}
-
-func closeTargetDBWithTimeout(targetDB *db.MongoDB) {
-	if targetDB == nil {
-		return
-	}
-	closeCtx, cancel := context.WithTimeout(context.Background(), targetCloseTimeout)
-	defer cancel()
-	_ = targetDB.Close(closeCtx)
-}
-
-func runTargetWriteProbesOnDB(ctx context.Context, pairNum int, targetDBName string, targetDB *db.MongoDB, log *logger.Logger) ([]TargetWriteProbeOutcome, error) {
-	tempCollName := fmt.Sprintf("_compatibility_test_%d", time.Now().UnixNano())
-	coll := targetDB.GetClient().Database(targetDBName).Collection(tempCollName)
-	return runTargetWriteProbesOnCollection(ctx, pairNum, targetDBName, tempCollName, coll, defaultCompatibilityTestCases(), log)
-}
-
-func runTargetWriteProbesOnCollection(
-	ctx context.Context,
-	pairNum int,
-	targetDBName, tempCollName string,
-	coll targetProbeCollection,
-	testCases []CompatibilityTestCase,
-	log *logger.Logger,
-) ([]TargetWriteProbeOutcome, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := coll.Drop(cleanupCtx); err != nil && log != nil {
-			log.Errorf("Failed to drop temporary collection %s: %v", tempCollName, err)
-		}
-	}()
-
-	outcomes := make([]TargetWriteProbeOutcome, 0, len(testCases))
-	for _, tc := range testCases {
-		if err := ctx.Err(); err != nil {
-			return outcomes, err
-		}
-		_, insertErr := coll.InsertOne(ctx, tc.Document)
-		if insertErr != nil {
-			if ctx.Err() != nil || errors.Is(insertErr, context.Canceled) || errors.Is(insertErr, context.DeadlineExceeded) {
-				return outcomes, insertErr
-			}
-			outcomes = append(outcomes, TargetWriteProbeOutcome{
-				PairIndex:      pairNum,
-				TargetDatabase: targetDBName,
-				Category:       tc.Category,
-				TestName:       tc.TestName,
-				Supported:      false,
-				Error:          insertErr.Error(),
-			})
-			continue
-		}
-		outcomes = append(outcomes, TargetWriteProbeOutcome{
-			PairIndex:      pairNum,
-			TargetDatabase: targetDBName,
-			Category:       tc.Category,
-			TestName:       tc.TestName,
-			Supported:      true,
-		})
-		for _, elem := range tc.Document {
-			if elem.Key == "_id" {
-				_, _ = coll.DeleteOne(ctx, bson.M{"_id": elem.Value})
-				break
-			}
-		}
-	}
-	return outcomes, nil
-}
-
 // RunCompatibilityTest runs compatibility tests for various _id types and long field names on all target databases
 func RunCompatibilityTest(ctx context.Context, cfg *config.Config, dryRun bool, log *logger.Logger) error {
 	log.Info("================================================================================")
 	log.Info("                STARTING TARGET SYSTEM COMPATIBILITY TEST")
 	log.Info("================================================================================")
 
-	testCases := defaultCompatibilityTestCases()
 	for pairIdx, pair := range cfg.DatabasePairs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		log.Infof("[Pair %d] Connecting to target database: %s", pairIdx+1, pair.Target.Database)
 
+		// Establish connection to target
 		targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(cfg.TargetMinPoolSize), uint64(cfg.TargetMaxPoolSize), 0, nil, log)
 		if err != nil {
 			return fmt.Errorf("[Pair %d] failed to connect to target database: %w", pairIdx+1, err)
 		}
+		defer targetDB.Close(ctx)
+
+		client := targetDB.GetClient()
+		database := client.Database(pair.Target.Database)
+
+		longFieldName := strings.Repeat("a", 1001)
+
+		// Define compatibility test cases (IDs and Document Schema Limits)
+		testCases := []CompatibilityTestCase{
+			// 1. ID Datatype Tests
+			{Category: "ID Type Support", TestName: "ObjectID as _id", Document: bson.D{{Key: "_id", Value: primitive.NewObjectID()}}, ValueDesc: "standard BSON ObjectID"},
+			{Category: "ID Type Support", TestName: "String as _id", Document: bson.D{{Key: "_id", Value: "test_string_id"}}, ValueDesc: "\"test_string_id\""},
+			{Category: "ID Type Support", TestName: "Int64 (Long) as _id", Document: bson.D{{Key: "_id", Value: int64(1234567890)}}, ValueDesc: "1234567890 (int64)"},
+			{Category: "ID Type Support", TestName: "Int32 as _id", Document: bson.D{{Key: "_id", Value: int32(12345)}}, ValueDesc: "12345 (int32)"},
+			{Category: "ID Type Support", TestName: "Int as _id", Document: bson.D{{Key: "_id", Value: int(9876)}}, ValueDesc: "9876 (int)"},
+			{Category: "ID Type Support", TestName: "Float64 (Double) as _id", Document: bson.D{{Key: "_id", Value: float64(3.14159)}}, ValueDesc: "3.14159 (double)"},
+			{Category: "ID Type Support", TestName: "Boolean as _id", Document: bson.D{{Key: "_id", Value: true}}, ValueDesc: "true (boolean)"},
+			{Category: "ID Type Support", TestName: "DateTime as _id", Document: bson.D{{Key: "_id", Value: primitive.NewDateTimeFromTime(time.Now())}}, ValueDesc: "current datetime"},
+			{Category: "ID Type Support", TestName: "Binary (Bytes) as _id", Document: bson.D{{Key: "_id", Value: primitive.Binary{Subtype: 0, Data: []byte{1, 2, 3, 4}}}}, ValueDesc: "[1, 2, 3, 4] bytes"},
+			{Category: "ID Type Support", TestName: "Array as _id", Document: bson.D{{Key: "_id", Value: bson.A{1, 2, 3}}}, ValueDesc: "[1, 2, 3] (array)"},
+			{Category: "ID Type Support", TestName: "Empty String as _id", Document: bson.D{{Key: "_id", Value: ""}}, ValueDesc: "\"\""},
+			{Category: "ID Type Support", TestName: "Empty Array as _id", Document: bson.D{{Key: "_id", Value: bson.A{}}}, ValueDesc: "[]"},
+			{Category: "ID Type Support", TestName: "Empty Subdocument as _id", Document: bson.D{{Key: "_id", Value: bson.D{}}}, ValueDesc: "{}"},
+			{Category: "ID Type Support", TestName: "Null as _id", Document: bson.D{{Key: "_id", Value: nil}}, ValueDesc: "null"},
+
+			// 2. Key Length & Name Validation
+			{Category: "Document Key Support", TestName: "Long Nested Field Name", Document: bson.D{{Key: "_id", Value: "test_long_field_key"}, {Key: "nested", Value: bson.D{{Key: longFieldName, Value: "value"}}}}, ValueDesc: "field name length = 1001 chars"},
+			{Category: "Document Key Support", TestName: "Empty Field Name", Document: bson.D{{Key: "_id", Value: "test_empty_field_key"}, {Key: "", Value: "empty-value"}}, ValueDesc: "field name length = 0 chars"},
+		}
 
 		if dryRun {
-			closeTargetDBWithTimeout(targetDB)
 			log.Infof("[Dry Run] [Pair %d] Connection to target database succeeded. Skipping writes.", pairIdx+1)
 			fmt.Printf("\n--- TARGET DATABASE COMPATIBILITY REPORT - DRY RUN (Pair %d: %s) ---\n\n", pairIdx+1, pair.Target.Database)
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
@@ -218,39 +97,79 @@ func RunCompatibilityTest(ctx context.Context, cfg *config.Config, dryRun bool, 
 			continue
 		}
 
-		log.Infof("[Pair %d] Executing writes for %d compatibility test cases...", pairIdx+1, len(testCases))
-		outcomes, err := runTargetWriteProbesOnDB(ctx, pairIdx+1, pair.Target.Database, targetDB, log)
-		closeTargetDBWithTimeout(targetDB)
-		if err != nil {
-			return err
-		}
+		// Create a temporary collection name
+		tempCollName := fmt.Sprintf("_compatibility_test_%d", time.Now().UnixNano())
+		coll := database.Collection(tempCollName)
+		defer func() {
+			// Clean up the temporary collection
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := coll.Drop(cleanupCtx); err != nil {
+				log.Errorf("Failed to drop temporary collection %s: %v", tempCollName, err)
+			}
+		}()
 
+		type resultRow struct {
+			Category  string
+			TestName  string
+			Supported bool
+			ErrorMsg  string
+		}
+		var results []resultRow
 		hasUnsupportedIDs := false
 		hasUnsupportedLongKeys := false
 		hasUnsupportedEmptyKeys := false
+
+		log.Infof("[Pair %d] Executing writes for %d compatibility test cases on collection '%s'...", pairIdx+1, len(testCases), tempCollName)
+		for _, tc := range testCases {
+			// Try inserting
+			_, insertErr := coll.InsertOne(ctx, tc.Document)
+			if insertErr != nil {
+				results = append(results, resultRow{
+					Category:  tc.Category,
+					TestName:  tc.TestName,
+					Supported: false,
+					ErrorMsg:  insertErr.Error(),
+				})
+				if tc.Category == "ID Type Support" {
+					hasUnsupportedIDs = true
+				} else if tc.Category == "Document Key Support" {
+					if tc.TestName == "Long Nested Field Name" {
+						hasUnsupportedLongKeys = true
+					} else if tc.TestName == "Empty Field Name" {
+						hasUnsupportedEmptyKeys = true
+					}
+				}
+			} else {
+				results = append(results, resultRow{
+					Category:  tc.Category,
+					TestName:  tc.TestName,
+					Supported: true,
+					ErrorMsg:  "N/A",
+				})
+				// Clean up the document if insert succeeded
+				var docID interface{}
+				for _, elem := range tc.Document {
+					if elem.Key == "_id" {
+						docID = elem.Value
+						break
+					}
+				}
+				_, _ = coll.DeleteOne(ctx, bson.M{"_id": docID})
+			}
+		}
 
 		// Print compatibility report in tabular form
 		fmt.Printf("\n--- TARGET DATABASE COMPATIBILITY REPORT (Pair %d: %s) ---\n\n", pairIdx+1, pair.Target.Database)
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 		fmt.Fprintln(w, "CATEGORY\tFEATURE TESTED\tSUPPORTED?\tERROR / NOTES")
 		fmt.Fprintln(w, "--------\t--------------\t----------\t-------------")
-		for _, res := range outcomes {
+		for _, res := range results {
 			statusSymbol := "YES"
-			errMsg := "N/A"
 			if !res.Supported {
 				statusSymbol = "NO"
-				errMsg = res.Error
-				if res.Category == "ID Type Support" {
-					hasUnsupportedIDs = true
-				} else if res.Category == "Document Key Support" {
-					if res.TestName == "Long Nested Field Name" {
-						hasUnsupportedLongKeys = true
-					} else if res.TestName == "Empty Field Name" {
-						hasUnsupportedEmptyKeys = true
-					}
-				}
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", res.Category, res.TestName, statusSymbol, errMsg)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", res.Category, res.TestName, statusSymbol, res.ErrorMsg)
 		}
 		w.Flush()
 		fmt.Println()

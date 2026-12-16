@@ -154,34 +154,6 @@ func renderAssessReportHuman(w io.Writer, report *compat.AssessReport, capture *
 		renderConfigRecommendationHuman(w, report.ConfigRecommendation, report.ConfigPath)
 	}
 
-	if report.TargetWriteProbesRun {
-		fmt.Fprintf(w, "\nTarget Write Probes\n")
-		if len(report.TargetProbes) == 0 {
-			fmt.Fprintf(w, "  No target write probe outcomes recorded.\n")
-		} else {
-			supportedCnt, unsupportedCnt := 0, 0
-			for _, p := range report.TargetProbes {
-				if p.Supported {
-					supportedCnt++
-				} else {
-					unsupportedCnt++
-				}
-			}
-			fmt.Fprintf(w, "  Executed %d probe(s): %d supported, %d unsupported\n", len(report.TargetProbes), supportedCnt, unsupportedCnt)
-			for _, p := range report.TargetProbes {
-				status := "PASS"
-				if !p.Supported {
-					status = "FAIL"
-				}
-				if p.Error != "" {
-					fmt.Fprintf(w, "    [%s] [Pair %d: %s] %s - %s (%s)\n", status, p.PairIndex, p.TargetDatabase, p.Category, p.TestName, p.Error)
-				} else {
-					fmt.Fprintf(w, "    [%s] [Pair %d: %s] %s - %s\n", status, p.PairIndex, p.TargetDatabase, p.Category, p.TestName)
-				}
-			}
-		}
-	}
-
 	fmt.Fprintf(w, "\nPrivacy & Completeness Audit\n")
 	if report.PrivacyAudit.Pass {
 		fmt.Fprintf(w, "  Privacy Audit  : PASS (no URI credentials detected; schema stores counts/shapes only; anonymized=%v).\n", report.PrivacyAudit.Anonymized)

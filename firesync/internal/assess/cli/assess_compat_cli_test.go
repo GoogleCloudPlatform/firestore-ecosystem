@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,7 +267,7 @@ func TestAssessStartAndStatus_CompatibilityFlagGatingAndReportStore(t *testing.T
 	}
 }
 
-func TestAssessStart_OptInProbeWritesAndJSONErrorEnvelope(t *testing.T) {
+func TestAssessStart_ConfigNoTargetProbesAndJSONErrorEnvelope(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -285,75 +284,28 @@ func TestAssessStart_OptInProbeWritesAndJSONErrorEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Flag-off invariance for --probe-writes: passing --config (even with --compatibility)
-	// without --probe-writes MUST NEVER invoke TargetProbeRunner or render Target Write Probes.
-	for _, flagOffArgs := range [][]string{
-		{"start", "--config", cfgPath, "--compatibility", "--duration", "0s", "--out", filepath.Join(dir, "cap_off1.json"), "--state-dir", filepath.Join(dir, "state_off1"), "--json"},
-		{"start", "--config", cfgPath, "--compatibility", "--probe-writes=false", "--duration", "0s", "--out", filepath.Join(dir, "cap_off2.json"), "--state-dir", filepath.Join(dir, "state_off2")},
-	} {
-		var offOut, offErr bytes.Buffer
-		err := RunWithOptions(context.Background(), flagOffArgs, RuntimeOptions{
-			Stdout: &offOut,
-			Stderr: &offErr,
-			Getenv: func(string) string { return "" },
-			CollectorFunc: func(_ context.Context, _ collector.Options) (*schema.WorkloadCapture, error) {
-				return sampleFixtureCapture(true), nil
-			},
-			TargetProbeRunner: func(_ context.Context, _ string, _ *bool, _ io.Writer) ([]compat.TargetProbeResult, error) {
-				t.Fatalf("TargetProbeRunner must not be invoked when --probe-writes is off (args=%v)", flagOffArgs)
-				return nil, nil
-			},
-		})
-		if err != nil {
-			t.Fatalf("flag-off assess start (%v): %v", flagOffArgs, err)
-		}
-		if strings.Contains(offOut.String(), "Target Write Probes") || strings.Contains(offOut.String(), `"target_probes"`) {
-			t.Errorf("flag-off output leaked Target Write Probes (%v):\n%s", flagOffArgs, offOut.String())
-		}
-	}
-
-	probeCalled := false
 	var outBuf, errBuf bytes.Buffer
 	err := RunWithOptions(context.Background(), []string{
 		"start",
 		"--config", cfgPath,
-		"--probe-writes",
-		"--anonymize-names",
-		"--anonymize-salt", "probe-salt",
+		"--compatibility",
 		"--duration", "0s",
 		"--out", filepath.Join(dir, "cap.json"),
 		"--state-dir", stateDir,
+		"--json",
 	}, RuntimeOptions{
 		Stdout: &outBuf,
 		Stderr: &errBuf,
 		Getenv: func(string) string { return "" },
 		CollectorFunc: func(_ context.Context, _ collector.Options) (*schema.WorkloadCapture, error) {
-			cap := sampleFixtureCapture(false)
-			cap.Anonymized = true
-			return cap, nil
-		},
-		TargetProbeRunner: func(_ context.Context, gotCfg string, _ *bool, _ io.Writer) ([]compat.TargetProbeResult, error) {
-			probeCalled = true
-			if gotCfg != cfgPath {
-				t.Errorf("TargetProbeRunner cfgPath = %q, want %q", gotCfg, cfgPath)
-			}
-			return []compat.TargetProbeResult{
-				{PairIndex: 1, TargetDatabase: "secret_target_db", Category: "ID Type Support", TestName: "ObjectID as _id", Supported: true},
-				{PairIndex: 1, TargetDatabase: "secret_target_db", Category: "ID Type Support", TestName: "Array as _id", Supported: false, Error: "write to secret_target_db failed: unsupported _id type"},
-			}, nil
+			return sampleFixtureCapture(true), nil
 		},
 	})
 	if err != nil {
-		t.Fatalf("assess start --probe-writes: %v", err)
+		t.Fatalf("assess start --config --compatibility: %v", err)
 	}
-	if !probeCalled {
-		t.Fatal("expected TargetProbeRunner to be invoked with --probe-writes")
-	}
-	if !strings.Contains(outBuf.String(), "Target Write Probes") || !strings.Contains(outBuf.String(), "Array as _id") {
-		t.Errorf("output missing Target Write Probes section:\n%s", outBuf.String())
-	}
-	if strings.Contains(outBuf.String(), "secret_target_db") {
-		t.Errorf("--anonymize-names leaked raw target database name in probe output:\n%s", outBuf.String())
+	if strings.Contains(outBuf.String(), `"target_probes"`) || strings.Contains(outBuf.String(), `"target_write_probes_run"`) {
+		t.Errorf("JSON output unexpectedly contained target probe fields:\n%s", outBuf.String())
 	}
 	storedRep, _, serr := reportstore.New(stateDir).Latest()
 	if serr != nil {
@@ -362,10 +314,56 @@ func TestAssessStart_OptInProbeWritesAndJSONErrorEnvelope(t *testing.T) {
 	if len(storedRep.NextActions) == 0 || !strings.Contains(storedRep.NextActions[0].Command, storedRep.ReportID) {
 		t.Errorf("persisted report NextActions missing final ReportID %q: %+v", storedRep.ReportID, storedRep.NextActions)
 	}
-	for _, tp := range storedRep.TargetProbes {
-		if strings.Contains(tp.TargetDatabase, "secret_target_db") || strings.Contains(tp.Error, "secret_target_db") {
-			t.Errorf("persisted anonymized report leaked raw target DB name: %+v", tp)
-		}
+
+	var humanOut, humanErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgPath,
+		"--compatibility",
+		"--duration", "0s",
+		"--out", filepath.Join(dir, "cap_human.json"),
+		"--state-dir", filepath.Join(dir, ".firesync-human"),
+	}, RuntimeOptions{
+		Stdout: &humanOut,
+		Stderr: &humanErr,
+		Getenv: func(string) string { return "" },
+		CollectorFunc: func(_ context.Context, _ collector.Options) (*schema.WorkloadCapture, error) {
+			return sampleFixtureCapture(true), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("human assess start --config --compatibility: %v", err)
+	}
+	if strings.Contains(humanOut.String(), "Target Write Probes") {
+		t.Errorf("human output unexpectedly rendered Target Write Probes:\n%s", humanOut.String())
+	}
+
+	// Removed --probe-writes flag must be rejected as an unknown flag (exit code 2) even with --config.
+	var probeOut, probeErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgPath,
+		"--probe-writes",
+		"--duration", "0s",
+		"--out", filepath.Join(dir, "cap_probe.json"),
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout: &probeOut,
+		Stderr: &probeErr,
+		Getenv: func(string) string { return "" },
+		CollectorFunc: func(_ context.Context, _ collector.Options) (*schema.WorkloadCapture, error) {
+			t.Fatal("CollectorFunc must not run for unknown --probe-writes flag")
+			return nil, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for removed --probe-writes flag")
+	}
+	if ExitCode(err) != ExitCodeUsage {
+		t.Errorf("ExitCode(--probe-writes) = %d, want %d (err=%v)", ExitCode(err), ExitCodeUsage, err)
+	}
+	if !strings.Contains(err.Error(), "flag provided but not defined: -probe-writes") {
+		t.Errorf("err = %q, want unknown-flag error for --probe-writes", err.Error())
 	}
 
 	// JSON error envelope must be emitted on stdout with scrubbed credentials and IsAlreadyReported=true.
@@ -426,86 +424,6 @@ func TestAssessStart_OptInProbeWritesAndJSONErrorEnvelope(t *testing.T) {
 	}
 	if len(notFoundEnv.NextActions) != 1 || notFoundEnv.NextActions[0] != "firesync assess status --list" {
 		t.Errorf("missing report-id NextActions = %#v, want [firesync assess status --list]", notFoundEnv.NextActions)
-	}
-}
-
-func TestAssessStart_AnonymizeNamesWithoutSaltSharesEphemeralRedactorWithTargetProbes(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	stateDir := filepath.Join(dir, ".firesync")
-	cfgPath := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(cfgPath, []byte(`{
-  "databasePairs": [
-    {
-      "source": {"connectionString": "mongodb://source.example.com:27017/?tls=true", "database": "secret_shared_db"},
-      "target": {"connectionString": "mongodb://target.example.com:443/?tls=true", "database": "secret_shared_db"}
-    }
-  ]
-}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var outBuf, errBuf bytes.Buffer
-	var gotCollectorHasRedactor bool
-	var collectorDBToken string
-	err := RunWithOptions(context.Background(), []string{
-		"start",
-		"--config", cfgPath,
-		"--probe-writes",
-		"--anonymize-names",
-		"--duration", "0s",
-		"--out", filepath.Join(dir, "cap.json"),
-		"--state-dir", stateDir,
-		"--json",
-	}, RuntimeOptions{
-		Stdout: &outBuf,
-		Stderr: &errBuf,
-		Getenv: func(string) string { return "" },
-		CollectorFunc: func(_ context.Context, opts collector.Options) (*schema.WorkloadCapture, error) {
-			gotCollectorHasRedactor = opts.Redactor != nil
-			cap := sampleFixtureCapture(false)
-			cap.Anonymized = true
-			if opts.Redactor != nil {
-				collectorDBToken = opts.Redactor.DB("secret_shared_db")
-				cap.Cluster.DatabasesScanned = []string{collectorDBToken}
-				cap.Collections[0].Database = collectorDBToken
-			}
-			return cap, nil
-		},
-		TargetProbeRunner: func(_ context.Context, _ string, _ *bool, _ io.Writer) ([]compat.TargetProbeResult, error) {
-			return []compat.TargetProbeResult{
-				{
-					PairIndex:      1,
-					TargetDatabase: "secret_shared_db",
-					Category:       "ID Type Support",
-					TestName:       "ObjectID as _id",
-					Supported:      true,
-				},
-			}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("assess start --anonymize-names --probe-writes (no salt): %v", err)
-	}
-	if !gotCollectorHasRedactor {
-		t.Fatal("expected CLI to pass shared non-nil Redactor to collector when --anonymize-names is set without --anonymize-salt")
-	}
-	if !strings.HasPrefix(collectorDBToken, "db_") {
-		t.Fatalf("collectorDBToken = %q, want db_<hash>", collectorDBToken)
-	}
-	if strings.Contains(outBuf.String(), "secret_shared_db") {
-		t.Fatalf("output leaked raw database name:\n%s", outBuf.String())
-	}
-	storedRep, _, serr := reportstore.New(stateDir).Latest()
-	if serr != nil {
-		t.Fatalf("load persisted report: %v", serr)
-	}
-	if len(storedRep.TargetProbes) != 1 {
-		t.Fatalf("TargetProbes len = %d, want 1", len(storedRep.TargetProbes))
-	}
-	if storedRep.TargetProbes[0].TargetDatabase != collectorDBToken {
-		t.Errorf("TargetProbes[0].TargetDatabase = %q, want shared collector token %q", storedRep.TargetProbes[0].TargetDatabase, collectorDBToken)
 	}
 }
 

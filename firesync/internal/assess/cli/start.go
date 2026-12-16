@@ -24,7 +24,6 @@ import (
 
 	ucli "github.com/urfave/cli/v3"
 
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/anonymize"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
@@ -57,7 +56,6 @@ type StartOptions struct {
 	SourceDir              string
 	CheckCompatibility     bool // Strictly gates compatibility report & extra compatibility collection
 	Recommend              RecommendCLIOptions
-	ProbeWrites            bool // Strictly opt-in target Firestore write probes (requires --config)
 	AnonymizeNames         bool
 	AnonymizeSalt          string
 	CheckpointPath         string
@@ -76,7 +74,7 @@ func startFlags() []ucli.Flag {
 		&ucli.StringFlag{
 			Name:  "config",
 			Local: true,
-			Usage: "Optional FireSync config JSON path to read source connectionString and database list (connects to target only with --probe-writes)",
+			Usage: "Optional FireSync config JSON path to read source connectionString and database list (never connects to the target database)",
 		},
 		&ucli.BoolFlag{
 			Name:  "allow-insecure-transport",
@@ -87,11 +85,6 @@ func startFlags() []ucli.Flag {
 			Name:  "compatibility",
 			Local: true,
 			Usage: "Enable Firestore Enterprise MongoDB compatibility checks, extra compatibility inspection, and compatibility report output (defaults --duration to 0s unless --duration is explicitly set)",
-		},
-		&ucli.BoolFlag{
-			Name:  "probe-writes",
-			Local: true,
-			Usage: "OPT-IN: run live target Firestore write probes using --config (writes and deletes temporary test documents on target)",
 		},
 		&ucli.StringFlag{
 			Name:  "db",
@@ -260,7 +253,6 @@ func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 				SourceDir:              cmd.String("source-dir"),
 				CheckCompatibility:     checkCompat,
 				Recommend:              recOpts,
-				ProbeWrites:            cmd.Bool("probe-writes"),
 				AnonymizeNames:         cmd.Bool("anonymize-names"),
 				AnonymizeSalt:          cmd.String("anonymize-salt"),
 				CheckpointPath:         cmd.String("checkpoint"),
@@ -271,7 +263,7 @@ func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 	}
 }
 
-func validateStartOptions(opts StartOptions, rt RuntimeOptions) error {
+func validateStartOptions(opts StartOptions) error {
 	if err := collector.ValidateCollectOptions(collector.Options{
 		EnableProfiler:     opts.EnableProfiler,
 		LogFilePath:        opts.MongoLogFilePath,
@@ -283,14 +275,6 @@ func validateStartOptions(opts StartOptions, rt RuntimeOptions) error {
 	}, true); err != nil {
 		return wrapUsageError(err)
 	}
-	if opts.ProbeWrites {
-		if strings.TrimSpace(opts.ConfigPath) == "" {
-			return usageErrorf("--probe-writes requires --config with target Firestore connection details")
-		}
-		if rt.TargetProbeRunner == nil {
-			return usageErrorf("--probe-writes is not supported by this legacy driver build; run the main firesync binary")
-		}
-	}
 	if err := validateRecommendCLIOptions(opts.Recommend, opts.ConfigPath, opts.AnonymizeNames); err != nil {
 		return err
 	}
@@ -298,7 +282,7 @@ func validateStartOptions(opts StartOptions, rt RuntimeOptions) error {
 }
 
 // RunStart validates options, executes the read-only MongoDB capture (with optional gated
-// compatibility inspection and optional target write probes), writes an immutable AssessReport
+// compatibility inspection), writes an immutable AssessReport
 // into the lock-free ReportStore, and renders the report to stdout.
 func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	rt = normalizeRuntime(rt)
@@ -310,7 +294,7 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		return err
 	}
 
-	if err := validateStartOptions(opts, rt); err != nil {
+	if err := validateStartOptions(opts); err != nil {
 		return fail(err, "Check command flags with `firesync assess start --help`.")
 	}
 
@@ -337,7 +321,6 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		logWriter = io.Discard
 	}
 
-	sharedRedactor := anonymize.New(opts.AnonymizeNames, opts.AnonymizeSalt)
 	var liveSourceCap *recommend.SourceClusterCapacity
 
 	collOpts := collector.Options{
@@ -367,7 +350,6 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		},
 		AnonymizeNames:         opts.AnonymizeNames,
 		AnonymizeSalt:          opts.AnonymizeSalt,
-		Redactor:               sharedRedactor,
 		CheckpointPath:         opts.CheckpointPath,
 		OutputPath:             opts.OutputPath,
 		ToolVersion:            fullToolVersion(),
@@ -393,24 +375,6 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		return fail(err, "Verify MongoDB connectivity, TLS settings, and read-only privileges.")
 	}
 
-	var probeResults []compat.TargetProbeResult
-	if opts.ProbeWrites {
-		if rt.allowsInfoLogs() {
-			fmt.Fprintf(rt.Stderr, "[firesync assess] Running opt-in target Firestore write probes using %s...\n", opts.ConfigPath)
-		}
-		probeResults, err = rt.TargetProbeRunner(runCtx, opts.ConfigPath, opts.AllowInsecureTransport, rt.Stderr)
-		if err != nil {
-			return fail(fmt.Errorf("target write probes failed: %w", err), "Verify target Firestore connectivity and permissions in --config.")
-		}
-		if opts.AnonymizeNames || capture.Anonymized {
-			probeRedactor := sharedRedactor
-			if !probeRedactor.Enabled() {
-				probeRedactor = anonymize.New(true, opts.AnonymizeSalt)
-			}
-			probeResults = redactTargetProbeResults(probeResults, probeRedactor)
-		}
-	}
-
 	report, err := buildAssessReport(capture, buildReportOptions{
 		CapturePath:            opts.OutputPath,
 		ConfigPath:             opts.ConfigPath,
@@ -422,8 +386,6 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		FullDocumentMode:       targetMeta.fullDocumentMode,
 		CheckCompatibility:     opts.CheckCompatibility,
 		Recommend:              opts.Recommend,
-		ProbeWrites:            opts.ProbeWrites,
-		TargetProbes:           probeResults,
 		DeferNextActions:       true,
 		RT:                     rt,
 	})
@@ -483,31 +445,8 @@ type buildReportOptions struct {
 	FullDocumentMode       string
 	CheckCompatibility     bool
 	Recommend              RecommendCLIOptions
-	ProbeWrites            bool
-	TargetProbes           []compat.TargetProbeResult
 	DeferNextActions       bool
 	RT                     RuntimeOptions
-}
-
-func redactTargetProbeResults(in []compat.TargetProbeResult, redactor *anonymize.Redactor) []compat.TargetProbeResult {
-	if len(in) == 0 || redactor == nil || !redactor.Enabled() {
-		return in
-	}
-	out := make([]compat.TargetProbeResult, len(in))
-	for i, r := range in {
-		rawDB := r.TargetDatabase
-		redDB := redactor.DB(rawDB)
-		r.TargetDatabase = redDB
-		if r.Error != "" {
-			var repl map[string]string
-			if rawDB != "" && redDB != rawDB {
-				repl = map[string]string{rawDB: redDB}
-			}
-			r.Error = redactor.SanitizeWarning(r.Error, repl)
-		}
-		out[i] = r
-	}
-	return out
 }
 
 func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions) (*compat.AssessReport, error) {
@@ -524,7 +463,6 @@ func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions)
 		ConfigPath:           opts.ConfigPath,
 		Anonymized:           capture.Anonymized,
 		CompatibilityChecked: opts.CheckCompatibility,
-		TargetWriteProbesRun: opts.ProbeWrites,
 		Cluster:              capture.Cluster,
 		Prerequisites:        compat.EvaluatePrerequisites(capture, compat.PrereqOptions{FullDocumentMode: opts.FullDocumentMode}),
 		CaptureSummary:       compat.SummarizeCapture(capture),
@@ -533,8 +471,7 @@ func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions)
 			Anonymized: capture.Anonymized,
 			Failures:   auditIssues,
 		},
-		TargetProbes: opts.TargetProbes,
-		Warnings:     append([]string(nil), capture.Warnings...),
+		Warnings: append([]string(nil), capture.Warnings...),
 	}
 	if opts.CheckCompatibility {
 		compRes, err := compat.Evaluate(capture)

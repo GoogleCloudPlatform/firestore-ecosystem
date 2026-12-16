@@ -662,7 +662,7 @@ func TestCLI_FlagContractNoGlobalShadowingAndNaming(t *testing.T) {
 		"state-dir": "global persistent",
 		"job":       "global persistent",
 		"job-id":    "global persistent",
-		// Migration-specific flags (note: --probe-writes belongs to `firesync assess start`)
+		// Migration-specific flags
 		"mode":                         "migration",
 		"dry-run":                      "migration",
 		"detach":                       "migration",
@@ -706,6 +706,9 @@ func TestCLI_FlagContractNoGlobalShadowingAndNaming(t *testing.T) {
 				}
 			}
 			for _, name := range fl.Names() {
+				if name == "probe-writes" {
+					t.Errorf("subcommand %q must not define removed flag --probe-writes", spec.Name)
+				}
 				if kind, reserved := reservedFlags[name]; reserved {
 					t.Errorf("subcommand %q defines flag --%s which collides with a reserved FireSync %s flag", spec.Name, name, kind)
 				}
@@ -1023,7 +1026,7 @@ func TestCLI_SemanticExitCodesHelpRoutingAndTypoSuggestions(t *testing.T) {
 		{"start", "--uri", "mongodb://localhost:27017?tls=true", "extra-pos-arg"},
 		{"start"}, // missing --uri/--config/MONGO_URI
 		{"start", "--uri", "mongodb://ro:pw@db.example.com:27017/app"},             // plaintext transport rejected
-		{"start", "--uri", "mongodb://localhost:27017?tls=true", "--probe-writes"}, // --probe-writes requires --config
+		{"start", "--uri", "mongodb://localhost:27017?tls=true", "--probe-writes"}, // removed flag exits 2; unknown-flag text verified in assess_compat_cli_test.go
 		{"restore-profiler"},
 		{"status", "--input", "a.json", "--report-id", "assess-20261215-000000z"},
 		{"scan-source"},
