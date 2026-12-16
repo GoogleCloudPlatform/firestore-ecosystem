@@ -322,6 +322,43 @@ func TestBuildJobConfig_OrderIndependenceAndBucketSensitivity(t *testing.T) {
 	if hashDrifted == hashA {
 		t.Fatalf("Bucket 2 change (DropEmptyFieldNames) preserved ScopeHash %s, want different hash", hashDrifted)
 	}
+
+	// Mutating v1 schema fields (ExcludeCollections, RenameCollections, AfterBackfillIndexes) must also flip ScopeHash,
+	// while mutating Bucket 3 MaxQps must NOT flip ScopeHash.
+	cfgB.DropEmptyFieldNames = false
+	cfgB.BackfillRampUp.MaxQps = 25000
+	_, scopeWithMaxQps, tuningWithMaxQps, err := pipeline.BuildJobConfig(cfgB, pairB)
+	if err != nil {
+		t.Fatalf("BuildJobConfig(maxQps) error = %v", err)
+	}
+	if tuningWithMaxQps.BackfillRampUp.MaxQps != 25000 {
+		t.Errorf("tuning.BackfillRampUp.MaxQps = %v, want 25000", tuningWithMaxQps.BackfillRampUp.MaxQps)
+	}
+	hashMaxQps, err := scopeWithMaxQps.Hash()
+	if err != nil {
+		t.Fatalf("scopeWithMaxQps.Hash() error = %v", err)
+	}
+	if hashMaxQps != hashA {
+		t.Fatalf("Bucket 3 MaxQps changed ScopeHash: %s != %s", hashMaxQps, hashA)
+	}
+
+	pairWithV1Scope := pairB
+	pairWithV1Scope.Target.ExcludeCollections = []string{"tmp_exports"}
+	pairWithV1Scope.Target.RenameCollections = map[string]string{"a_coll": "a_renamed"}
+	pairWithV1Scope.Target.AfterBackfillIndexes = []config.IndexSyncConfig{
+		{SourceCollection: "a_coll", IndexNames: []string{"idx_after_1"}},
+	}
+	_, scopeV1, _, err := pipeline.BuildJobConfig(cfgB, pairWithV1Scope)
+	if err != nil {
+		t.Fatalf("BuildJobConfig(v1 scope) error = %v", err)
+	}
+	hashV1, err := scopeV1.Hash()
+	if err != nil {
+		t.Fatalf("scopeV1.Hash() error = %v", err)
+	}
+	if hashV1 == hashA {
+		t.Fatal("v1 Bucket 2 scope fields did not flip ScopeHash")
+	}
 }
 
 func TestBuildJobConfig_RejectsNilConfigAndInvalidInputsWithoutSecretLeak(t *testing.T) {

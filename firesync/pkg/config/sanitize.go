@@ -47,6 +47,7 @@ func (c *Config) Sanitized() *Config {
 	if c.DatabasePairs != nil {
 		sanitized.DatabasePairs = make([]DatabasePair, len(c.DatabasePairs))
 		for i, pair := range c.DatabasePairs {
+			pair = pair.Clone()
 			pair.Source.ConnectionString = SanitizeConnectionString(pair.Source.ConnectionString)
 			pair.Target.ConnectionString = SanitizeConnectionString(pair.Target.ConnectionString)
 			sanitized.DatabasePairs[i] = pair

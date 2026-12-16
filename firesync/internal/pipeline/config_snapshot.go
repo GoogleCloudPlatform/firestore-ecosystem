@@ -16,6 +16,7 @@ package pipeline
 
 import (
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
@@ -51,20 +52,18 @@ func BuildJobConfig(cfg *config.Config, pair config.DatabasePair) (state.JobIden
 		})
 	}
 
-	indexes := make([]state.IndexSyncScope, 0, len(pair.Target.Indexes))
-	for _, idx := range pair.Target.Indexes {
-		indexes = append(indexes, state.IndexSyncScope{
-			SourceCollection: idx.SourceCollection,
-			IndexNames:       slices.Clone(idx.IndexNames),
-		})
-	}
+	indexes := toIndexSyncScopes(pair.Target.Indexes)
+	afterBackfillIndexes := toIndexSyncScopes(pair.Target.AfterBackfillIndexes)
 
 	rawScope := state.JobScope{
 		Collections:                       collections,
+		ExcludeCollections:                slices.Clone(pair.Target.ExcludeCollections),
+		RenameCollections:                 maps.Clone(pair.Target.RenameCollections),
 		UpsertMode:                        pair.Target.UpsertMode,
 		SyncAllIndexes:                    pair.Target.SyncAllIndexes,
 		IndexOnly:                         pair.Target.IndexOnly,
 		Indexes:                           indexes,
+		AfterBackfillIndexes:              afterBackfillIndexes,
 		DropEmptyFieldNames:               cfg.DropEmptyFieldNames,
 		ConvertLongFieldNamesInNestedDocs: cfg.ConvertLongFieldNamesInNestedDocs,
 		ConvertInvalidIds:                 cfg.RetryConfig.ConvertInvalidIds,
@@ -109,6 +108,7 @@ func BuildJobConfig(cfg *config.Config, pair config.DatabasePair) (state.JobIden
 			Enabled:             cfg.BackfillRampUp.Enabled,
 			Strategy:            cfg.BackfillRampUp.Strategy,
 			StartQps:            cfg.BackfillRampUp.StartQps,
+			MaxQps:              cfg.BackfillRampUp.MaxQps,
 			RampRatePerMin:      cfg.BackfillRampUp.RampRatePerMin,
 			UpdateIntervalMs:    cfg.BackfillRampUp.UpdateIntervalMs,
 			UseStaggeredWorkers: cfg.BackfillRampUp.UseStaggeredWorkers,
@@ -139,19 +139,18 @@ type jobSpec struct {
 	tuning   state.JobTuningSnapshot
 }
 
-func cloneDatabasePair(pair config.DatabasePair) config.DatabasePair {
-	cloned := pair
-	cloned.Target.Collections = slices.Clone(pair.Target.Collections)
-	if pair.Target.Indexes != nil {
-		cloned.Target.Indexes = make([]config.IndexSyncConfig, len(pair.Target.Indexes))
-		for i, idx := range pair.Target.Indexes {
-			cloned.Target.Indexes[i] = config.IndexSyncConfig{
-				SourceCollection: idx.SourceCollection,
-				IndexNames:       slices.Clone(idx.IndexNames),
-			}
-		}
+func toIndexSyncScopes(raw []config.IndexSyncConfig) []state.IndexSyncScope {
+	if len(raw) == 0 {
+		return nil
 	}
-	return cloned
+	out := make([]state.IndexSyncScope, 0, len(raw))
+	for _, idx := range raw {
+		out = append(out, state.IndexSyncScope{
+			SourceCollection: idx.SourceCollection,
+			IndexNames:       slices.Clone(idx.IndexNames),
+		})
+	}
+	return out
 }
 
 func buildJobSpec(cfg *config.Config, pair config.DatabasePair) (jobSpec, error) {
@@ -160,7 +159,7 @@ func buildJobSpec(cfg *config.Config, pair config.DatabasePair) (jobSpec, error)
 		return jobSpec{}, err
 	}
 	return jobSpec{
-		pair:     cloneDatabasePair(pair),
+		pair:     pair.Clone(),
 		identity: identity,
 		scope:    scope,
 		tuning:   tuning,

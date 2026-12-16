@@ -1762,4 +1762,94 @@ func TestRunDirLock(t *testing.T) {
 			t.Fatal("runMigrator called despite -allow-insecure-transport=false")
 		}
 	})
+
+	t.Run("schemaVersion1_yaml_config_and_logging_precedence", func(t *testing.T) {
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		srcSecret := filepath.Join(workDir, "src.uri")
+		dstSecret := filepath.Join(workDir, "dst.uri")
+		if err := os.WriteFile(srcSecret, []byte("mongodb+srv://u:p@src.example.mongodb.net/\n"), 0o600); err != nil {
+			t.Fatalf("write src secret: %v", err)
+		}
+		if err := os.WriteFile(dstSecret, []byte("mongodb://u:p@dst.firestore.goog:443/tgtdb?tls=true\n"), 0o600); err != nil {
+			t.Fatalf("write dst secret: %v", err)
+		}
+		cfgLogPath := filepath.Join(workDir, "from_config.log")
+		customStateDir := filepath.Join(workDir, "custom-state")
+		yamlPath := filepath.Join(workDir, "firesync_config.yaml")
+		yamlBody := "schemaVersion: 1\nschema:\n  stateDir: " + customStateDir + "\n  databasePairs:\n    - source:\n        connectionStringFile: " + srcSecret + "\n        database: srcdb\n      target:\n        connectionStringFile: " + dstSecret + "\n        database: tgtdb\nlogging:\n  level: debug\n  file: " + cfgLogPath + "\n"
+		if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write yaml config: %v", err)
+		}
+
+		// Case 1: CLI omits -log-level and -log-file -> uses YAML logging.level, logging.file, and schema.stateDir.
+		var stdout bytes.Buffer
+		var openedLogPath string
+		var lockedDir string
+		var gotCfg *config.Config
+		var gotCheckpointDir string
+		var gotLogLevel string
+		deps := runDeps{
+			maximizeFDLimit: func(*logger.Logger) {},
+			openLogFile: func(l *logger.Logger, path string) (*os.File, error) {
+				openedLogPath = path
+				return l.SetOutputFile(path)
+			},
+			acquireDirLock: func(dir string) (*migration.DirLock, error) {
+				lockedDir = dir
+				return migration.AcquireDirLock(dir)
+			},
+			runMigrator: func(_ context.Context, m *migration.Migrator, cfg *config.Config, _ cliOptions, l *logger.Logger) error {
+				gotCfg = cfg
+				gotCheckpointDir = m.CheckpointDir
+				gotLogLevel = l.GetLevel().String()
+				return nil
+			},
+		}
+		if err := runWithDeps(t.Context(), []string{"-config=" + yamlPath, "-mode=backfill-only"}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps(yaml config) error = %v", err)
+		}
+		if gotCfg == nil || gotCfg.SchemaVersion != config.SchemaVersionV1 {
+			t.Fatalf("expected loaded schemaVersion 1 config, got %+v", gotCfg)
+		}
+		if openedLogPath != cfgLogPath {
+			t.Errorf("openedLogPath = %q, want %q", openedLogPath, cfgLogPath)
+		}
+		if gotLogLevel != "debug" {
+			t.Errorf("log level = %q, want debug from YAML logging.level", gotLogLevel)
+		}
+		if lockedDir != customStateDir {
+			t.Errorf("lockedDir = %q, want %q from schema.stateDir", lockedDir, customStateDir)
+		}
+		if gotCheckpointDir != customStateDir {
+			t.Errorf("m.CheckpointDir = %q, want %q from schema.stateDir", gotCheckpointDir, customStateDir)
+		}
+		if info, err := os.Stat(customStateDir); err != nil || !info.IsDir() {
+			t.Errorf("expected stateDir %q to be created as directory, stat err=%v", customStateDir, err)
+		}
+
+		// Case 2: CLI explicit -log-level=warn and -log-file override YAML logging settings.
+		cliLogPath := filepath.Join(workDir, "from_cli.log")
+		openedLogPath = ""
+		gotLogLevel = ""
+		if err := runWithDeps(t.Context(), []string{"-config=" + yamlPath, "-mode=backfill-only", "-log-level=warn", "-log-file=" + cliLogPath}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps(yaml config + cli warn override) error = %v", err)
+		}
+		if openedLogPath != cliLogPath {
+			t.Errorf("openedLogPath with CLI override = %q, want %q", openedLogPath, cliLogPath)
+		}
+		if gotLogLevel != "warning" {
+			t.Errorf("log level with -log-level=warn = %q, want warning", gotLogLevel)
+		}
+
+		// Case 3: Explicit CLI -log-level=info (same value as CLI default) still overrides YAML logging.level: debug.
+		gotLogLevel = ""
+		if err := runWithDeps(t.Context(), []string{"-config=" + yamlPath, "-mode=backfill-only", "-log-level=info", "-log-file=" + cliLogPath}, &stdout, nil, deps); err != nil {
+			t.Fatalf("runWithDeps(yaml config + explicit cli info override) error = %v", err)
+		}
+		if gotLogLevel != "info" {
+			t.Errorf("log level with explicit -log-level=info = %q, want info", gotLogLevel)
+		}
+	})
 }

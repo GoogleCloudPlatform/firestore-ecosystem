@@ -199,3 +199,29 @@ func BenchmarkThrottlerEnabledNoLimit(b *testing.B) {
 		_ = throttler.Wait(ctx, 1)
 	}
 }
+
+func TestWriteThrottlerMaxQpsCap(t *testing.T) {
+	cfg := config.BackfillRampUpConfig{
+		Enabled:          true,
+		Strategy:         "static",
+		StartQps:         200.0,
+		MaxQps:           250.0,
+		RampRatePerMin:   60000.0, // 1000 QPS/sec -> quickly reaches 250 cap
+		UpdateIntervalMs: 10,
+	}
+	wt := NewWriteThrottler(cfg, 100)
+	if wt == nil {
+		t.Fatal("expected non-nil throttler")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wt.StartRampUp(ctx)
+
+	time.Sleep(150 * time.Millisecond)
+	if wt.IsDisabled() {
+		t.Fatal("throttler with explicit MaxQps must remain active instead of disabling")
+	}
+	if got := wt.Limit(); got != rate.Limit(250.0) {
+		t.Errorf("Limit() = %v, want capped 250.0", got)
+	}
+}

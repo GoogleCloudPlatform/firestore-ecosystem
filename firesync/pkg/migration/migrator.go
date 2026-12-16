@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -45,11 +46,12 @@ type Migrator struct {
 	// queueReports lists the dead letter queue files that the current backfill-only run wrote
 	// to, with the number of documents written to each. backfillDatabasePair appends to it and
 	// runBackfillOnly reads it. Database pairs are copied one at a time, so it needs no lock.
-	queueReports      []backfillQueueReport
-	telemetryMu       sync.Mutex
-	telemetry         migratorTelemetryState
-	processPairFn     func(ctx context.Context, pair config.DatabasePair, pairIndex int, mode config.Mode) error
-	connectTargetDBFn func(pair config.DatabasePair) (*db.MongoDB, error)
+	queueReports       []backfillQueueReport
+	telemetryMu        sync.Mutex
+	telemetry          migratorTelemetryState
+	processPairFn      func(ctx context.Context, pair config.DatabasePair, pairIndex int, mode config.Mode) error
+	connectTargetDBFn  func(pair config.DatabasePair) (*db.MongoDB, error)
+	createIndexAsyncFn func(targetDB *db.MongoDB, connectionString, targetCollName string, indexDef bson.M)
 }
 
 // backfillQueueReport records how many documents one database pair wrote to its dead letter
@@ -221,21 +223,28 @@ func (m *Migrator) runLiveReplication(ctx context.Context, mode config.Mode) err
 	return nil
 }
 
+func (m *Migrator) stateFilePath(filename string) string {
+	if m.CheckpointDir != "" {
+		return filepath.Join(m.CheckpointDir, filename)
+	}
+	return filename
+}
+
 // getCheckpointPath generates a per-pair checkpoint file path
 // For single database pair configs, it uses the legacy "global" naming for backward compatibility
 func (m *Migrator) getCheckpointPath(prefix string, pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return fmt.Sprintf("%s-global.json", prefix)
+		return m.stateFilePath(fmt.Sprintf("%s-global.json", prefix))
 	}
-	return fmt.Sprintf("%s-pair%d.json", prefix, pairIndex)
+	return m.stateFilePath(fmt.Sprintf("%s-pair%d.json", prefix, pairIndex))
 }
 
 // getDLQPath generates a per-pair DLQ file path
 func (m *Migrator) getDLQPath(pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return "dlq-global.jsonl"
+		return m.stateFilePath("dlq-global.jsonl")
 	}
-	return fmt.Sprintf("dlq-pair%d.jsonl", pairIndex)
+	return m.stateFilePath(fmt.Sprintf("dlq-pair%d.jsonl", pairIndex))
 }
 
 // checkNoQueuedBackfillFailures returns an error if the dead letter queue of any database pair
@@ -262,9 +271,9 @@ func (m *Migrator) checkNoQueuedBackfillFailures() error {
 // getInitialMigrationStatePath generates a per-pair initial migration state file path
 func (m *Migrator) getInitialMigrationStatePath(pairIndex int) string {
 	if len(m.config.DatabasePairs) == 1 {
-		return "initialMigrationState-global.json"
+		return m.stateFilePath("initialMigrationState-global.json")
 	}
-	return fmt.Sprintf("initialMigrationState-pair%d.json", pairIndex)
+	return m.stateFilePath(fmt.Sprintf("initialMigrationState-pair%d.json", pairIndex))
 }
 
 // captureResumeToken connects to the source database, captures the current Change Stream resume token,
@@ -401,7 +410,7 @@ func (m *Migrator) processDatabasePair(ctx context.Context, pair config.Database
 	}()
 
 	// Determine collections to process
-	collections, err := m.getCollectionsToProcess(ctx, sourceDB, pair.Target.Collections)
+	collections, err := m.getTargetCollectionsToProcess(ctx, sourceDB, pair.Target)
 	if err != nil {
 		return fmt.Errorf("failed to determine collections to process: %w", err)
 	}
@@ -694,6 +703,11 @@ func (m *Migrator) backfillDatabasePair(ctx context.Context, sourceDB, targetDB 
 		sort.Strings(failedCollections)
 		return fmt.Errorf("backfill failed for %d of %d collection(s) in database %s: %s", len(failedCollections), len(collections), pair.Source.Database, strings.Join(failedCollections, ", "))
 	}
+	if len(pair.Target.AfterBackfillIndexes) > 0 {
+		if err := m.syncAfterBackfillIndexes(ctx, sourceDB, targetDB, pair); err != nil {
+			m.log.Warnf("Post-backfill index sync encountered issues: %v", err)
+		}
+	}
 	m.markPairDone(pairIndex)
 	return nil
 }
@@ -807,6 +821,39 @@ func (m *Migrator) getCollectionsToProcess(ctx context.Context, sourceDB *db.Mon
 	}
 
 	return collections, nil
+}
+
+// getTargetCollectionsToProcess resolves collections for target, applying
+// ExcludeCollections and RenameCollections (from schemaVersion 1 configs) when
+// explicit Collections were omitted.
+func (m *Migrator) getTargetCollectionsToProcess(ctx context.Context, sourceDB *db.MongoDB, target config.TargetConfig) ([]config.CollectionConfig, error) {
+	collections, err := m.getCollectionsToProcess(ctx, sourceDB, target.Collections)
+	if err != nil {
+		return nil, err
+	}
+	if len(target.Collections) > 0 || (len(target.ExcludeCollections) == 0 && len(target.RenameCollections) == 0) {
+		return collections, nil
+	}
+	excluded := make(map[string]struct{}, len(target.ExcludeCollections))
+	for _, ex := range target.ExcludeCollections {
+		excluded[ex] = struct{}{}
+	}
+	filtered := make([]config.CollectionConfig, 0, len(collections))
+	targetToSource := make(map[string]string, len(collections))
+	for _, c := range collections {
+		if _, isExcl := excluded[c.SourceCollection]; isExcl {
+			continue
+		}
+		if renamed, ok := target.RenameCollections[c.SourceCollection]; ok && renamed != "" {
+			c.TargetCollection = renamed
+		}
+		if prev, dup := targetToSource[c.TargetCollection]; dup && prev != c.SourceCollection {
+			return nil, fmt.Errorf("collections rename collision: both %q and %q map to target collection %q", prev, c.SourceCollection, c.TargetCollection)
+		}
+		targetToSource[c.TargetCollection] = c.SourceCollection
+		filtered = append(filtered, c)
+	}
+	return filtered, nil
 }
 
 // MigrateOptions defines parameters to tune the backfill behavior dynamically
@@ -1464,14 +1511,30 @@ func (m *Migrator) syncIndexes(ctx context.Context, sourceDB, targetDB *db.Mongo
 
 				// Fire-and-forget: launch async index creation with a dedicated client
 				m.log.Infof("Launching async index creation: '%s' on target collection '%s'", indexName, targetCollName)
-				targetDB.CreateIndexFromDefinitionAsync(pair.Target.ConnectionString, targetCollName, indexDef)
+				m.launchIndexCreationAsync(targetDB, pair.Target.ConnectionString, targetCollName, indexDef)
 				indexCount++
 			}
 		}
 	}
 
 	// Also process explicit index configs if provided
-	for _, indexConfig := range pair.Target.Indexes {
+	indexCount += m.syncExplicitIndexConfigs(ctx, sourceDB, targetDB, pair, pair.Target.Indexes)
+
+	m.log.Infof("Launched %d async index creation tasks. Proceeding with data migration.", indexCount)
+	return nil
+}
+
+func (m *Migrator) launchIndexCreationAsync(targetDB *db.MongoDB, connectionString, targetCollName string, indexDef bson.M) {
+	if m.createIndexAsyncFn != nil {
+		m.createIndexAsyncFn(targetDB, connectionString, targetCollName, indexDef)
+		return
+	}
+	targetDB.CreateIndexFromDefinitionAsync(connectionString, targetCollName, indexDef)
+}
+
+func (m *Migrator) syncExplicitIndexConfigs(ctx context.Context, sourceDB, targetDB *db.MongoDB, pair config.DatabasePair, indexConfigs []config.IndexSyncConfig) int {
+	var indexCount int
+	for _, indexConfig := range indexConfigs {
 		// Get all indexes from source collection
 		sourceIndexes, err := sourceDB.ListIndexes(ctx, indexConfig.SourceCollection)
 		if err != nil {
@@ -1529,12 +1592,32 @@ func (m *Migrator) syncIndexes(ctx context.Context, sourceDB, targetDB *db.Mongo
 
 			// Fire-and-forget: launch async index creation with a dedicated client
 			m.log.Infof("Launching async index creation: '%s' on target collection '%s'", indexName, targetCollName)
-			targetDB.CreateIndexFromDefinitionAsync(pair.Target.ConnectionString, targetCollName, indexDef)
+			m.launchIndexCreationAsync(targetDB, pair.Target.ConnectionString, targetCollName, indexDef)
 			indexCount++
 		}
 	}
+	return indexCount
+}
 
-	m.log.Infof("Launched %d async index creation tasks. Proceeding with data migration.", indexCount)
+// syncAfterBackfillIndexes builds indexes marked buildTiming: afterBackfill once
+// collection backfill has completed and waits for their creation to finish.
+func (m *Migrator) syncAfterBackfillIndexes(ctx context.Context, sourceDB, targetDB *db.MongoDB, pair config.DatabasePair) error {
+	if len(pair.Target.AfterBackfillIndexes) == 0 {
+		return nil
+	}
+	if m.DryRun {
+		m.log.Info("[Dry Run] Skipping post-backfill index synchronization")
+		return nil
+	}
+	if m.config != nil && m.config.IndexConcurrency > 0 {
+		targetDB.SetIndexConcurrency(m.config.IndexConcurrency)
+	}
+	m.log.Info("Syncing post-backfill indexes (buildTiming: afterBackfill)...")
+	indexCount := m.syncExplicitIndexConfigs(ctx, sourceDB, targetDB, pair, pair.Target.AfterBackfillIndexes)
+	m.log.Infof("Launched %d post-backfill async index creation task(s). Waiting for completion...", indexCount)
+	targetDB.WaitForIndexCreation()
+	m.logFailedIndexes(targetDB)
+	m.log.Info("Post-backfill index creation complete.")
 	return nil
 }
 
@@ -1546,9 +1629,14 @@ func (m *Migrator) getTargetCollectionName(sourceCollName string, pair config.Da
 			return coll.TargetCollection
 		}
 	}
+	if renamed, ok := pair.Target.RenameCollections[sourceCollName]; ok && renamed != "" {
+		return renamed
+	}
 
 	// If not found in explicit config, assume same name as source
-	m.log.Debugf("No explicit mapping for %s, using same collection name on target", sourceCollName)
+	if hasLogger(m.log) {
+		m.log.Debugf("No explicit mapping for %s, using same collection name on target", sourceCollName)
+	}
 	return sourceCollName
 }
 

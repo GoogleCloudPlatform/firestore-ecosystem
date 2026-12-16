@@ -1053,6 +1053,41 @@ func TestMigratorLiveReplicationDLQWiringAndCollections(t *testing.T) {
 	}
 }
 
+func TestGetTargetCollectionsToProcess_AppliesExcludesAndRenames(t *testing.T) {
+	log := newDiscardLogger()
+	cfg := newBaseTestConfig(1)
+	srcDB, _ := newMockDBPair(t,
+		func(_ context.Context, cmdName string, _ bson.Raw, _ int) bson.D {
+			if cmdName == "listCollections" {
+				return mockFirstBatchCursor("src.$cmd.listCollections", []bson.D{
+					{{Key: "name", Value: "customers"}},
+					{{Key: "name", Value: "orders"}},
+					{{Key: "name", Value: "tmp_exports"}},
+				})
+			}
+			return bson.D{{Key: "ok", Value: 1}}
+		},
+		nil,
+	)
+
+	m := NewMigrator(cfg, log)
+	target := config.TargetConfig{
+		ExcludeCollections: []string{"tmp_exports"},
+		RenameCollections:  map[string]string{"customers": "app_customers"},
+	}
+	colls, err := m.getTargetCollectionsToProcess(t.Context(), srcDB, target)
+	if err != nil {
+		t.Fatalf("getTargetCollectionsToProcess() error = %v", err)
+	}
+	want := []config.CollectionConfig{
+		{SourceCollection: "customers", TargetCollection: "app_customers"},
+		{SourceCollection: "orders", TargetCollection: "orders"},
+	}
+	if diff := cmp.Diff(want, colls); diff != "" {
+		t.Fatalf("getTargetCollectionsToProcess() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestStartChangeStreamReplicationFailsFastOnDLQWriterError(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if err := SaveInitialMigrationState("initialMigrationState-global.json", StatusCompleted, 0); err != nil {

@@ -1,13 +1,42 @@
 # FireSync Configuration Reference
 
-FireSync reads its settings from a JSON file. By default it looks for `mongodb_replication_config.json` in the current directory; use `-config=<path>` to point to a different file.
+FireSync supports both the **v1 configuration schema (`schemaVersion: 1`, YAML or JSON)** and **legacy unversioned JSON** (`mongodb_replication_config.json`). By default `-config` looks for `mongodb_replication_config.json` in the current directory; pass `-config=<path>` (for example `-config=firesync_config.yaml`) to point to a v1 YAML/JSON or legacy JSON file.
 
-- **Strict parsing:** unknown or misspelled keys stop FireSync at startup with `json: unknown field "<key>"`. Check the key names in this reference if you see that error.
+- **Schema version dispatch:** FireSync inspects `schemaVersion` first. Files with `schemaVersion: 1` decode strictly via the structured v1 schema (separating the immutable `schema` contract from mutable runtime tuning blocks; see `sample_config.yaml` and `schemas/firesync-config.v1.schema.json`). Unversioned JSON files continue to decode through the legacy flat schema for backwards compatibility.
+- **Credential files (`connectionStringFile`):** In `schemaVersion: 1`, `source` and `target` accept mutually exclusive `connectionStringFile` (recommended `0600` file path for secret rotation) or `connectionString` (local dev only).
+- **Strict parsing:** unknown or misspelled keys stop FireSync at startup (`KnownFields` for v1 YAML/JSON; `DisallowUnknownFields` for legacy JSON).
 - **Defaults:** omitted settings use the defaults listed below. For numeric settings, `0` or a negative value also falls back to the default.
-- **Transport security:** FireSync requires TLS 1.2+ (`tls=true`, `ssl=true`, or `mongodb+srv://` without `tls=false`) and rejects plaintext or certificate/hostname-skipping URIs by default. For unencrypted local development or test instances, set `"allowInsecureTransport": true` or pass `-allow-insecure-transport`.
-- **Command-line overrides:** `-full-document-mode` overrides `fullDocumentMode`; `-allow-insecure-transport` overrides `allowInsecureTransport`; `-telemetry-addr`, `-telemetry-allow-non-loopback`, and `-metrics-file` override the corresponding `telemetry.*` settings (see [Telemetry](#telemetry)). Run `./firesync -help` for all flags.
+- **Transport security:** FireSync requires TLS 1.2+ (`tls=true`, `ssl=true`, or `mongodb+srv://` without `tls=false`) and rejects plaintext or certificate/hostname-skipping URIs by default. For unencrypted local development or test instances, set `allowInsecureTransport: true` or pass `-allow-insecure-transport`.
+- **Command-line overrides:** `-log-level` and `-log-file` override `logging.level` and `logging.file`; `-full-document-mode` overrides `cdc.fullDocumentMode` / `fullDocumentMode`; `-allow-insecure-transport` overrides `allowInsecureTransport`; `-telemetry-addr`, `-telemetry-allow-non-loopback`, and `-metrics-file` override the corresponding `telemetry.*` settings (see [Telemetry](#telemetry)). Run `./firesync -help` for all flags.
 
-## Examples
+## Recommended v1 YAML Example (`schemaVersion: 1`)
+
+See [`sample_config.yaml`](../sample_config.yaml) for a full commented v1 template, or generate a workload-sized starter YAML with `./firesync assess start --recommend-config --config-out ./firesync_config.yaml`.
+
+```yaml
+$schema: ./schemas/firesync-config.v1.schema.json
+schemaVersion: 1
+schema:
+  stateDir: ./.firesync
+  databasePairs:
+    - source:
+        connectionStringFile: /run/secrets/source_mongo_uri
+        database: orders
+      target:
+        connectionStringFile: /run/secrets/target_firestore_uri
+        database: orders-db
+        onDuplicate: upsert
+      collections:
+        exclude:
+          - tmp_exports
+```
+
+In `schemaVersion: 1`:
+- `schema.stateDir` defaults to `./.firesync` and stores the process lock, checkpoints, initial migration state, and DLQ files for that run. GCS paths (`gs://...`) are rejected until GCS state persistence is implemented.
+- `indexes.include[].buildTiming` supports `beforeBackfill` (built before document copy), `afterBackfill` (built after document copy completes), and `manual` (skipped during migration).
+- Reserved v1 schema knobs that are not yet implemented at runtime (`target.onDuplicate` values `skip`/`dlq`, `backfill.runner: dataflow`, `verify.enabled: true`, `transforms.documentId.preserveOriginalField`/`oversized`/`reserved`, `unsupportedType.action: hash_sha256`, custom prefixes/max lengths, and `fail` transform actions) fail fast at startup rather than silently no-oping.
+
+## Legacy JSON Examples
 
 ### Migrate a whole database
 

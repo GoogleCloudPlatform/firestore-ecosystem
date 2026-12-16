@@ -735,3 +735,37 @@ func validateConvertNode(t *testing.T, path string, val interface{}) {
 		t.Errorf("%s: unexpected keys in $convert document: %v", path, doc)
 	}
 }
+
+func TestBuildPartitionPipelineWithExcludes(t *testing.T) {
+	pExcl := BuildPartitionPipelineWithExcludes(0, 1, "orders", nil, []string{"tmp_exports", "audit_archive"})
+	if len(pExcl) != 1 || pExcl[0][0].Key != "$match" {
+		t.Fatalf("unexpected pipeline for excludes: %+v", pExcl)
+	}
+	matchDoc, ok := pExcl[0][0].Value.(bson.D)
+	if !ok {
+		t.Fatalf("$match value is %T, want bson.D", pExcl[0][0].Value)
+	}
+	foundNin := false
+	for _, elem := range matchDoc {
+		if elem.Key == "ns.coll" {
+			if sub, ok := elem.Value.(bson.D); ok && len(sub) == 1 && sub[0].Key == "$nin" {
+				foundNin = true
+			}
+		}
+	}
+	if !foundNin {
+		t.Errorf("expected ns.coll $nin filter when collections empty and excludes provided, got: %+v", matchDoc)
+	}
+
+	// Explicit collections ($in) takes precedence over excludes.
+	pInc := BuildPartitionPipelineWithExcludes(0, 1, "orders", []config.CollectionConfig{{SourceCollection: "customers", TargetCollection: "customers"}}, []string{"tmp_exports"})
+	matchInc := pInc[0][0].Value.(bson.D)
+	for _, elem := range matchInc {
+		if elem.Key == "ns.coll" {
+			sub := elem.Value.(bson.D)
+			if len(sub) != 1 || sub[0].Key != "$in" {
+				t.Errorf("expected $in when explicit collections set, got: %+v", sub)
+			}
+		}
+	}
+}

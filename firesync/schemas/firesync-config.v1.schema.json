@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/schemas/firesync-config.v1.schema.json",
+  "title": "FireSync v1 Config",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "schema"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema pointer for IDE autocomplete and CI validation."
+    },
+    "schemaVersion": {
+      "const": 1,
+      "description": "Configuration format version (1)."
+    },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["databasePairs"],
+      "properties": {
+        "stateDir": {
+          "type": "string",
+          "default": "./.firesync",
+          "description": "Local directory or gs://bucket/prefix for snapshots, checkpoints, DLQ, and stage status."
+        },
+        "databasePairs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "target"],
+            "properties": {
+              "source": { "$ref": "#/$defs/sourceEndpoint" },
+              "target": { "$ref": "#/$defs/targetEndpoint" },
+              "collections": { "$ref": "#/$defs/collectionsConfig" },
+              "indexes": { "$ref": "#/$defs/indexesConfig" }
+            }
+          }
+        },
+        "transforms": { "$ref": "#/$defs/transformsConfig" }
+      }
+    },
+    "indexes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "concurrency": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "backfill": { "$ref": "#/$defs/backfillConfig" },
+    "cdc": { "$ref": "#/$defs/cdcConfig" },
+    "retry": { "$ref": "#/$defs/retryConfig" },
+    "targetPool": { "$ref": "#/$defs/targetPoolConfig" },
+    "logging": { "$ref": "#/$defs/loggingConfig" },
+    "verify": { "$ref": "#/$defs/verifyConfig" },
+    "telemetry": { "$ref": "#/$defs/telemetryConfig" },
+    "allowInsecureTransport": {
+      "type": "boolean",
+      "default": false,
+      "description": "Explicit opt-in for plaintext or weakened-TLS URIs (local/debug use only)."
+    }
+  },
+  "$defs": {
+    "sourceEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database"],
+      "oneOf": [
+        { "required": ["connectionStringFile"] },
+        { "required": ["connectionString"] }
+      ],
+      "properties": {
+        "connectionStringFile": { "type": "string", "minLength": 1 },
+        "connectionString": { "type": "string", "minLength": 1 },
+        "database": { "type": "string", "minLength": 1 }
+      }
+    },
+    "targetEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database"],
+      "oneOf": [
+        { "required": ["connectionStringFile"] },
+        { "required": ["connectionString"] }
+      ],
+      "properties": {
+        "connectionStringFile": { "type": "string", "minLength": 1 },
+        "connectionString": { "type": "string", "minLength": 1 },
+        "database": { "type": "string", "minLength": 1 },
+        "onDuplicate": {
+          "enum": ["upsert", "skip", "dlq"],
+          "default": "upsert"
+        }
+      }
+    },
+    "collectionsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "exclude": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "rename": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "indexesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "not": { "required": ["syncAll", "include"] },
+      "properties": {
+        "syncAll": { "type": "boolean" },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["collection", "name", "key", "buildTiming"],
+            "properties": {
+              "collection": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "key": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "oneOf": [
+                    { "enum": [1, -1] },
+                    { "type": "string", "minLength": 1 }
+                  ]
+                }
+              },
+              "unique": { "type": "boolean" },
+              "sparse": { "type": "boolean" },
+              "expireAfterSeconds": { "type": "integer", "minimum": 0 },
+              "buildTiming": { "enum": ["beforeBackfill", "afterBackfill", "manual"] }
+            }
+          }
+        }
+      }
+    },
+    "transformsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "documentId": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preserveOriginalField": { "type": "string", "default": "" },
+            "onPreserveFieldCollision": { "enum": ["dlq", "fail"], "default": "dlq" },
+            "unsupportedType": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": {
+                "action": { "enum": ["stringify", "hash_sha256", "dlq", "fail"] },
+                "prefix": { "type": "string" }
+              }
+            },
+            "oversized": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": {
+                "maxBytes": { "type": "integer", "minimum": 1, "default": 1500 },
+                "action": { "enum": ["hash_sha256", "dlq", "fail"] },
+                "prefix": { "type": "string" }
+              }
+            },
+            "reserved": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": {
+                "action": { "enum": ["prefix", "hash_sha256", "dlq", "fail"] },
+                "prefix": { "type": "string" }
+              }
+            }
+          }
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "emptyFieldName": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": {
+                "action": { "enum": ["drop", "dlq", "fail"] }
+              }
+            },
+            "longNestedFieldName": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": {
+                "maxLength": { "type": "integer", "minimum": 1, "default": 1000 },
+                "action": { "enum": ["stringify_parent", "dlq", "fail"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "backfillConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runner": { "enum": ["local"], "default": "local" },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workers": { "type": "integer", "minimum": 1 },
+            "readBatchSize": { "type": "integer", "minimum": 1, "default": 8192 },
+            "writeBatchSize": { "type": "integer", "minimum": 1, "default": 128 },
+            "maxReadPartitions": { "type": "integer", "minimum": 1, "default": 8 },
+            "idTypeForPartition": { "enum": ["auto", "mixed", "objectid", "numeric"], "default": "auto" },
+            "concurrentCollections": { "type": "integer", "minimum": 1, "default": 4 },
+            "channelBufferSize": { "type": "integer", "minimum": 1, "default": 10 },
+            "parallelReadsEnabled": { "type": "boolean" },
+            "maxBackfillSplits": { "type": "integer", "minimum": 0 },
+            "minDocsPerPartition": { "type": "integer", "minimum": 1, "default": 10000 },
+            "minDocsForParallelReads": { "type": "integer", "minimum": 1, "default": 50000 },
+            "sampleSize": { "type": "integer", "minimum": 1, "default": 1000 },
+            "workersPerPartition": { "type": "integer", "minimum": 1, "default": 3 },
+            "rampUp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "strategy": { "enum": ["static", "adaptive"], "default": "static" },
+                "startQps": { "type": "number", "minimum": 0 },
+                "maxQps": { "type": "number", "minimum": 0 },
+                "rampRatePerMin": { "type": "number", "minimum": 0, "default": 10000 },
+                "updateIntervalMs": { "type": "integer", "minimum": 0, "default": 1000 },
+                "useStaggeredWorkers": { "type": "boolean" },
+                "workerDelayMs": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "cdcConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "streamPartitions": { "type": "integer", "minimum": 1, "default": 1 },
+        "readBatchSize": { "type": "integer", "minimum": 1, "default": 8192 },
+        "writeBatchSize": { "type": "integer", "minimum": 1, "default": 128 },
+        "workers": { "type": "integer", "minimum": 1 },
+        "flushIntervalMs": { "type": "integer", "minimum": 1, "default": 500 },
+        "forceOrderedOperations": { "type": "boolean", "default": false },
+        "groupOpsByDistinctId": { "type": "boolean", "default": false },
+        "fullDocumentMode": {
+          "enum": ["updateLookup", "whenAvailable", "required", "default"],
+          "default": "updateLookup"
+        },
+        "incomingQueueSize": { "type": "integer", "minimum": 1, "default": 8192 },
+        "processingQueueSize": { "type": "integer", "minimum": 1, "default": 4096 },
+        "checkpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "saveThreshold": { "type": "integer", "minimum": 1, "default": 100 },
+            "intervalMinutes": { "type": "integer", "minimum": 1, "default": 5 }
+          }
+        }
+      }
+    },
+    "retryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxRetries": { "type": "integer", "minimum": 1, "default": 5 },
+        "baseDelayMs": { "type": "integer", "minimum": 1, "default": 100 },
+        "maxDelayMs": { "type": "integer", "minimum": 1, "default": 5000 },
+        "enableBatchSplitting": { "type": "boolean" },
+        "minBatchSize": { "type": "integer", "minimum": 1, "default": 10 }
+      }
+    },
+    "targetPoolConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minSize": { "type": "integer", "minimum": 1, "default": 128 },
+        "maxSize": { "type": "integer", "minimum": 1, "default": 256 },
+        "maxConnIdleSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "loggingConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": { "enum": ["debug", "info", "warn", "error"], "default": "info" },
+        "file": { "type": "string", "default": "" },
+        "statsIntervalMinutes": { "type": "integer", "minimum": 1, "default": 5 }
+      }
+    },
+    "verifyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "sampleSize": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "telemetryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "httpAddr": { "type": "string" },
+        "allowNonLoopback": { "type": "boolean" },
+        "metricsFile": { "type": "string" }
+      }
+    }
+  }
+}

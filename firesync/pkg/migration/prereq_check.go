@@ -17,9 +17,9 @@ package migration
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/firesyncrules"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/db"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
@@ -27,16 +27,6 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
-
-type mongoVersion struct {
-	major int
-	minor int
-	patch int
-}
-
-func (v mongoVersion) String() string {
-	return fmt.Sprintf("%d.%d.%d", v.major, v.minor, v.patch)
-}
 
 // CheckSourceChangeStreamPrerequisites inspects the source cluster and collections before
 // starting data migration or CDC.
@@ -48,10 +38,7 @@ func CheckSourceChangeStreamPrerequisites(
 	fullDocumentMode string,
 	log *logger.Logger,
 ) error {
-	mode := strings.ToLower(fullDocumentMode)
-	if mode == "" {
-		mode = "updatelookup"
-	}
+	mode := firesyncrules.NormalizeFullDocumentMode(fullDocumentMode)
 
 	// 1. Validate source MongoDB server version (fail-closed)
 	ver, err := checkSourceMongoVersion(ctx, sourceDB, mode, log)
@@ -84,7 +71,7 @@ func CheckSourceChangeStreamPrerequisites(
 	}
 
 	// 5. Report post-image expiration only when using post-image mode and all collections have it enabled
-	if (mode == "required" || mode == "whenavailable") && allEnabled {
+	if firesyncrules.RequiresMongo6ForFullDocumentMode(mode) && allEnabled {
 		reportPostImageExpiration(ctx, sourceDB, log)
 	}
 
@@ -93,7 +80,7 @@ func CheckSourceChangeStreamPrerequisites(
 
 // checkSourceMongoVersion queries buildInfo on the admin database and enforces
 // minimum MongoDB version requirements.
-func checkSourceMongoVersion(ctx context.Context, sourceDB *db.MongoDB, normalizedMode string, log *logger.Logger) (mongoVersion, error) {
+func checkSourceMongoVersion(ctx context.Context, sourceDB *db.MongoDB, normalizedMode string, log *logger.Logger) (firesyncrules.MongoVersion, error) {
 	// Blocker 1: Query server version via buildInfo and fail closed on error.
 	// Unlike `hello` (which was only backported in 4.0.21 / 4.2.10 / 4.4.2), `buildInfo`
 	// is supported across all MongoDB versions. Failing closed prevents silently
@@ -101,22 +88,22 @@ func checkSourceMongoVersion(ctx context.Context, sourceDB *db.MongoDB, normaliz
 	// misconfigured admin endpoints.
 	var buildInfo bson.M
 	if err := sourceDB.GetClient().Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&buildInfo); err != nil {
-		return mongoVersion{}, fmt.Errorf("failed to determine source MongoDB version via buildInfo: %w", err)
+		return firesyncrules.MongoVersion{}, fmt.Errorf("failed to determine source MongoDB version via buildInfo: %w", err)
 	}
 
 	ver, err := parseMongoVersion(buildInfo)
 	if err != nil {
-		return mongoVersion{}, fmt.Errorf("failed to parse source MongoDB version from buildInfo: %w", err)
+		return firesyncrules.MongoVersion{}, fmt.Errorf("failed to parse source MongoDB version from buildInfo: %w", err)
 	}
 
 	if err := validateMongoServerVersion(ver, normalizedMode, log); err != nil {
-		return mongoVersion{}, err
+		return firesyncrules.MongoVersion{}, err
 	}
 
 	return ver, nil
 }
 
-func parseMongoVersion(buildInfo bson.M) (mongoVersion, error) {
+func parseMongoVersion(buildInfo bson.M) (firesyncrules.MongoVersion, error) {
 	if rawArr, ok := buildInfo["versionArray"]; ok && rawArr != nil {
 		var ints []int
 		switch arr := rawArr.(type) {
@@ -140,15 +127,15 @@ func parseMongoVersion(buildInfo bson.M) (mongoVersion, error) {
 			ints = append(ints, arr...)
 		}
 		if len(ints) >= 3 {
-			return mongoVersion{major: ints[0], minor: ints[1], patch: ints[2]}, nil
+			return firesyncrules.MongoVersion{Major: ints[0], Minor: ints[1], Patch: ints[2]}, nil
 		}
 	}
 
 	if verStr, ok := buildInfo["version"].(string); ok && strings.TrimSpace(verStr) != "" {
-		return parseMongoVersionString(verStr)
+		return firesyncrules.ParseMongoVersionString(verStr)
 	}
 
-	return mongoVersion{}, fmt.Errorf("missing version and versionArray fields")
+	return firesyncrules.MongoVersion{}, fmt.Errorf("missing version and versionArray fields")
 }
 
 func toInt(v interface{}) (int, bool) {
@@ -166,35 +153,7 @@ func toInt(v interface{}) (int, bool) {
 	}
 }
 
-func parseMongoVersionString(s string) (mongoVersion, error) {
-	trimmed := strings.TrimSpace(s)
-	// Strip build/prerelease metadata suffixes like "-rc0" or "+ent"
-	if idx := strings.IndexAny(trimmed, "-+"); idx != -1 {
-		trimmed = trimmed[:idx]
-	}
-	parts := strings.Split(trimmed, ".")
-	if len(parts) < 2 {
-		return mongoVersion{}, fmt.Errorf("invalid version string %q", s)
-	}
-	major, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return mongoVersion{}, fmt.Errorf("invalid major version in %q: %w", s, err)
-	}
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return mongoVersion{}, fmt.Errorf("invalid minor version in %q: %w", s, err)
-	}
-	patch := 0
-	if len(parts) >= 3 {
-		patch, err = strconv.Atoi(parts[2])
-		if err != nil {
-			return mongoVersion{}, fmt.Errorf("invalid patch version in %q: %w", s, err)
-		}
-	}
-	return mongoVersion{major: major, minor: minor, patch: patch}, nil
-}
-
-func validateMongoServerVersion(ver mongoVersion, normalizedMode string, log *logger.Logger) error {
+func validateMongoServerVersion(ver firesyncrules.MongoVersion, normalizedMode string, log *logger.Logger) error {
 	// Blocker 2: Minimum MongoDB 4.0 and change-stream resume-fix patch floors.
 	// - MongoDB 4.0+ is required because FireSync uses database.Watch() (database-level
 	//   change streams, not available in 3.6), SetStartAtOperationTime() (for
@@ -204,21 +163,7 @@ func validateMongoServerVersion(ver mongoVersion, normalizedMode string, log *lo
 	//   fixes (SERVER-48523: unconditionally check the first oplog entry when resuming)
 	//   and to ensure postBatchResumeToken (4.0.7+) is always available. Odd development
 	//   branches (4.1.x, 4.3.x) are rejected as unsupported.
-	supported := false
-	switch {
-	case ver.major >= 5:
-		supported = true
-	case ver.major == 4:
-		switch ver.minor {
-		case 0:
-			supported = ver.patch >= 21
-		case 2:
-			supported = ver.patch >= 10
-		case 4:
-			supported = ver.patch >= 2
-		}
-	}
-	if !supported {
+	if !firesyncrules.IsSupportedCDCVersion(ver) {
 		return fmt.Errorf(
 			"source MongoDB version %s is unsupported: minimum required is 4.0.21+ (4.0.x), 4.2.10+ (4.2.x), 4.4.2+ (4.4.x), or 5.0+",
 			ver,
@@ -229,7 +174,7 @@ func validateMongoServerVersion(ver mongoVersion, normalizedMode string, log *lo
 	// Collection-level changeStreamPreAndPostImages (and getClusterParameter changeStreamOptions)
 	// was introduced in MongoDB 6.0. On < 6.0 servers, "required" fails on missing collection
 	// options and "whenAvailable" silently emits null fullDocument values on updates.
-	if (normalizedMode == "whenavailable" || normalizedMode == "required") && ver.major < 6 {
+	if firesyncrules.RequiresMongo6ForFullDocumentMode(normalizedMode) && ver.Major < 6 {
 		return fmt.Errorf(
 			"fullDocumentMode %q requires source MongoDB 6.0+ for changeStreamPreAndPostImages (got %s)",
 			normalizedMode, ver,
@@ -239,7 +184,7 @@ func validateMongoServerVersion(ver mongoVersion, normalizedMode string, log *lo
 	// mongo-driver v1.17.x officially covers MongoDB up to 8.0 and will not automatically
 	// block 9.0+ unless the server raises minWireVersion above 25. Warn rather than block
 	// so users are informed without breaking compatible workloads.
-	if ver.major >= 9 && log != nil {
+	if firesyncrules.IsAboveVerifiedMongoVersion(ver) && log != nil {
 		log.Warnf("Source MongoDB version %s is newer than the driver's officially supported range (4.0-8.0); proceed with caution", ver)
 	}
 

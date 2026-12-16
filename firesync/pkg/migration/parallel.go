@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type EventDistributor struct {
 	sourceDB                  *db.MongoDB
 	targetDB                  *db.MongoDB
 	collectionConfigs         map[string]map[string]config.CollectionConfig
+	renameCollections         map[string]map[string]string
 	changeStreams             []*mongo.ChangeStream
 	ctx                       context.Context
 	log                       *logger.Logger
@@ -139,6 +141,19 @@ func NewEventDistributor(ctx context.Context, sourceDB, targetDB *db.MongoDB,
 		incrementalStatsManager:   incrementalStatsManager,
 		partitionTracker:          tracker,
 	}
+}
+
+// SetRenameCollections registers fallback source->target collection renames for
+// a source database so collections created dynamically during live CDC inherit
+// configured schemaVersion 1 collections.rename mappings.
+func (d *EventDistributor) SetRenameCollections(sourceDB string, renames map[string]string) {
+	if sourceDB == "" || len(renames) == 0 {
+		return
+	}
+	if d.renameCollections == nil {
+		d.renameCollections = make(map[string]map[string]string)
+	}
+	d.renameCollections[sourceDB] = maps.Clone(renames)
 }
 
 // hashDocumentID creates a hash of the document ID
@@ -259,6 +274,7 @@ func (d *EventDistributor) Start() (retErr error) {
 	// Initialize workers with retry manager and stats manager
 	for i := 0; i < d.incrementalWorkerCount; i++ {
 		d.workers[i] = NewWorker(i, cancelCtx, d.log, d.targetDB, d.collectionConfigs, d.incrementalWriteBatchSize, d.forceOrderedOperations, d.dlq, d.retryManager, d.incrementalStatsManager, d.cfg.GroupOpsByDistinctId, d.flushInterval, d.cfg.IncrementalIncomingQueueSize, d.cfg.IncrementalProcessingQueueSize, transformer)
+		d.workers[i].renameCollections = d.renameCollections
 		d.workers[i].shutdownDrainTimeout = d.shutdownDrainTimeout
 		d.workers[i].writeTimeout = d.writeTimeout
 		d.workers[i].SetPartitionTracker(tracker)
@@ -548,6 +564,7 @@ type Worker struct {
 	log                     *workerLogger
 	targetDB                *db.MongoDB
 	collectionConfigs       map[string]map[string]config.CollectionConfig
+	renameCollections       map[string]map[string]string
 	incrementalStatsManager *IncrementalStatsManager
 
 	// Queue of raw change events waiting to be partitioned and batched concurrently
@@ -1499,6 +1516,11 @@ func (w *Worker) getTargetCollectionName(dbName, collName string) string {
 	if w.collectionConfigs[dbName] != nil {
 		if collConfig, exists := w.collectionConfigs[dbName][collName]; exists {
 			return collConfig.TargetCollection
+		}
+	}
+	if w.renameCollections[dbName] != nil {
+		if renamed, exists := w.renameCollections[dbName][collName]; exists && renamed != "" {
+			return renamed
 		}
 	}
 
