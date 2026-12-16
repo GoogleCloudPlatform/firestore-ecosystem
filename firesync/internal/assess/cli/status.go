@@ -144,17 +144,26 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 	}
 
 	var existingCfg *config.Config
+	var existingCfgV1 *config.ConfigV1
 	var cfgSourceURI string
 	var cfgAllowInsecure bool
 	if opts.ConfigPath != "" {
-		loaded, cerr := config.LoadConfig(opts.ConfigPath)
+		loaded, cerr := loadAssessConfig(opts.ConfigPath, config.LoadOptions{})
 		if cerr != nil {
-			return fail(usageErrorf("load --config %q: %w", opts.ConfigPath, cerr), "Verify --config points to a valid FireSync JSON config file.", nil)
+			return fail(usageErrorf("load --config %q: %w", opts.ConfigPath, cerr), "Verify --config points to a valid FireSync config file (schemaVersion 1 YAML/JSON or legacy JSON).", nil)
 		}
-		existingCfg = loaded
-		cfgAllowInsecure = loaded.AllowInsecureTransport
-		if len(loaded.DatabasePairs) > 0 {
-			cfgSourceURI = strings.TrimSpace(loaded.DatabasePairs[0].Source.ConnectionString)
+		if loaded.v1 != nil {
+			existingCfgV1 = loaded.v1
+			cfgAllowInsecure = loaded.v1.AllowInsecureTransport
+			if len(loaded.v1.Schema.DatabasePairs) > 0 && loaded.v1.Schema.DatabasePairs[0].Source.ConnectionString != "" {
+				cfgSourceURI = strings.TrimSpace(loaded.v1.Schema.DatabasePairs[0].Source.ConnectionString)
+			}
+		} else if loaded.legacy != nil {
+			existingCfg = loaded.legacy
+			cfgAllowInsecure = loaded.legacy.AllowInsecureTransport
+			if len(loaded.legacy.DatabasePairs) > 0 {
+				cfgSourceURI = strings.TrimSpace(loaded.legacy.DatabasePairs[0].Source.ConnectionString)
+			}
 		}
 	}
 
@@ -162,6 +171,7 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 		CLIOpts:                opts.Recommend,
 		ConfigPath:             opts.ConfigPath,
 		ExistingConfig:         existingCfg,
+		ExistingConfigV1:       existingCfgV1,
 		SourceURIHint:          cfgSourceURI,
 		AllowInsecureTransport: cfgAllowInsecure,
 		RT:                     rt,
@@ -198,7 +208,8 @@ func RunStatus(opts StatusOptions, rt RuntimeOptions) error {
 	}
 
 	if opts.Recommend.Enabled() {
-		needsEval := !report.ConfigRecommended || report.ConfigRecommendation == nil || opts.Recommend.HasOverrides() || opts.ConfigPath != ""
+		needsV1 := opts.Recommend.ConfigOutPath != "" && report.ConfigRecommendation != nil && report.ConfigRecommendation.ConfigV1 == nil
+		needsEval := !report.ConfigRecommended || report.ConfigRecommendation == nil || needsV1 || opts.Recommend.HasOverrides() || opts.ConfigPath != ""
 		if needsEval && capture == nil {
 			if err := hydrateReportRecommendation(report, recExec); err != nil {
 				return fail(err, "Pass --input <workload_capture.json> --recommend-config to compute recommendations offline.", nil)
@@ -265,6 +276,7 @@ func loadStatusFromInput(
 		CapturePath:            clean,
 		ConfigPath:             recExec.ConfigPath,
 		ExistingConfig:         recExec.ExistingConfig,
+		ExistingConfigV1:       recExec.ExistingConfigV1,
 		SourceCapacity:         recExec.SourceCapacity,
 		SourceURIHint:          recExec.SourceURIHint,
 		AllowInsecureTransport: recExec.AllowInsecureTransport,
@@ -282,7 +294,8 @@ func hydrateReportRecommendation(report *compat.AssessReport, recExec recommendE
 	if report == nil {
 		return fmt.Errorf("assessment report is nil")
 	}
-	canReuseSaved := report.ConfigRecommended && report.ConfigRecommendation != nil && recExec.CLIOpts.ApplyConfig && !recExec.CLIOpts.HasOverrides()
+	canReuseSaved := report.ConfigRecommended && report.ConfigRecommendation != nil && recExec.CLIOpts.ApplyConfig && !recExec.CLIOpts.HasOverrides() &&
+		(recExec.ExistingConfigV1 == nil || report.ConfigRecommendation.ConfigV1 != nil)
 	if report.CapturePath == "" {
 		if canReuseSaved {
 			return nil

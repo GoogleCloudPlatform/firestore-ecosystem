@@ -63,32 +63,42 @@ func ExtractEventTimeFromRaw(raw bson.Raw) time.Time {
 //
 // Two trailing characters (256 slots in hex ObjectIDs, 1024 slots in Crockford Base32 ULIDs) provide more than
 // enough entropy to guarantee a perfectly balanced partition workload distribution!
+// BuildPartitionPipeline constructs a MongoDB aggregation pipeline filtering by database/collections
+// and deterministic FNV-1a partition modulus.
 func BuildPartitionPipeline(streamIndex, totalStreams int, sourceDB string, collections []config.CollectionConfig) mongo.Pipeline {
+	return BuildPartitionPipelineWithExcludes(streamIndex, totalStreams, sourceDB, collections, nil)
+}
+
+// BuildPartitionPipelineWithExcludes behaves like BuildPartitionPipeline and additionally
+// adds a server-side ns.coll $nin filter for excludeCollections when collections is empty.
+func BuildPartitionPipelineWithExcludes(streamIndex, totalStreams int, sourceDB string, collections []config.CollectionConfig, excludeCollections []string) mongo.Pipeline {
 	var pipeline mongo.Pipeline
 
 	// 1. Namespace filtering stage (Database & Collections)
+	var matchFilter bson.D
 	if sourceDB != "" {
-		matchFilter := bson.D{{Key: "ns.db", Value: sourceDB}}
-		if len(collections) > 0 {
-			var collNames bson.A
-			for _, coll := range collections {
-				collNames = append(collNames, coll.SourceCollection)
-			}
-			matchFilter = append(matchFilter, bson.E{
-				Key:   "ns.coll",
-				Value: bson.D{{Key: "$in", Value: collNames}},
-			})
-		}
-		pipeline = append(pipeline, bson.D{{Key: "$match", Value: matchFilter}})
-	} else if len(collections) > 0 {
+		matchFilter = append(matchFilter, bson.E{Key: "ns.db", Value: sourceDB})
+	}
+	if len(collections) > 0 {
 		var collNames bson.A
 		for _, coll := range collections {
 			collNames = append(collNames, coll.SourceCollection)
 		}
-		matchFilter := bson.D{{
+		matchFilter = append(matchFilter, bson.E{
 			Key:   "ns.coll",
 			Value: bson.D{{Key: "$in", Value: collNames}},
-		}}
+		})
+	} else if len(excludeCollections) > 0 {
+		var exclNames bson.A
+		for _, coll := range excludeCollections {
+			exclNames = append(exclNames, coll)
+		}
+		matchFilter = append(matchFilter, bson.E{
+			Key:   "ns.coll",
+			Value: bson.D{{Key: "$nin", Value: exclNames}},
+		})
+	}
+	if len(matchFilter) > 0 {
 		pipeline = append(pipeline, bson.D{{Key: "$match", Value: matchFilter}})
 	}
 

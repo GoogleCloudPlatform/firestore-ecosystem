@@ -324,10 +324,10 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	if opts.Recommend.ApplyConfig {
 		// Pre-validate the on-disk --config without transient CLI --allow-insecure-transport
 		// mutation so plaintext configs fail fast before running a live capture.
-		if _, cerr := config.LoadConfig(opts.ConfigPath); cerr != nil {
+		if _, cerr := loadAssessConfig(opts.ConfigPath, config.LoadOptions{}); cerr != nil {
 			return fail(
 				usageErrorf("validate --config %q for --apply-config (without CLI --allow-insecure-transport): %w", opts.ConfigPath, cerr),
-				"Enable TLS 1.2+ in --config or explicitly set \"allowInsecureTransport\": true in the config file before using --apply-config.",
+				"Enable TLS 1.2+ in --config or explicitly set allowInsecureTransport: true in the config file before using --apply-config.",
 			)
 		}
 	}
@@ -415,6 +415,7 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		CapturePath:            opts.OutputPath,
 		ConfigPath:             opts.ConfigPath,
 		ExistingConfig:         targetMeta.loadedConfig,
+		ExistingConfigV1:       targetMeta.loadedConfigV1,
 		SourceCapacity:         liveSourceCap,
 		SourceURIHint:          targetMeta.uri,
 		AllowInsecureTransport: targetMeta.allowInsecureTransport,
@@ -475,6 +476,7 @@ type buildReportOptions struct {
 	CapturePath            string
 	ConfigPath             string
 	ExistingConfig         *config.Config
+	ExistingConfigV1       *config.ConfigV1
 	SourceCapacity         *recommend.SourceClusterCapacity
 	SourceURIHint          string
 	AllowInsecureTransport bool
@@ -548,6 +550,7 @@ func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions)
 			CLIOpts:                opts.Recommend,
 			ConfigPath:             opts.ConfigPath,
 			ExistingConfig:         opts.ExistingConfig,
+			ExistingConfigV1:       opts.ExistingConfigV1,
 			SourceURIHint:          opts.SourceURIHint,
 			AllowInsecureTransport: opts.AllowInsecureTransport,
 			RT:                     opts.RT,
@@ -622,8 +625,8 @@ func buildNextActions(report *compat.AssessReport) []compat.NextAction {
 			})
 		default:
 			actions = append(actions, compat.NextAction{
-				Command:     fmt.Sprintf("firesync assess status --input %s --config-out ./mongodb_replication_config.json", capPath),
-				Description: "Write the recommended starter FireSync configuration file (0600 permissions).",
+				Command:     fmt.Sprintf("firesync assess status --input %s --config-out ./%s", capPath, config.DefaultConfigV1Path),
+				Description: "Write the recommended starter FireSync YAML configuration file (0600 permissions).",
 			})
 		}
 	}

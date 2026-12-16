@@ -17,9 +17,11 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"runtime"
+	"path/filepath"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
@@ -95,13 +97,20 @@ type Config struct {
 
 	// Explicit opt-in required to allow plaintext or weakened-TLS database URIs
 	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
+
+	// Runtime metadata populated exclusively when loaded from a schemaVersion 1 YAML/JSON config.
+	// Tagged json:"-" so legacy unversioned JSON decoding (DisallowUnknownFields) remains invariant.
+	SchemaVersion int             `json:"-"`
+	StateDir      string          `json:"-"`
+	Logging       LoggingConfigV1 `json:"-"`
+	Verify        VerifyConfigV1  `json:"-"`
 }
 
 // TelemetryConfig represents optional HTTP and JSON file telemetry settings.
 type TelemetryConfig struct {
-	HTTPAddr         string `json:"httpAddr"`
-	AllowNonLoopback bool   `json:"allowNonLoopback"`
-	MetricsFile      string `json:"metricsFile"`
+	HTTPAddr         string `yaml:"httpAddr,omitempty" json:"httpAddr"`
+	AllowNonLoopback bool   `yaml:"allowNonLoopback,omitempty" json:"allowNonLoopback"`
+	MetricsFile      string `yaml:"metricsFile,omitempty" json:"metricsFile"`
 }
 
 // Validate checks the telemetry listen address and metrics file path.
@@ -122,6 +131,7 @@ type BackfillRampUpConfig struct {
 	Enabled             bool    `json:"enabled"`
 	Strategy            string  `json:"strategy"` // "static" or "adaptive"
 	StartQps            float64 `json:"startQps"`
+	MaxQps              float64 `json:"-"` // Populated from schemaVersion 1 backfill.local.rampUp.maxQps (0 = uncapped)
 	RampRatePerMin      float64 `json:"rampRatePerMin"`
 	UpdateIntervalMs    int     `json:"updateIntervalMs"`
 	UseStaggeredWorkers bool    `json:"useStaggeredWorkers"`
@@ -153,13 +163,17 @@ type SourceConfig struct {
 
 // TargetConfig represents the target MongoDB configuration
 type TargetConfig struct {
-	ConnectionString string             `json:"connectionString"`
-	Database         string             `json:"database"`
-	Collections      []CollectionConfig `json:"collections,omitempty"`
-	SyncAllIndexes   bool               `json:"syncAllIndexes,omitempty"` // Sync all indexes (excluding _id_) from source
-	IndexOnly        bool               `json:"indexOnly,omitempty"`      // Only sync indexes, skip data migration
-	UpsertMode       bool               `json:"upsertMode,omitempty"`     // Use upsert by default for all collections in this database target
-	Indexes          []IndexSyncConfig  `json:"indexes,omitempty"`
+	ConnectionString     string             `json:"connectionString"`
+	Database             string             `json:"database"`
+	Collections          []CollectionConfig `json:"collections,omitempty"`
+	SyncAllIndexes       bool               `json:"syncAllIndexes,omitempty"` // Sync all indexes (excluding _id_) from source
+	IndexOnly            bool               `json:"indexOnly,omitempty"`      // Only sync indexes, skip data migration
+	UpsertMode           bool               `json:"upsertMode,omitempty"`     // Use upsert by default for all collections in this database target
+	Indexes              []IndexSyncConfig  `json:"indexes,omitempty"`
+	AfterBackfillIndexes []IndexSyncConfig  `json:"-"` // Populated from schemaVersion 1 indexes.include[] with buildTiming: afterBackfill
+	OnDuplicate          string             `json:"-"` // Populated from schemaVersion 1 target.onDuplicate ("upsert")
+	ExcludeCollections   []string           `json:"-"` // Populated from schemaVersion 1 collections.exclude
+	RenameCollections    map[string]string  `json:"-"` // Populated from schemaVersion 1 collections.rename
 }
 
 // CollectionConfig represents a collection mapping
@@ -185,7 +199,8 @@ func LoadConfig(configPath string) (*Config, error) {
 	return LoadConfigWithOptions(configPath, LoadOptions{})
 }
 
-// LoadConfigWithOptions loads the configuration from a file, applies opts, and validates it.
+// LoadConfigWithOptions loads the configuration from a file (supporting both
+// schemaVersion 1 YAML/JSON and legacy unversioned JSON), applies opts, and validates it.
 func LoadConfigWithOptions(configPath string, opts LoadOptions) (*Config, error) {
 	// Set default config path if not provided
 	if configPath == "" {
@@ -198,12 +213,38 @@ func LoadConfigWithOptions(configPath string, opts LoadOptions) (*Config, error)
 		return nil, fmt.Errorf("error reading config file: %w", err)
 	}
 
-	// Parse the config strictly (fail on unrecognized fields)
+	ver, isJSON, trimmed, err := peekSchemaVersion(data)
+	if err != nil {
+		return nil, err
+	}
+
+	if ver != nil {
+		if *ver != SchemaVersionV1 {
+			return nil, fmt.Errorf("unsupported schemaVersion %d (this binary supports legacy unversioned JSON or schemaVersion %d)", *ver, SchemaVersionV1)
+		}
+		v1Cfg, err := parseConfigV1AfterPeek(trimmed, isJSON, opts)
+		if err != nil {
+			return nil, err
+		}
+		return translateV1ToRuntimeConfig(v1Cfg, filepath.Dir(configPath))
+	}
+
+	if !isJSON {
+		return nil, fmt.Errorf("config file %q is missing required schemaVersion (set schemaVersion: %d for YAML configs, or provide a legacy unversioned JSON config)", configPath, SchemaVersionV1)
+	}
+
+	// Legacy unversioned JSON config: parse strictly (fail on unrecognized fields)
 	var config Config
-	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
 		return nil, fmt.Errorf("error parsing config file (unrecognized configuration fields present): %w", err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("error parsing config file: %w", err)
+	} else if err == nil {
+		return nil, fmt.Errorf("error parsing config file: unexpected trailing JSON value")
 	}
 
 	if opts.AllowInsecureTransport != nil {
@@ -215,154 +256,7 @@ func LoadConfigWithOptions(configPath string, opts LoadOptions) (*Config, error)
 		return nil, err
 	}
 
-	// Set default save threshold if not provided
-	if config.SaveThreshold <= 0 {
-		config.SaveThreshold = 100
-	}
-
-	// Set default checkpoint interval in minutes if not provided
-	if config.CheckpointIntervalMinutes <= 0 {
-		config.CheckpointIntervalMinutes = 5 // Default to 5 minutes
-	}
-
-	// Set default values for incremental replication parameters
-	if config.IncrementalReadBatchSize <= 0 {
-		config.IncrementalReadBatchSize = 8192 // Default to 8192 change events
-	}
-
-	if config.IncrementalStreamPartitions <= 0 {
-		config.IncrementalStreamPartitions = 1
-	}
-
-	if config.IncrementalWriteBatchSize <= 0 {
-		config.IncrementalWriteBatchSize = 128 // Default to 128 operations per group
-	}
-
-	if config.IncrementalWorkerCount <= 0 {
-		config.IncrementalWorkerCount = runtime.NumCPU() // Default to number of CPU cores
-	}
-
-	if config.IncrementalIncomingQueueSize <= 0 {
-		config.IncrementalIncomingQueueSize = 8192 // Default to 8192 change events
-	}
-
-	if config.IncrementalProcessingQueueSize <= 0 {
-		config.IncrementalProcessingQueueSize = 4096 // Default to 4096 groups
-	}
-
-	if config.StatsIntervalMinutes <= 0 {
-		config.StatsIntervalMinutes = 5 // Default to 5 minutes
-	}
-
-	// Set default flush interval if not provided
-	if config.FlushIntervalMs <= 0 {
-		config.FlushIntervalMs = 500 // Default to 500 milliseconds
-	}
-
-	// Set default min and max pool size if not provided
-	if config.TargetMinPoolSize <= 0 {
-		config.TargetMinPoolSize = 128
-	}
-	if config.TargetMaxPoolSize <= 0 {
-		config.TargetMaxPoolSize = 256
-	}
-	// Ensure max pool size is >= min pool size
-	if config.TargetMaxPoolSize < config.TargetMinPoolSize {
-		config.TargetMaxPoolSize = config.TargetMinPoolSize
-	}
-
-	// Set default values for initial migration parameters
-	if config.InitialReadBatchSize <= 0 {
-		config.InitialReadBatchSize = 8192 // Default to 8192 documents
-	}
-
-	if config.InitialWriteBatchSize <= 0 {
-		config.InitialWriteBatchSize = 128 // Default to 128 documents
-	}
-
-	if config.InitialChannelBufferSize <= 0 {
-		config.InitialChannelBufferSize = 10 // Default to buffer for 10 batches
-	}
-
-	if config.InitialMigrationWorkers <= 0 {
-		config.InitialMigrationWorkers = 5 // Default to 5 worker goroutines
-	}
-
-	if config.ConcurrentCollections <= 0 {
-		config.ConcurrentCollections = 4 // Default to 4 concurrent collections
-	}
-
-	// Already set default values for incremental replication parameters above
-
-	// Set default values for parallel reads
-	if config.MaxReadPartitions <= 0 {
-		config.MaxReadPartitions = 8 // Default to 8 concurrent reader cursors
-	}
-
-	if config.MaxBackfillSplits <= 0 {
-		config.MaxBackfillSplits = config.MaxReadPartitions * 16 // Default to 16 work-stealing splits per reader
-	}
-
-	if config.MinDocsPerPartition <= 0 {
-		config.MinDocsPerPartition = 10000 // Default to 10,000 docs per partition
-	}
-
-	if config.MinDocsForParallelReads <= 0 {
-		config.MinDocsForParallelReads = 50000 // Default to 50,000 docs for parallel reads
-	}
-
-	if config.SampleSize <= 0 {
-		config.SampleSize = 1000 // Default to 1,000 samples
-	}
-
-	if config.WorkersPerPartition <= 0 {
-		config.WorkersPerPartition = 3 // Default to 3 workers per partition
-	}
-
-	if config.IDTypeForPartition == "" {
-		config.IDTypeForPartition = "auto"
-	}
-
-	// Set default values for retry configuration
-	if config.RetryConfig.MaxRetries <= 0 {
-		config.RetryConfig.MaxRetries = 5 // Default to 5 retries
-	}
-
-	if config.RetryConfig.BaseDelayMs <= 0 {
-		config.RetryConfig.BaseDelayMs = 100 // Default to 100ms base delay
-	}
-
-	if config.RetryConfig.MaxDelayMs <= 0 {
-		config.RetryConfig.MaxDelayMs = 5000 // Default to 5s max delay
-	}
-
-	if config.RetryConfig.MinBatchSize <= 0 {
-		config.RetryConfig.MinBatchSize = 10 // Default to 10 docs per batch
-	}
-
-	// Set default value for ConvertInvalidIds
-	// Default to true to automatically convert invalid _id types
-	if !config.RetryConfig.ConvertInvalidIds {
-		config.RetryConfig.ConvertInvalidIds = true
-	}
-
-	// Initialize default values for BackfillRampUpConfig
-	// targetQps == 0 or omitted signifies uncapped linear growth (no ceiling).
-	if config.BackfillRampUp.RampRatePerMin <= 0 {
-		config.BackfillRampUp.RampRatePerMin = 10000.0 // Balanced profile: 10K QPS increase per minute
-	}
-	if config.BackfillRampUp.UpdateIntervalMs <= 0 {
-		config.BackfillRampUp.UpdateIntervalMs = 1000 // Default to 1 second
-	}
-	if config.BackfillRampUp.Strategy == "" {
-		config.BackfillRampUp.Strategy = "static"
-	}
-
-	// Set default value for FullDocumentMode (defaults to "updateLookup" for backwards compatibility)
-	if config.FullDocumentMode == "" {
-		config.FullDocumentMode = FullDocumentModeUpdateLookup
-	}
-
+	applyRuntimeDefaults(&config, true)
 	return &config, nil
 }
 

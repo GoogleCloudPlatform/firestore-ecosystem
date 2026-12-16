@@ -23,6 +23,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/firesyncrules"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 )
 
 const (
@@ -35,18 +36,25 @@ const (
 
 var dunderCollRe = regexp.MustCompile(`^__.*__$`)
 
+type dbIndexSpec struct {
+	collection string
+	capture    schema.IndexCapture
+}
+
 type dbPlan struct {
 	name                   string
 	migratableCollections  []collPlan
 	excludedCollections    []excludedColl
 	hasExcludedOrRenamed   bool
 	supportedIndexByColl   map[string][]string
+	supportedIndexes       []dbIndexSpec
 	unsupportedIndexNotes  []string
 	hasUniqueIndexes       bool
 	totalSecondaryIndexes  int
 	totalDocs              int64
 	totalLogicalBytes      int64
 	allPrePostImagesActive bool
+	idTypesSeen            map[string]int
 }
 
 type collPlan struct {
@@ -161,6 +169,7 @@ func extractWorkload(cap *schema.WorkloadCapture, opts Options) extractedWorkloa
 			name:                   name,
 			supportedIndexByColl:   make(map[string][]string),
 			allPrePostImagesActive: true,
+			idTypesSeen:            make(map[string]int),
 		}
 		dbByName[name] = p
 		dbOrder = append(dbOrder, name)
@@ -269,12 +278,19 @@ func extractWorkload(cap *schema.WorkloadCapture, opts Options) extractedWorkloa
 		if c.InvalidCompositeIDHits > 0 {
 			sum.HasUnsupportedIDTypes = true
 		}
+		if c.MaxIDBytes > int64(config.DefaultOversizedIDMaxBytes) {
+			sum.HasOversizedIDs = true
+		}
+		if c.IDDunderHits > 0 {
+			sum.HasReservedIDs = true
+		}
 		distinctIDTypes := 0
 		for idt, cnt := range c.IDTypeCounts {
 			if cnt <= 0 {
 				continue
 			}
 			distinctIDTypes++
+			dp.idTypesSeen[idt] += cnt
 			if !strings.EqualFold(idt, "ObjectID") {
 				sum.HasNonObjectIDKeys = true
 			}
@@ -300,6 +316,7 @@ func extractWorkload(cap *schema.WorkloadCapture, opts Options) extractedWorkloa
 			if ok, reason := indexSupported(idx); ok {
 				sum.SupportedSecondaryIndexes++
 				dp.supportedIndexByColl[c.Collection] = append(dp.supportedIndexByColl[c.Collection], idx.Name)
+				dp.supportedIndexes = append(dp.supportedIndexes, dbIndexSpec{collection: c.Collection, capture: idx})
 			} else {
 				sum.UnsupportedSecondaryIndexes++
 				dp.unsupportedIndexNotes = append(dp.unsupportedIndexNotes, fmt.Sprintf("%s.%s (%s)", ns, idx.Name, reason))
@@ -331,6 +348,12 @@ func extractWorkload(cap *schema.WorkloadCapture, opts Options) extractedWorkloa
 		for coll := range dp.supportedIndexByColl {
 			sort.Strings(dp.supportedIndexByColl[coll])
 		}
+		sort.Slice(dp.supportedIndexes, func(i, j int) bool {
+			if dp.supportedIndexes[i].collection != dp.supportedIndexes[j].collection {
+				return dp.supportedIndexes[i].collection < dp.supportedIndexes[j].collection
+			}
+			return dp.supportedIndexes[i].capture.Name < dp.supportedIndexes[j].capture.Name
+		})
 		sort.Strings(dp.unsupportedIndexNotes)
 		ew.dbPlans = append(ew.dbPlans, *dp)
 	}

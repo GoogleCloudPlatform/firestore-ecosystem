@@ -51,6 +51,9 @@ func NewWriteThrottler(cfg config.BackfillRampUpConfig, burst int) *WriteThrottl
 	if startQps < 0 {
 		startQps = 0
 	}
+	if cfg.MaxQps > 0 && startQps > cfg.MaxQps {
+		startQps = cfg.MaxQps
+	}
 
 	// Ensure burst is at least 1
 	if burst < 1 {
@@ -64,7 +67,7 @@ func NewWriteThrottler(cfg config.BackfillRampUpConfig, burst int) *WriteThrottl
 		currentQps: startQps,
 	}
 
-	if startQps >= 100000.0 {
+	if cfg.MaxQps <= 0 && startQps >= 100000.0 {
 		wt.disabled.Store(true)
 	}
 
@@ -164,7 +167,11 @@ func (wt *WriteThrottler) StartRampUp(ctx context.Context) {
 					wt.currentQps = wt.config.StartQps + rampRatePerSec*elapsedSecs
 				}
 
-				if wt.currentQps >= 100000.0 {
+				if wt.config.MaxQps > 0 {
+					if wt.currentQps > wt.config.MaxQps {
+						wt.currentQps = wt.config.MaxQps
+					}
+				} else if wt.currentQps >= 100000.0 {
 					wt.disabled.Store(true)
 					wt.mu.Unlock()
 					return

@@ -313,7 +313,7 @@ func renderConfigRecommendationHuman(w io.Writer, rec *recommend.Result, cfgPath
 		}
 	}
 	if rec.ConfigOutPath != "" {
-		fmt.Fprintf(w, "  Config Written : %s (mode 0600, placeholder credentials)\n", rec.ConfigOutPath)
+		fmt.Fprintf(w, "  Config Written : %s (mode 0600, schemaVersion 1, connectionStringFile placeholders)\n", rec.ConfigOutPath)
 	}
 	if rec.ConfigApplied {
 		fmt.Fprintf(w, "  Config Applied : %s (%d field(s) updated; credentials and custom mappings preserved)\n", cfgPath, len(rec.AppliedChanges))

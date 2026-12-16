@@ -99,13 +99,14 @@ Pass `--recommend-config` to size FireSync backfill, CDC, connection pool, ramp-
 ./firesync assess start \
   --compatibility \
   --recommend-config \
-  --config-out ./recommended_config.json
+  --config-out ./firesync_config.yaml
 
-# Atomically merge recommended tunables and transform flags into an existing config in place
-# (preserves credentials, custom collection/index mappings, telemetry, and transport settings)
+# Atomically merge recommended tunables and transform rules into an existing config in place
+# (supports both schemaVersion 1 YAML/JSON and legacy JSON; preserves connectionStringFile,
+# credentials, custom collection/index mappings, telemetry, and transport settings)
 ./firesync assess start \
   --compatibility \
-  --config ./mongodb_replication_config.json \
+  --config ./firesync_config.yaml \
   --apply-config
 
 # Re-size offline against a saved capture for a different target VM or write rate
@@ -116,7 +117,7 @@ Pass `--recommend-config` to size FireSync backfill, CDC, connection pool, ramp-
   --target-memory-gb 256 \
   --expected-write-qps 5000 \
   --source-impact low \
-  --config-out ./recommended_n2_highmem_32.json
+  --config-out ./recommended_n2_highmem_32.yaml
 ```
 
 ### 5. Opt-In Target Firestore Write Probes
@@ -176,13 +177,13 @@ Safety guarantees built into the recommendation engine:
 - Memory-bounded concurrency: models FireSync's backfill reader/writer buffers and concurrent multi-database CDC worker channel allocations to prevent out-of-memory failures on smaller VMs.
 - Source and file-descriptor caps: bounds backfill read cursors and CDC stream partitions within FireSync's per-pair source connection pool and available source connection headroom, and bounds `targetMaxPoolSize` within the host's `RLIMIT_NOFILE` limit.
 - Safe index and transform defaults: serializes `indexConcurrency: 1`, disables `syncAllIndexes` when unique indexes, unsupported indexes, or large databases (>= 1M docs or >= 5 GiB) are present, enables adaptive `backfillRampUp`, and monotonically enables compatibility transforms (`dropEmptyFieldNames`, `convertLongFieldNamesInNestedDocs`, `retryConfig.convertInvalidIds`) when sampled violations exist.
-- Strict schema validation: every generated or merged configuration passes FireSync's strict JSON schema (`DisallowUnknownFields`), telemetry, and TLS 1.2+ transport validation before being written.
+- Strict schema validation: every generated or merged configuration passes FireSync's strict `schemaVersion: 1` YAML/JSON validation (or legacy JSON `DisallowUnknownFields`), telemetry, and TLS 1.2+ transport checks before being written. Generated starter configs emit `schemaVersion: 1` YAML by default (or JSON when `--config-out` ends with `.json`) with `connectionStringFile` placeholders so raw credentials are never written into starter files.
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
 | `--recommend-config` | `false` | Compute and display recommended FireSync configuration defaults, resource budgets, VM sizing fit, and parameter rationales. |
-| `--config-out <path>` | _(empty)_ | Write a new `0600` starter config JSON with TLS 1.2+ placeholder credentials (implies `--recommend-config`; refuses overwrite unless `--overwrite` is passed). |
-| `--apply-config` | `false` | Atomically merge recommended tunables and monotonic transform flags into `--config` in place while preserving credentials, mappings, telemetry, and transport settings (requires `--config`; refuses anonymized captures; implies `--recommend-config`). |
+| `--config-out <path>` | _(empty)_ | Write a new `0600` starter FireSync `schemaVersion: 1` config (YAML by default, or JSON if `<path>` ends with `.json`) with `connectionStringFile` placeholders (implies `--recommend-config`; refuses overwrite unless `--overwrite` is passed). |
+| `--apply-config` | `false` | Atomically merge recommended tunables and monotonic transform rules into `--config` in place while preserving its format (v1 YAML/JSON or legacy JSON), `connectionStringFile`/credentials, mappings, telemetry, and transport settings (requires `--config`; refuses anonymized captures; implies `--recommend-config`). |
 | `--overwrite` | `false` | Allow `--config-out` to replace an existing file. |
 | `--target-vcpus <N>` | _(detected)_ | Override migration VM vCPUs when sizing (requires `--recommend-config`). |
 | `--target-memory-gb <GiB>` | _(detected)_ | Override migration VM RAM in GiB when sizing (requires `--recommend-config`). |

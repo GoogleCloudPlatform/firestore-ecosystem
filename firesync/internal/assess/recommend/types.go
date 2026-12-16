@@ -68,14 +68,16 @@ const (
 	VMFitUnknown    = "unknown"
 )
 
-// Placeholder URIs that strictly satisfy FireSync's TLS 1.2+ config validation while
-// never containing real credentials.
+// Placeholder URIs and secret file paths that strictly satisfy FireSync's TLS 1.2+
+// config validation while never containing real credentials.
 const (
 	PlaceholderTargetURI      = "mongodb://<FIRESTORE_USER>:<FIRESTORE_PASSWORD>@<FIRESTORE_HOST>:443/?loadBalanced=true&tls=true&authMechanism=SCRAM-SHA-256&retryWrites=false"
 	PlaceholderTargetDatabase = "<TARGET_FIRESTORE_DATABASE_ID>"
 	PlaceholderSourceURI      = "mongodb://<SOURCE_USER>:<SOURCE_PASSWORD>@<SOURCE_HOST>:27017/?tls=true"
 	PlaceholderSourceSRVURI   = "mongodb+srv://<SOURCE_USER>:<SOURCE_PASSWORD>@<SOURCE_HOST>/?readPreference=secondary"
 	PlaceholderSourceDatabase = "<SOURCE_DATABASE>"
+	PlaceholderSourceURIFile  = "/run/secrets/source_mongo_uri"
+	PlaceholderTargetURIFile  = "/run/secrets/target_firestore_uri"
 )
 
 // SourceClusterCapacity holds aggregate, zero-PII hardware and connection capacity signals
@@ -103,6 +105,7 @@ type Options struct {
 	SourceURIHint          string // Optional source URI; credentials are ALWAYS scrubbed/replaced before output
 	AllowInsecureTransport bool
 	ExistingConfig         *config.Config
+	ExistingConfigV1       *config.ConfigV1
 	// Optional single-source-of-truth compatibility predicates injected from compat.DefaultMatrix().
 	// When nil, built-in Firestore MongoDB 8.0 compatibility defaults are used.
 	IndexSupportFn    func(schema.IndexCapture) (supported bool, reason string)
@@ -132,6 +135,8 @@ type WorkloadSummary struct {
 	HasNonObjectIDKeys          bool    `json:"has_non_objectid_keys,omitempty"`
 	HasMixedIDTypes             bool    `json:"has_mixed_id_types,omitempty"`
 	HasUnsupportedIDTypes       bool    `json:"has_unsupported_id_types,omitempty"`
+	HasOversizedIDs             bool    `json:"has_oversized_ids,omitempty"`
+	HasReservedIDs              bool    `json:"has_reserved_ids,omitempty"`
 	HasEmptyFieldNames          bool    `json:"has_empty_field_names,omitempty"`
 	HasNestedLongFieldNames     bool    `json:"has_nested_long_field_names,omitempty"`
 	DesignWriteQPS              float64 `json:"design_write_qps"`
@@ -205,6 +210,7 @@ type Result struct {
 	ResourceBudget     ResourceBudget         `json:"resource_budget"`
 	RecommendedVM      VMSizingAdvice         `json:"recommended_vm"`
 	Config             config.Config          `json:"config"`
+	ConfigV1           *config.ConfigV1       `json:"config_v1,omitempty"`
 	ParameterRationale []ParameterRationale   `json:"parameter_rationale"`
 	RequiredUserInputs []string               `json:"required_user_inputs,omitempty"`
 	Advisories         []string               `json:"advisories,omitempty"`

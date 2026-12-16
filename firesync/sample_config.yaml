@@ -1,0 +1,113 @@
+# yaml-language-server: $schema=./schemas/firesync-config.v1.schema.json
+# FireSync v1 Configuration (schemaVersion: 1)
+# Separates the immutable migration schema from mutable runtime tuning.
+
+$schema: ./schemas/firesync-config.v1.schema.json
+schemaVersion: 1
+
+# Immutable migration contract (credentials, connectionStringFile paths, URI query
+# params, and stateDir are excluded from drift hashing so credentials can rotate freely).
+schema:
+  stateDir: ./.firesync
+  databasePairs:
+    - source:
+        # Recommended: store the MongoDB URI in a 0600 file and point connectionStringFile to it.
+        # For local dev only, you may replace connectionStringFile with connectionString.
+        connectionStringFile: /run/secrets/source_mongo_uri
+        database: orders
+      target:
+        connectionStringFile: /run/secrets/target_firestore_uri
+        database: orders-db
+        # Duplicate key handling: upsert (skip and dlq planned in a future release)
+        onDuplicate: upsert
+      collections:
+        # Optional allowlist; omit to include all collections.
+        include:
+          - customers
+          - orders
+        # Optional denylist; always wins over include.
+        exclude:
+          - tmp_exports
+        # Optional source -> target collection rename overrides.
+        rename:
+          customers: app_customers
+      indexes:
+        # Either syncAll: true OR explicit include[] (mutually exclusive).
+        include:
+          - collection: customers
+            name: email_1
+            key: {email: 1}
+            unique: true
+            buildTiming: beforeBackfill
+          - collection: orders
+            name: customer_id_1_created_at_-1
+            key: {customer_id: 1, created_at: -1}
+            sparse: true
+            buildTiming: afterBackfill
+          - collection: orders
+            name: expires_at_1
+            key: {expires_at: 1}
+            expireAfterSeconds: 7776000
+            buildTiming: afterBackfill
+
+  # Deterministic transforms shared by backfill, CDC, and DLQ replay.
+  transforms:
+    documentId:
+      unsupportedType:
+        # Supported actions: stringify | dlq
+        action: stringify
+        prefix: "_converted:"
+    fields:
+      emptyFieldName:
+        # Supported actions: drop | dlq
+        action: drop
+      longNestedFieldName:
+        maxLength: 1000
+        # Supported actions: stringify_parent | dlq
+        action: stringify_parent
+
+# --- Mutable runtime tuning below (safe to change across restarts, except cdc.streamPartitions) ---
+
+indexes:
+  concurrency: 1
+
+backfill:
+  runner: local
+  local:
+    workers: 16
+    readBatchSize: 8192
+    writeBatchSize: 128
+    maxReadPartitions: 8
+    idTypeForPartition: auto
+    rampUp:
+      enabled: true
+      strategy: adaptive
+      startQps: 2000
+      maxQps: 50000
+      rampRatePerMin: 10000
+
+cdc:
+  # IMMUTABLE mid-run: changing streamPartitions alters partition hashing.
+  streamPartitions: 4
+  readBatchSize: 8192
+  writeBatchSize: 128
+  workers: 16
+  flushIntervalMs: 250
+  forceOrderedOperations: false
+  groupOpsByDistinctId: true
+  fullDocumentMode: updateLookup
+  checkpoint:
+    saveThreshold: 100000
+    intervalMinutes: 5
+
+retry:
+  maxRetries: 5
+  baseDelayMs: 100
+  maxDelayMs: 5000
+  enableBatchSplitting: true
+  minBatchSize: 10
+
+logging:
+  level: info
+  file: ""
+  statsIntervalMinutes: 5

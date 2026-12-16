@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -189,10 +190,13 @@ type IndexSyncScope struct {
 // and partition semantics. Changes within an active epoch fail closed as scope drift.
 type JobScope struct {
 	Collections                       []CollectionScope `json:"collections"`
+	ExcludeCollections                []string          `json:"excludeCollections,omitempty"`
+	RenameCollections                 map[string]string `json:"renameCollections,omitempty"`
 	UpsertMode                        bool              `json:"upsertMode"`
 	SyncAllIndexes                    bool              `json:"syncAllIndexes"`
 	IndexOnly                         bool              `json:"indexOnly"`
 	Indexes                           []IndexSyncScope  `json:"indexes"`
+	AfterBackfillIndexes              []IndexSyncScope  `json:"afterBackfillIndexes,omitempty"`
 	DropEmptyFieldNames               bool              `json:"dropEmptyFieldNames"`
 	ConvertLongFieldNamesInNestedDocs bool              `json:"convertLongFieldNamesInNestedDocs"`
 	ConvertInvalidIds                 bool              `json:"convertInvalidIds"`
@@ -225,32 +229,37 @@ func (s JobScope) Normalized() (JobScope, error) {
 		}
 	}
 
-	indexes := make([]IndexSyncScope, 0, len(s.Indexes))
-	for _, idx := range s.Indexes {
-		if strings.TrimSpace(idx.SourceCollection) == "" {
-			return JobScope{}, errors.New("invalid job scope: index sourceCollection must not be empty")
-		}
-		names := make([]string, 0, len(idx.IndexNames))
-		for _, name := range idx.IndexNames {
+	var excludeColls []string
+	if len(s.ExcludeCollections) > 0 {
+		excludeColls = make([]string, 0, len(s.ExcludeCollections))
+		for _, name := range s.ExcludeCollections {
 			if strings.TrimSpace(name) == "" {
-				return JobScope{}, fmt.Errorf("invalid job scope: index name for collection %q must not be empty", idx.SourceCollection)
+				return JobScope{}, errors.New("invalid job scope: excludeCollections entry must not be empty")
 			}
-			names = append(names, name)
+			excludeColls = append(excludeColls, name)
 		}
-		slices.Sort(names)
-		names = slices.Compact(names)
-		indexes = append(indexes, IndexSyncScope{
-			SourceCollection: idx.SourceCollection,
-			IndexNames:       names,
-		})
+		slices.Sort(excludeColls)
+		excludeColls = slices.Compact(excludeColls)
 	}
-	slices.SortFunc(indexes, func(a, b IndexSyncScope) int {
-		return strings.Compare(a.SourceCollection, b.SourceCollection)
-	})
-	for i := 1; i < len(indexes); i++ {
-		if indexes[i].SourceCollection == indexes[i-1].SourceCollection {
-			return JobScope{}, fmt.Errorf("invalid job scope: duplicate sourceCollection %q in indexes", indexes[i].SourceCollection)
+
+	var renameColls map[string]string
+	if len(s.RenameCollections) > 0 {
+		renameColls = make(map[string]string, len(s.RenameCollections))
+		for src, dst := range s.RenameCollections {
+			if strings.TrimSpace(src) == "" || strings.TrimSpace(dst) == "" {
+				return JobScope{}, errors.New("invalid job scope: renameCollections keys and values must not be empty")
+			}
+			renameColls[src] = dst
 		}
+	}
+
+	indexes, err := normalizeIndexSyncScopes(s.Indexes, "indexes", false)
+	if err != nil {
+		return JobScope{}, err
+	}
+	afterBackfillIndexes, err := normalizeIndexSyncScopes(s.AfterBackfillIndexes, "afterBackfillIndexes", true)
+	if err != nil {
+		return JobScope{}, err
 	}
 
 	fullDocMode := s.FullDocumentMode
@@ -273,16 +282,53 @@ func (s JobScope) Normalized() (JobScope, error) {
 
 	return JobScope{
 		Collections:                       colls,
+		ExcludeCollections:                excludeColls,
+		RenameCollections:                 renameColls,
 		UpsertMode:                        s.UpsertMode,
 		SyncAllIndexes:                    s.SyncAllIndexes,
 		IndexOnly:                         s.IndexOnly,
 		Indexes:                           indexes,
+		AfterBackfillIndexes:              afterBackfillIndexes,
 		DropEmptyFieldNames:               s.DropEmptyFieldNames,
 		ConvertLongFieldNamesInNestedDocs: s.ConvertLongFieldNamesInNestedDocs,
 		ConvertInvalidIds:                 s.ConvertInvalidIds,
 		FullDocumentMode:                  fullDocMode,
 		IncrementalStreamPartitions:       partitions,
 	}, nil
+}
+
+func normalizeIndexSyncScopes(raw []IndexSyncScope, fieldName string, nilWhenEmpty bool) ([]IndexSyncScope, error) {
+	if len(raw) == 0 && nilWhenEmpty {
+		return nil, nil
+	}
+	indexes := make([]IndexSyncScope, 0, len(raw))
+	for _, idx := range raw {
+		if strings.TrimSpace(idx.SourceCollection) == "" {
+			return nil, fmt.Errorf("invalid job scope: %s sourceCollection must not be empty", fieldName)
+		}
+		names := make([]string, 0, len(idx.IndexNames))
+		for _, name := range idx.IndexNames {
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("invalid job scope: index name for collection %q in %s must not be empty", idx.SourceCollection, fieldName)
+			}
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		names = slices.Compact(names)
+		indexes = append(indexes, IndexSyncScope{
+			SourceCollection: idx.SourceCollection,
+			IndexNames:       names,
+		})
+	}
+	slices.SortFunc(indexes, func(a, b IndexSyncScope) int {
+		return strings.Compare(a.SourceCollection, b.SourceCollection)
+	})
+	for i := 1; i < len(indexes); i++ {
+		if indexes[i].SourceCollection == indexes[i-1].SourceCollection {
+			return nil, fmt.Errorf("invalid job scope: duplicate sourceCollection %q in %s", indexes[i].SourceCollection, fieldName)
+		}
+	}
+	return indexes, nil
 }
 
 // Hash returns the canonical SHA-256 hash of the normalized JobScope
@@ -341,6 +387,20 @@ func DiffJobScopes(oldScope, newScope JobScope) []ScopeFieldDiff {
 			New:   marshalCompactJSON(newScope.Collections),
 		})
 	}
+	if !slices.Equal(oldScope.ExcludeCollections, newScope.ExcludeCollections) {
+		diffs = append(diffs, ScopeFieldDiff{
+			Field: "excludeCollections",
+			Old:   marshalCompactJSON(nonNilStringSlice(oldScope.ExcludeCollections)),
+			New:   marshalCompactJSON(nonNilStringSlice(newScope.ExcludeCollections)),
+		})
+	}
+	if !maps.Equal(oldScope.RenameCollections, newScope.RenameCollections) {
+		diffs = append(diffs, ScopeFieldDiff{
+			Field: "renameCollections",
+			Old:   marshalCompactJSON(nonNilStringMap(oldScope.RenameCollections)),
+			New:   marshalCompactJSON(nonNilStringMap(newScope.RenameCollections)),
+		})
+	}
 	if oldScope.UpsertMode != newScope.UpsertMode {
 		diffs = append(diffs, ScopeFieldDiff{
 			Field: "upsertMode",
@@ -367,6 +427,13 @@ func DiffJobScopes(oldScope, newScope JobScope) []ScopeFieldDiff {
 			Field: "indexes",
 			Old:   marshalCompactJSON(oldScope.Indexes),
 			New:   marshalCompactJSON(newScope.Indexes),
+		})
+	}
+	if !indexSyncSlicesEqual(oldScope.AfterBackfillIndexes, newScope.AfterBackfillIndexes) {
+		diffs = append(diffs, ScopeFieldDiff{
+			Field: "afterBackfillIndexes",
+			Old:   marshalCompactJSON(nonNilIndexSyncSlice(oldScope.AfterBackfillIndexes)),
+			New:   marshalCompactJSON(nonNilIndexSyncSlice(newScope.AfterBackfillIndexes)),
 		})
 	}
 	if oldScope.DropEmptyFieldNames != newScope.DropEmptyFieldNames {
@@ -413,6 +480,27 @@ func indexSyncSlicesEqual(a, b []IndexSyncScope) bool {
 	})
 }
 
+func nonNilStringSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func nonNilStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func nonNilIndexSyncSlice(s []IndexSyncScope) []IndexSyncScope {
+	if s == nil {
+		return []IndexSyncScope{}
+	}
+	return s
+}
+
 func marshalCompactJSON(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -426,6 +514,7 @@ type BackfillRampUpSnapshot struct {
 	Enabled             bool    `json:"enabled"`
 	Strategy            string  `json:"strategy"`
 	StartQps            float64 `json:"startQps"`
+	MaxQps              float64 `json:"maxQps,omitempty"`
 	RampRatePerMin      float64 `json:"rampRatePerMin"`
 	UpdateIntervalMs    int     `json:"updateIntervalMs"`
 	UseStaggeredWorkers bool    `json:"useStaggeredWorkers"`

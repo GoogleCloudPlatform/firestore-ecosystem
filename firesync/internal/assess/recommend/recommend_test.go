@@ -823,3 +823,160 @@ func TestEvaluate_ExtremeNumericInputsStayFiniteAndSafe(t *testing.T) {
 		t.Errorf("TargetMaxPoolSize = %d, expected > 32 (float-to-int overflow)", res.Config.TargetMaxPoolSize)
 	}
 }
+
+func TestEvaluate_ConfigV1YAMLAndMultiDBSelection(t *testing.T) {
+	t.Parallel()
+
+	ttl := int64(7776000)
+	cap := &schema.WorkloadCapture{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Cluster: schema.ClusterMetadata{
+			TopologyType:       "replicaset",
+			MongoDBVersion:     "7.0.14",
+			NodeCount:          3,
+			DatabasesScanned:   []string{"orders", "small_aux"},
+			OplogWindowSeconds: 48 * 3600,
+		},
+		Collections: []schema.CollectionCapture{
+			{
+				Database:                "orders",
+				Collection:              "customers",
+				CollectionType:          "collection",
+				DocumentCount:           2_000_000,
+				LogicalBSONBytes:        3 << 30,
+				AvgBSONBytes:            1500,
+				EmptyFieldNameHits:      4,
+				NestedLongFieldNameHits: 2,
+				MaxIDBytes:              1800,
+				IDDunderHits:            1,
+				IDTypeCounts:            map[string]int{"ObjectID": 90, "Array": 10},
+				Indexes: []schema.IndexCapture{
+					{Name: "_id_", KeyFields: []string{"_id"}, KeyTypes: []string{"asc"}},
+					{Name: "email_1", KeyFields: []string{"email"}, KeyTypes: []string{"asc"}, Unique: true},
+					{Name: "cust_created", KeyFields: []string{"customer_id", "created_at"}, KeyTypes: []string{"asc", "desc"}, Sparse: true},
+					{Name: "expires_at_1", KeyFields: []string{"expires_at"}, KeyTypes: []string{"asc"}, IsTTL: true, ExpireAfterSeconds: &ttl},
+				},
+			},
+			{
+				Database:       "orders",
+				Collection:     "recent_logs",
+				CollectionType: "collection",
+				Capped:         true,
+			},
+			{
+				Database:         "small_aux",
+				Collection:       "meta",
+				CollectionType:   "collection",
+				DocumentCount:    100,
+				LogicalBSONBytes: 100 << 10,
+			},
+		},
+	}
+
+	res := Evaluate(cap, Options{
+		Host: hostenv.HostProfile{
+			VCPUs:       16,
+			MemoryBytes: 64 << 30,
+			NOFILEHard:  65536,
+		},
+	})
+	if res.ConfigV1 == nil {
+		t.Fatal("expected non-nil ConfigV1")
+	}
+
+	// Single databasePair selected (largest DB: orders) + advisory mentioning small_aux with --db flag.
+	if len(res.ConfigV1.Schema.DatabasePairs) != 1 || res.ConfigV1.Schema.DatabasePairs[0].Source.Database != "orders" {
+		t.Fatalf("unexpected v1 databasePairs: %+v", res.ConfigV1.Schema.DatabasePairs)
+	}
+	joinedAdv := strings.Join(res.Advisories, "\n")
+	if !strings.Contains(joinedAdv, "small_aux") || !strings.Contains(joinedAdv, "--db <db>") || strings.Contains(joinedAdv, "--databases") {
+		t.Errorf("expected multi-DB advisory mentioning small_aux and --db <db>, got: %v", res.Advisories)
+	}
+	if !strings.Contains(joinedAdv, "exceeding 1,500 bytes") || !strings.Contains(joinedAdv, "__.*__") {
+		t.Errorf("expected advisories for oversized and reserved _id values, got: %v", res.Advisories)
+	}
+	if res.ConfigV1.Verify != nil {
+		t.Errorf("expected Verify to be omitted until implemented, got %+v", res.ConfigV1.Verify)
+	}
+
+	pair := res.ConfigV1.Schema.DatabasePairs[0]
+	if pair.Source.ConnectionStringFile != PlaceholderSourceURIFile || pair.Source.ConnectionString != "" {
+		t.Errorf("starter v1 source should use connectionStringFile placeholder: %+v", pair.Source)
+	}
+	if pair.Collections == nil || len(pair.Collections.Include) != 0 || len(pair.Collections.Exclude) != 1 || pair.Collections.Exclude[0] != "recent_logs" {
+		t.Errorf("expected only recent_logs in collections.exclude (with collections.include omitted): %+v", pair.Collections)
+	}
+	if pair.Indexes == nil || pair.Indexes.SyncAll || len(pair.Indexes.Include) != 3 {
+		t.Fatalf("expected 3 explicit indexes.include entries, got %+v", pair.Indexes)
+	}
+	if res.ConfigV1.Backfill.Local.IDTypeForPartition != "mixed" {
+		t.Errorf("idTypeForPartition = %q, want mixed", res.ConfigV1.Backfill.Local.IDTypeForPartition)
+	}
+	tr := res.ConfigV1.Schema.Transforms
+	if tr == nil || tr.DocumentID == nil || tr.Fields == nil ||
+		tr.DocumentID.UnsupportedType == nil || tr.DocumentID.Oversized != nil || tr.DocumentID.Reserved != nil ||
+		tr.Fields.EmptyFieldName == nil || tr.Fields.LongNestedFieldName == nil {
+		t.Fatalf("expected only runtime-supported transforms populated (unsupportedType, emptyFieldName, longNestedFieldName): %+v", tr)
+	}
+
+	// Write YAML and verify strict round-trip parse.
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "firesync_config.yaml")
+	if err := WriteConfigV1File(yamlPath, res.ConfigV1, FormatConfigV1CommentHeader(res), false, false); err != nil {
+		t.Fatalf("WriteConfigV1File(YAML): %v", err)
+	}
+	rawYAML, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("read yaml: %v", err)
+	}
+	if !strings.Contains(string(rawYAML), "key: {customer_id: 1, created_at: -1}") {
+		t.Errorf("YAML output missing ordered compound index key:\n%s", string(rawYAML))
+	}
+	if _, err := config.ParseConfigV1Bytes(rawYAML, config.LoadOptions{}); err != nil {
+		t.Fatalf("ParseConfigV1Bytes rejected generated YAML: %v", err)
+	}
+
+	// Anonymized capture must NOT leak stateDir, target.database, or secret file paths from ExistingConfigV1.
+	anonCap := *cap
+	anonCap.Anonymized = true
+	existingV1 := &config.ConfigV1{
+		SchemaVersion: config.SchemaVersionV1,
+		Schema: config.SchemaConfigV1{
+			StateDir: "/private/corp/state-dir",
+			DatabasePairs: []config.DatabasePairV1{{
+				Source: config.SourceEndpointV1{ConnectionStringFile: "/run/secrets/corp_src", Database: "other_db"},
+				Target: config.TargetEndpointV1{ConnectionStringFile: "/run/secrets/corp_dst", Database: "corp-prod-firestore"},
+			}},
+		},
+	}
+	anonRes := Evaluate(&anonCap, Options{
+		Host:             hostenv.HostProfile{VCPUs: 8, MemoryBytes: 32 << 30, NOFILEHard: 65536},
+		ExistingConfigV1: existingV1,
+	})
+	if anonRes.ConfigV1.Schema.StateDir != config.DefaultStateDir {
+		t.Errorf("anonymized ConfigV1 leaked stateDir: %q", anonRes.ConfigV1.Schema.StateDir)
+	}
+	anonPair := anonRes.ConfigV1.Schema.DatabasePairs[0]
+	if anonPair.Target.Database != PlaceholderTargetDatabase ||
+		anonPair.Source.ConnectionStringFile != PlaceholderSourceURIFile ||
+		anonPair.Target.ConnectionStringFile != PlaceholderTargetURIFile {
+		t.Errorf("anonymized ConfigV1 leaked existing config fields: %+v", anonPair)
+	}
+
+	// Non-anonymized capture with mismatched existing source.database must NOT copy unrelated target.database.
+	nonAnonRes := Evaluate(cap, Options{
+		Host:             hostenv.HostProfile{VCPUs: 8, MemoryBytes: 32 << 30, NOFILEHard: 65536},
+		ExistingConfigV1: existingV1,
+	})
+	if nonAnonRes.ConfigV1.Schema.DatabasePairs[0].Target.Database != PlaceholderTargetDatabase {
+		t.Errorf("mismatched existing source.database copied unrelated target.database: %q", nonAnonRes.ConfigV1.Schema.DatabasePairs[0].Target.Database)
+	}
+
+	// MergeIntoExistingConfigV1 must not panic when rec.ConfigV1 has nil optional blocks.
+	merged, _, err := MergeIntoExistingConfigV1(existingV1, &Result{
+		ConfigV1: &config.ConfigV1{SchemaVersion: config.SchemaVersionV1},
+	})
+	if err != nil || merged == nil {
+		t.Fatalf("MergeIntoExistingConfigV1(partial rec.ConfigV1) = (%v, %v), want non-nil merged without panic", merged, err)
+	}
+}

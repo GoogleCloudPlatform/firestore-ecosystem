@@ -410,6 +410,30 @@ func TestJobScope_NormalizedRejectsInvalidInputs(t *testing.T) {
 				IncrementalStreamPartitions: -1,
 			},
 		},
+		{
+			name: "blank_exclude_collection",
+			scope: JobScope{
+				ExcludeCollections: []string{"tmp", " "},
+			},
+		},
+		{
+			name: "blank_rename_key",
+			scope: JobScope{
+				RenameCollections: map[string]string{" ": "dst"},
+			},
+		},
+		{
+			name: "blank_rename_value",
+			scope: JobScope{
+				RenameCollections: map[string]string{"src": ""},
+			},
+		},
+		{
+			name: "blank_after_backfill_index_name",
+			scope: JobScope{
+				AfterBackfillIndexes: []IndexSyncScope{{SourceCollection: "orders", IndexNames: []string{""}}},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -442,6 +466,18 @@ func TestJobScope_EveryBucket2FieldFlipsHashAndProducesExactDiff(t *testing.T) {
 			},
 		},
 		{
+			field: "excludeCollections",
+			mutate: func(s *JobScope) {
+				s.ExcludeCollections = []string{"tmp_exports"}
+			},
+		},
+		{
+			field: "renameCollections",
+			mutate: func(s *JobScope) {
+				s.RenameCollections = map[string]string{"customers": "app_customers"}
+			},
+		},
+		{
 			field:  "upsertMode",
 			mutate: func(s *JobScope) { s.UpsertMode = true },
 		},
@@ -457,6 +493,12 @@ func TestJobScope_EveryBucket2FieldFlipsHashAndProducesExactDiff(t *testing.T) {
 			field: "indexes",
 			mutate: func(s *JobScope) {
 				s.Indexes = []IndexSyncScope{{SourceCollection: "orders", IndexNames: []string{"idx_ts"}}}
+			},
+		},
+		{
+			field: "afterBackfillIndexes",
+			mutate: func(s *JobScope) {
+				s.AfterBackfillIndexes = []IndexSyncScope{{SourceCollection: "orders", IndexNames: []string{"idx_after"}}}
 			},
 		},
 		{

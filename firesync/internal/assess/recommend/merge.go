@@ -131,18 +131,7 @@ func MergeIntoExistingConfig(existing *config.Config, rec *Result) (*config.Conf
 	setField(&diffs, "indexConcurrency", &merged.IndexConcurrency, src.IndexConcurrency, "Serialize Firestore index builds to avoid contention.")
 
 	// fullDocumentMode: upgrade to "required" when supported, or downgrade incompatible "required"/"whenAvailable" to "updateLookup".
-	wantFDM := merged.FullDocumentMode
-	normExistingFDM := firesyncrules.NormalizeFullDocumentMode(merged.FullDocumentMode)
-	if src.FullDocumentMode == config.FullDocumentModeRequired {
-		if normExistingFDM == "updatelookup" || normExistingFDM == "whenavailable" {
-			wantFDM = config.FullDocumentModeRequired
-		}
-	} else if firesyncrules.RequiresMongo6ForFullDocumentMode(normExistingFDM) {
-		// Downgrade to updateLookup if source does not satisfy pre/post image prerequisites.
-		wantFDM = config.FullDocumentModeUpdateLookup
-	} else if merged.FullDocumentMode == "" {
-		wantFDM = src.FullDocumentMode
-	}
+	wantFDM := mergeFullDocumentMode(merged.FullDocumentMode, src.FullDocumentMode)
 	setField(&diffs, "fullDocumentMode", &merged.FullDocumentMode, wantFDM, "Matches source MongoDB version and changeStreamPreAndPostImages availability.")
 
 	// Retry settings.
@@ -175,7 +164,10 @@ func WriteConfigFile(path string, cfg *config.Config, allowOverwrite, preserveMo
 	if err != nil {
 		return err
 	}
+	return writeAtomicConfigBytes(clean, raw, allowOverwrite, preserveMode)
+}
 
+func writeAtomicConfigBytes(clean string, raw []byte, allowOverwrite, preserveMode bool) error {
 	perm := os.FileMode(0o600)
 	if existingInfo, statErr := os.Stat(clean); statErr == nil {
 		if existingInfo.IsDir() {
@@ -210,26 +202,29 @@ func WriteConfigFile(path string, cfg *config.Config, allowOverwrite, preserveMo
 	return nil
 }
 
+func mergeFullDocumentMode(existing, recommended string) string {
+	normExisting := firesyncrules.NormalizeFullDocumentMode(existing)
+	if recommended == config.FullDocumentModeRequired {
+		if normExisting == "updatelookup" || normExisting == "whenavailable" {
+			return config.FullDocumentModeRequired
+		}
+		return existing
+	}
+	if firesyncrules.RequiresMongo6ForFullDocumentMode(normExisting) {
+		return config.FullDocumentModeUpdateLookup
+	}
+	if existing == "" {
+		return recommended
+	}
+	return existing
+}
+
 func cloneConfig(in *config.Config) *config.Config {
 	cp := *in
 	if in.DatabasePairs != nil {
 		cp.DatabasePairs = make([]config.DatabasePair, len(in.DatabasePairs))
 		for i, pair := range in.DatabasePairs {
-			pCopy := pair
-			if pair.Target.Collections != nil {
-				pCopy.Target.Collections = append([]config.CollectionConfig(nil), pair.Target.Collections...)
-			}
-			if pair.Target.Indexes != nil {
-				pCopy.Target.Indexes = make([]config.IndexSyncConfig, len(pair.Target.Indexes))
-				for j, idx := range pair.Target.Indexes {
-					iCopy := idx
-					if idx.IndexNames != nil {
-						iCopy.IndexNames = append([]string(nil), idx.IndexNames...)
-					}
-					pCopy.Target.Indexes[j] = iCopy
-				}
-			}
-			cp.DatabasePairs[i] = pCopy
+			cp.DatabasePairs[i] = pair.Clone()
 		}
 	}
 	return &cp

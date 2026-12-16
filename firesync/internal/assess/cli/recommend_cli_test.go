@@ -336,14 +336,14 @@ func TestAssessStatus_OfflineRecommendResizeAndConfigOut(t *testing.T) {
 
 	dir := t.TempDir()
 	capPath := filepath.Join(dir, "capture.json")
-	cfgOutPath := filepath.Join(dir, "starter_config.json")
+	cfgOutPath := filepath.Join(dir, "firesync_config.yaml")
 
 	cap := sampleRecommendFixtureCapture(false)
 	if err := collector.WriteCaptureJSON(capPath, cap); err != nil {
 		t.Fatalf("write capture: %v", err)
 	}
 
-	// First write: --config-out implies --recommend-config, applies VM/QPS overrides, writes 0600 valid config.
+	// First write: --config-out implies --recommend-config, applies VM/QPS overrides, writes 0600 valid schemaVersion 1 YAML config.
 	var out1, err1 bytes.Buffer
 	err := RunWithOptions(context.Background(), []string{
 		"status",
@@ -389,7 +389,7 @@ func TestAssessStatus_OfflineRecommendResizeAndConfigOut(t *testing.T) {
 		t.Errorf("ConfigOutPath = %q, want %q", rec.ConfigOutPath, cfgOutPath)
 	}
 
-	// Verify file permissions and strict LoadConfig round-trip.
+	// Verify file permissions, YAML format, schemaVersion 1 validation, and LoadConfig once secret files exist.
 	info, err := os.Stat(cfgOutPath)
 	if err != nil {
 		t.Fatalf("stat starter config: %v", err)
@@ -397,15 +397,71 @@ func TestAssessStatus_OfflineRecommendResizeAndConfigOut(t *testing.T) {
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("starter config permissions = %o, want 0600", info.Mode().Perm())
 	}
-	loaded, err := config.LoadConfig(cfgOutPath)
+	rawYAML, err := os.ReadFile(cfgOutPath)
 	if err != nil {
-		t.Fatalf("config.LoadConfig on generated starter config failed: %v", err)
+		t.Fatalf("read starter YAML: %v", err)
 	}
-	if len(loaded.DatabasePairs) != 1 || loaded.DatabasePairs[0].Source.Database != "shop" {
-		t.Errorf("unexpected databasePairs in generated config: %+v", loaded.DatabasePairs)
+	if !strings.Contains(string(rawYAML), "schemaVersion: 1") || !strings.Contains(string(rawYAML), "connectionStringFile:") {
+		t.Fatalf("starter config missing schemaVersion 1 YAML fields:\n%s", string(rawYAML))
+	}
+	v1Loaded, isYAML, err := config.LoadConfigV1Raw(cfgOutPath)
+	if err != nil {
+		t.Fatalf("config.LoadConfigV1Raw on generated starter YAML failed: %v", err)
+	}
+	if !isYAML || v1Loaded == nil {
+		t.Fatalf("expected isYAML=true and non-nil ConfigV1, got isYAML=%v v1=%v", isYAML, v1Loaded)
+	}
+	if len(v1Loaded.Schema.DatabasePairs) != 1 || v1Loaded.Schema.DatabasePairs[0].Source.Database != "shop" {
+		t.Errorf("unexpected databasePairs in generated v1 config: %+v", v1Loaded.Schema.DatabasePairs)
+	}
+	if v1Loaded.Schema.Transforms == nil || v1Loaded.Schema.Transforms.Fields == nil ||
+		v1Loaded.Schema.Transforms.Fields.LongNestedFieldName == nil ||
+		v1Loaded.Schema.Transforms.Fields.LongNestedFieldName.Action != config.TransformActionStringifyParent {
+		t.Errorf("expected longNestedFieldName=stringify_parent from NestedLongFieldNameHits: %+v", v1Loaded.Schema.Transforms)
+	}
+
+	// Verify full config.LoadConfig succeeds once secret files are provisioned.
+	srcSecretPath := filepath.Join(dir, "src.uri")
+	dstSecretPath := filepath.Join(dir, "dst.uri")
+	if err := os.WriteFile(srcSecretPath, []byte("mongodb+srv://u:p@src.example.mongodb.net/\n"), 0o600); err != nil {
+		t.Fatalf("write src secret: %v", err)
+	}
+	if err := os.WriteFile(dstSecretPath, []byte("mongodb://u:p@dst.firestore.goog:443/shop?tls=true\n"), 0o600); err != nil {
+		t.Fatalf("write dst secret: %v", err)
+	}
+	withRealSecrets := strings.ReplaceAll(string(rawYAML), recommend.PlaceholderSourceURIFile, srcSecretPath)
+	withRealSecrets = strings.ReplaceAll(withRealSecrets, recommend.PlaceholderTargetURIFile, dstSecretPath)
+	runtimePath := filepath.Join(dir, "runtime_v1.yaml")
+	if err := os.WriteFile(runtimePath, []byte(withRealSecrets), 0o600); err != nil {
+		t.Fatalf("write runtime yaml: %v", err)
+	}
+	loaded, err := config.LoadConfig(runtimePath)
+	if err != nil {
+		t.Fatalf("config.LoadConfig on generated YAML with real secret files failed: %v", err)
 	}
 	if !loaded.ConvertLongFieldNamesInNestedDocs {
-		t.Error("expected ConvertLongFieldNamesInNestedDocs=true from NestedLongFieldNameHits")
+		t.Error("expected ConvertLongFieldNamesInNestedDocs=true after LoadConfig")
+	}
+
+	// Explicit .json extension writes schemaVersion 1 JSON.
+	jsonOutPath := filepath.Join(dir, "starter_v1.json")
+	var jsonOut, jsonErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"status",
+		"--input", capPath,
+		"--config-out", jsonOutPath,
+	}, RuntimeOptions{
+		Stdout:         &jsonOut,
+		Stderr:         &jsonErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 100, 65536),
+	})
+	if err != nil {
+		t.Fatalf("assess status --config-out .json: %v", err)
+	}
+	v1JSON, isYAMLJSON, err := config.LoadConfigV1Raw(jsonOutPath)
+	if err != nil || v1JSON == nil || isYAMLJSON {
+		t.Fatalf("LoadConfigV1Raw(.json) = (%v, isYAML=%v, err=%v), want non-nil JSON ConfigV1", v1JSON, isYAMLJSON, err)
 	}
 
 	// Second write without --overwrite must fail with exit code 2.
@@ -1014,5 +1070,527 @@ func TestAssessStartAndStatus_SecurityAndSavedReportStateRegressions(t *testing.
 	}
 	if !strings.Contains(reuseOut.String(), "Config Applied : "+newCfgPath) {
 		t.Errorf("expected Config Applied for %s:\n%s", newCfgPath, reuseOut.String())
+	}
+}
+
+func TestAssessStartAndStatus_ApplyConfigV1YAMLPreservesSecretFilesAndSchema(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, ".firesync")
+	capPath := filepath.Join(dir, "cap.json")
+	cfgPath := filepath.Join(dir, "firesync_config.yaml")
+
+	const srcSecretPass = "TopSecretFromFile99!"
+	srcSecretFile := filepath.Join(dir, "source_mongo_uri")
+	dstSecretFile := filepath.Join(dir, "target_firestore_uri")
+	if err := os.WriteFile(srcSecretFile, []byte("mongodb+srv://produser:"+srcSecretPass+"@cluster0.example.mongodb.net/\n"), 0o600); err != nil {
+		t.Fatalf("write src secret file: %v", err)
+	}
+	if err := os.WriteFile(dstSecretFile, []byte("mongodb://fsuser:TargetSecret88!@target.firestore.goog:443/shop-fs?tls=true\n"), 0o600); err != nil {
+		t.Fatalf("write dst secret file: %v", err)
+	}
+
+	initialYAML := `schemaVersion: 1
+schema:
+  stateDir: ./custom-state
+  databasePairs:
+    - source:
+        connectionStringFile: ` + srcSecretFile + `
+        database: shop
+      target:
+        connectionStringFile: ` + dstSecretFile + `
+        database: shop-fs
+        onDuplicate: upsert
+      collections:
+        exclude: [tmp_staging]
+        rename:
+          orders: orders_v2
+      indexes:
+        include:
+          - collection: orders
+            name: customer_1
+            key: {customerId: 1}
+            buildTiming: beforeBackfill
+  transforms:
+    fields:
+      emptyFieldName:
+        action: dlq
+backfill:
+  runner: local
+  local:
+    workers: 2
+    rampUp:
+      enabled: true
+      strategy: static
+      startQps: 500
+      maxQps: 25000
+      rampRatePerMin: 5000
+cdc:
+  workers: 4096
+  forceOrderedOperations: true
+logging:
+  level: warn
+  file: /var/log/firesync.log
+verify:
+  enabled: false
+  sampleSize: 1000
+`
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatalf("write initial v1 yaml: %v", err)
+	}
+
+	// 1. assess start --config <v1.yaml> --apply-config resolves connectionStringFile for live capture
+	//    and rewrites firesync_config.yaml in place WITHOUT expanding secrets into the YAML file.
+	var gotURI string
+	var startOut, startErr bytes.Buffer
+	err := RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgPath,
+		"--apply-config",
+		"--out", capPath,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &startOut,
+		Stderr:         &startErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+		CollectorFunc: func(_ context.Context, opts collector.Options) (*schema.WorkloadCapture, error) {
+			gotURI = opts.URI
+			cap := sampleRecommendFixtureCapture(false)
+			if err := collector.WriteCaptureJSON(opts.OutputPath, cap); err != nil {
+				return nil, err
+			}
+			return cap, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("assess start --config v1.yaml --apply-config: %v", err)
+	}
+	if !strings.Contains(gotURI, srcSecretPass) {
+		t.Errorf("collector did not receive resolved URI from connectionStringFile")
+	}
+
+	updatedRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read updated v1 yaml: %v", err)
+	}
+	if strings.Contains(string(updatedRaw), srcSecretPass) || strings.Contains(string(updatedRaw), "TargetSecret88!") {
+		t.Fatalf("SECURITY FAILURE: --apply-config leaked secret file contents into YAML:\n%s", string(updatedRaw))
+	}
+	updatedV1, isYAML, err := config.LoadConfigV1Raw(cfgPath)
+	if err != nil || !isYAML || updatedV1 == nil {
+		t.Fatalf("LoadConfigV1Raw after apply failed: v1=%v isYAML=%v err=%v", updatedV1, isYAML, err)
+	}
+	pair := updatedV1.Schema.DatabasePairs[0]
+	if pair.Source.ConnectionStringFile != srcSecretFile || pair.Source.ConnectionString != "" {
+		t.Errorf("source connectionStringFile clobbered: %+v", pair.Source)
+	}
+	if pair.Target.ConnectionStringFile != dstSecretFile || pair.Target.OnDuplicate != config.OnDuplicateUpsert {
+		t.Errorf("target connectionStringFile/onDuplicate clobbered: %+v", pair.Target)
+	}
+	if updatedV1.Schema.StateDir != "./custom-state" {
+		t.Errorf("stateDir clobbered: %q", updatedV1.Schema.StateDir)
+	}
+	if pair.Collections == nil || pair.Collections.Rename["orders"] != "orders_v2" {
+		t.Errorf("collections rename clobbered: %+v", pair.Collections)
+	}
+	if !updatedV1.CDC.ForceOrderedOperations {
+		t.Error("cdc.forceOrderedOperations was not preserved")
+	}
+	if updatedV1.Backfill.Local.RampUp.MaxQps != 25000 {
+		t.Errorf("backfill.local.rampUp.maxQps = %v, want 25000 preserved", updatedV1.Backfill.Local.RampUp.MaxQps)
+	}
+	if updatedV1.Logging.Level != "warn" || updatedV1.Logging.File != "/var/log/firesync.log" {
+		t.Errorf("logging level/file clobbered: %+v", updatedV1.Logging)
+	}
+	if updatedV1.Verify == nil || updatedV1.Verify.Enabled || updatedV1.Verify.SampleSize != 1000 {
+		t.Errorf("verify block clobbered: %+v", updatedV1.Verify)
+	}
+	// Explicit emptyFieldName=dlq must be preserved, while unset longNestedFieldName is added monotonically.
+	if updatedV1.Schema.Transforms.Fields.EmptyFieldName.Action != config.TransformActionDLQ {
+		t.Errorf("explicit emptyFieldName=dlq overwritten: %+v", updatedV1.Schema.Transforms.Fields.EmptyFieldName)
+	}
+	if updatedV1.Schema.Transforms.Fields.LongNestedFieldName == nil ||
+		updatedV1.Schema.Transforms.Fields.LongNestedFieldName.Action != config.TransformActionStringifyParent {
+		t.Errorf("expected longNestedFieldName=stringify_parent added: %+v", updatedV1.Schema.Transforms.Fields)
+	}
+
+	// 2. Offline assess status --config <v1.yaml> --apply-config must succeed even when secret files do not exist on disk.
+	if err := os.Remove(srcSecretFile); err != nil {
+		t.Fatalf("remove src secret file: %v", err)
+	}
+	if err := os.Remove(dstSecretFile); err != nil {
+		t.Fatalf("remove dst secret file: %v", err)
+	}
+	var offOut, offErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"status",
+		"--input", capPath,
+		"--config", cfgPath,
+		"--target-vcpus", "32",
+		"--target-memory-gb", "128",
+		"--apply-config",
+	}, RuntimeOptions{
+		Stdout:         &offOut,
+		Stderr:         &offErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(4, 8, 100, 65536),
+	})
+	if err != nil {
+		t.Fatalf("offline assess status --config v1.yaml --apply-config without local secret files failed: %v", err)
+	}
+	if !strings.Contains(offOut.String(), "Config Applied : "+cfgPath) {
+		t.Errorf("expected Config Applied output:\n%s", offOut.String())
+	}
+}
+
+func TestAssessStatus_PreExistingSavedReportWithoutConfigV1(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, ".firesync")
+	capPath := filepath.Join(dir, "cap.json")
+	if err := collector.WriteCaptureJSON(capPath, sampleRecommendFixtureCapture(false)); err != nil {
+		t.Fatalf("write capture: %v", err)
+	}
+
+	// Seed a saved report with ConfigRecommended=true and ConfigRecommendation != nil,
+	// simulating a pre-v1 report whose ConfigV1 field is nil.
+	var startOut, startErr bytes.Buffer
+	if err := RunWithOptions(context.Background(), []string{
+		"start",
+		"--uri", "mongodb://src.example.com:27017/?tls=true",
+		"--recommend-config",
+		"--out", capPath,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &startOut,
+		Stderr:         &startErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+		CollectorFunc: func(_ context.Context, opts collector.Options) (*schema.WorkloadCapture, error) {
+			cap := sampleRecommendFixtureCapture(false)
+			if err := collector.WriteCaptureJSON(opts.OutputPath, cap); err != nil {
+				return nil, err
+			}
+			return cap, nil
+		},
+	}); err != nil {
+		t.Fatalf("seed assess start: %v", err)
+	}
+
+	store := reportstore.New(stateDir)
+	savedRep, savedPath, err := store.Latest()
+	if err != nil {
+		t.Fatalf("store.Latest(): %v", err)
+	}
+	savedRep.ConfigRecommendation.ConfigV1 = nil
+	rawRep, err := json.MarshalIndent(savedRep, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal report without ConfigV1: %v", err)
+	}
+	if err := os.WriteFile(savedPath, rawRep, 0o600); err != nil {
+		t.Fatalf("overwrite saved report: %v", err)
+	}
+
+	// 1. With linked capture present, assess status --report-id <id> --config-out re-evaluates ConfigV1 cleanly.
+	outYAML := filepath.Join(dir, "generated.yaml")
+	var stOut, stErr bytes.Buffer
+	if err := RunWithOptions(context.Background(), []string{
+		"status",
+		"--report-id", savedRep.ReportID,
+		"--config-out", outYAML,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &stOut,
+		Stderr:         &stErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+	}); err != nil {
+		t.Fatalf("assess status --report-id --config-out on pre-v1 saved report failed: %v", err)
+	}
+	if _, isYAML, err := config.LoadConfigV1Raw(outYAML); err != nil || !isYAML {
+		t.Fatalf("generated config-out YAML invalid: isYAML=%v err=%v", isYAML, err)
+	}
+
+	// 2. When linked capture is gone and ConfigV1 is nil:
+	//    (a) bare `assess status --report-id <id> --recommend-config` MUST still succeed and preserve saved sizing,
+	//    (b) `--config-out` and v1 `--apply-config` MUST return an actionable linked-capture error rather than "config must not be nil".
+	if err := os.Remove(capPath); err != nil {
+		t.Fatalf("remove linked capture: %v", err)
+	}
+
+	var viewOut, viewErr bytes.Buffer
+	if err := RunWithOptions(context.Background(), []string{
+		"status",
+		"--report-id", savedRep.ReportID,
+		"--recommend-config",
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &viewOut,
+		Stderr:         &viewErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(2, 4, 50, 1024), // different viewer host must not overwrite saved sizing
+	}); err != nil {
+		t.Fatalf("bare assess status --report-id --recommend-config on pre-v1 saved report without capture failed: %v", err)
+	}
+	if !strings.Contains(viewOut.String(), "8 vCPU") {
+		t.Errorf("expected bare --recommend-config to preserve saved 8 vCPU sizing, got:\n%s", viewOut.String())
+	}
+
+	outYAML2 := filepath.Join(dir, "generated2.yaml")
+	var failOut, failErr bytes.Buffer
+	err = RunWithOptions(context.Background(), []string{
+		"status",
+		"--report-id", savedRep.ReportID,
+		"--config-out", outYAML2,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &failOut,
+		Stderr:         &failErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+	})
+	if err == nil || strings.Contains(err.Error(), "config must not be nil") || !strings.Contains(err.Error(), "linked capture") {
+		t.Errorf("expected actionable linked-capture error for missing ConfigV1 --config-out, got: %v", err)
+	}
+
+	v1CfgPath := filepath.Join(dir, "existing_v1.yaml")
+	if err := os.WriteFile(v1CfgPath, []byte("schemaVersion: 1\nschema:\n  databasePairs:\n    - source: {connectionStringFile: /run/secrets/src, database: shop}\n      target: {connectionStringFile: /run/secrets/dst, database: shop-fs}\n"), 0o600); err != nil {
+		t.Fatalf("write existing v1 yaml: %v", err)
+	}
+	failOut.Reset()
+	failErr.Reset()
+	err = RunWithOptions(context.Background(), []string{
+		"status",
+		"--report-id", savedRep.ReportID,
+		"--config", v1CfgPath,
+		"--apply-config",
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &failOut,
+		Stderr:         &failErr,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+	})
+	if err == nil || !strings.Contains(err.Error(), "linked capture") {
+		t.Errorf("expected actionable linked-capture error for missing ConfigV1 v1 --apply-config, got: %v", err)
+	}
+}
+
+func TestAssessStatus_ApplyConfigV1JSONPreservesJSONFormat(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	capPath := filepath.Join(dir, "cap.json")
+	if err := collector.WriteCaptureJSON(capPath, sampleRecommendFixtureCapture(false)); err != nil {
+		t.Fatalf("write capture: %v", err)
+	}
+	v1JSONPath := filepath.Join(dir, "firesync_config.json")
+	initialJSON := `{
+  "schemaVersion": 1,
+  "schema": {
+    "stateDir": "./json-state",
+    "databasePairs": [
+      {
+        "source": { "connectionStringFile": "/run/secrets/src_json", "database": "shop" },
+        "target": { "connectionStringFile": "/run/secrets/dst_json", "database": "shop-fs" }
+      }
+    ]
+  },
+  "backfill": {
+    "runner": "local",
+    "local": { "workers": 1 }
+  }
+}
+`
+	if err := os.WriteFile(v1JSONPath, []byte(initialJSON), 0o600); err != nil {
+		t.Fatalf("write v1 json: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := RunWithOptions(context.Background(), []string{
+		"status",
+		"--input", capPath,
+		"--config", v1JSONPath,
+		"--apply-config",
+	}, RuntimeOptions{
+		Stdout:         &out,
+		Stderr:         &errBuf,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+	}); err != nil {
+		t.Fatalf("assess status --config v1.json --apply-config: %v", err)
+	}
+
+	raw, err := os.ReadFile(v1JSONPath)
+	if err != nil {
+		t.Fatalf("read updated v1 json: %v", err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "{") {
+		t.Fatalf("expected v1 JSON format preserved (starts with '{'), got:\n%s", trimmed)
+	}
+	updatedV1, isYAML, err := config.LoadConfigV1Raw(v1JSONPath)
+	if err != nil || isYAML || updatedV1 == nil {
+		t.Fatalf("LoadConfigV1Raw(updated v1 json) = (v1=%v, isYAML=%v, err=%v), want JSON v1", updatedV1, isYAML, err)
+	}
+	if updatedV1.Schema.DatabasePairs[0].Source.ConnectionStringFile != "/run/secrets/src_json" ||
+		updatedV1.Schema.StateDir != "./json-state" {
+		t.Errorf("v1 JSON apply clobbered schema fields: %+v", updatedV1.Schema)
+	}
+}
+
+func TestAssessStart_ConfigV1AllowInsecureTransportFlags(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, ".firesync")
+
+	// 1. v1 config with allowInsecureTransport: true and plaintext inline URI MUST fail when CLI passes --allow-insecure-transport=false.
+	cfgInsecureTrue := filepath.Join(dir, "insecure_true.yaml")
+	if err := os.WriteFile(cfgInsecureTrue, []byte(`schemaVersion: 1
+allowInsecureTransport: true
+schema:
+  databasePairs:
+    - source:
+        connectionString: mongodb://localhost:27017/
+        database: shop
+      target:
+        connectionString: mongodb://localhost:27018/
+        database: shop-fs
+`), 0o600); err != nil {
+		t.Fatalf("write insecure_true.yaml: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	err := RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgInsecureTrue,
+		"--uri", "mongodb://src.example.com:27017/?tls=true",
+		"--allow-insecure-transport=false",
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout: &out,
+		Stderr: &errBuf,
+		Getenv: func(string) string { return "" },
+		CollectorFunc: func(context.Context, collector.Options) (*schema.WorkloadCapture, error) {
+			t.Fatal("collector must not be called when --allow-insecure-transport=false rejects plaintext v1 config")
+			return nil, nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "transport security policy") {
+		t.Errorf("expected transport security policy error for --allow-insecure-transport=false, got: %v", err)
+	}
+
+	// 2. v1 config with plaintext inline URI and allowInsecureTransport omitted MUST succeed with --allow-insecure-transport
+	//    AND preserve loadedConfigV1 (carrying target.database and stateDir into generated --config-out).
+	cfgPlain := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(cfgPlain, []byte(`schemaVersion: 1
+schema:
+  stateDir: ./dev-state
+  databasePairs:
+    - source:
+        connectionString: mongodb://localhost:27017/
+        database: shop
+      target:
+        connectionString: mongodb://localhost:27018/
+        database: dev-shop-fs
+`), 0o600); err != nil {
+		t.Fatalf("write plain.yaml: %v", err)
+	}
+	outYAML := filepath.Join(dir, "dev_out.yaml")
+	capPath := filepath.Join(dir, "dev_cap.json")
+	out.Reset()
+	errBuf.Reset()
+	err = RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgPlain,
+		"--allow-insecure-transport",
+		"--config-out", outYAML,
+		"--out", capPath,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &out,
+		Stderr:         &errBuf,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+		CollectorFunc: func(_ context.Context, opts collector.Options) (*schema.WorkloadCapture, error) {
+			if !opts.AllowInsecureTransport {
+				t.Errorf("expected collector AllowInsecureTransport=true")
+			}
+			cap := sampleRecommendFixtureCapture(false)
+			if err := collector.WriteCaptureJSON(opts.OutputPath, cap); err != nil {
+				return nil, err
+			}
+			return cap, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("assess start --config plain.yaml --allow-insecure-transport failed: %v", err)
+	}
+	genV1, isYAML, err := config.LoadConfigV1Raw(outYAML)
+	if err != nil || !isYAML || genV1 == nil {
+		t.Fatalf("LoadConfigV1Raw(dev_out.yaml) = (v1=%v, isYAML=%v, err=%v)", genV1, isYAML, err)
+	}
+	if genV1.Schema.StateDir != "./dev-state" || genV1.Schema.DatabasePairs[0].Target.Database != "dev-shop-fs" {
+		t.Errorf("loadedConfigV1 was dropped under --allow-insecure-transport=true: stateDir=%q target.database=%q",
+			genV1.Schema.StateDir, genV1.Schema.DatabasePairs[0].Target.Database)
+	}
+}
+
+func TestAssessStart_ConfigV1ReadOnlyDoesNotRequireTargetSecretFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, ".firesync")
+	capPath := filepath.Join(dir, "cap.json")
+	srcSecretFile := filepath.Join(dir, "src_uri")
+	if err := os.WriteFile(srcSecretFile, []byte("mongodb+srv://rouser:ropass@cluster0.example.mongodb.net/\n"), 0o600); err != nil {
+		t.Fatalf("write src secret file: %v", err)
+	}
+
+	cfgPath := filepath.Join(dir, "starter.yaml")
+	yamlBody := `schemaVersion: 1
+schema:
+  databasePairs:
+    - source:
+        connectionStringFile: ` + srcSecretFile + `
+        database: shop
+      target:
+        connectionStringFile: /nonexistent/path/target_firestore_uri
+        database: shop-fs
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("write starter.yaml: %v", err)
+	}
+
+	var gotURI string
+	var out, errBuf bytes.Buffer
+	err := RunWithOptions(context.Background(), []string{
+		"start",
+		"--config", cfgPath,
+		"--out", capPath,
+		"--state-dir", stateDir,
+	}, RuntimeOptions{
+		Stdout:         &out,
+		Stderr:         &errBuf,
+		Getenv:         func(string) string { return "" },
+		DetectHostFunc: fixedHostDetector(8, 32, 200, 65536),
+		CollectorFunc: func(_ context.Context, opts collector.Options) (*schema.WorkloadCapture, error) {
+			gotURI = opts.URI
+			cap := sampleRecommendFixtureCapture(false)
+			if err := collector.WriteCaptureJSON(opts.OutputPath, cap); err != nil {
+				return nil, err
+			}
+			return cap, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("read-only assess start --config starter.yaml with missing target.connectionStringFile failed: %v", err)
+	}
+	if !strings.Contains(gotURI, "cluster0.example.mongodb.net") {
+		t.Errorf("expected resolved source URI from source.connectionStringFile, got %q", gotURI)
 	}
 }

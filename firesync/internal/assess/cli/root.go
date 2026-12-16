@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -641,15 +642,75 @@ type resolvedConfigMeta struct {
 	allowInsecureTransport bool
 	fullDocumentMode       string
 	loadedConfig           *config.Config
+	loadedConfigV1         *config.ConfigV1
+}
+
+type loadedAssessConfig struct {
+	v1     *config.ConfigV1
+	legacy *config.Config
+	isYAML bool
+}
+
+// loadAssessConfig loads either a schemaVersion 1 YAML/JSON config (without expanding
+// external connectionStringFile secrets) or a legacy unversioned JSON config,
+// applying opts consistently across both formats.
+func loadAssessConfig(cfgPath string, opts config.LoadOptions) (loadedAssessConfig, error) {
+	v1Cfg, isYAML, err := config.LoadConfigV1RawWithOptions(cfgPath, opts)
+	if err != nil {
+		return loadedAssessConfig{}, err
+	}
+	if v1Cfg != nil {
+		return loadedAssessConfig{v1: v1Cfg, isYAML: isYAML}, nil
+	}
+	legacyCfg, err := config.LoadConfigWithOptions(cfgPath, opts)
+	if err != nil {
+		return loadedAssessConfig{}, err
+	}
+	return loadedAssessConfig{legacy: legacyCfg}, nil
 }
 
 func resolveConfigSource(cfgPath, currentURI string, currentDBs []string, allowInsecureFlag *bool) (resolvedConfigMeta, error) {
-	cfg, err := config.LoadConfigWithOptions(cfgPath, config.LoadOptions{
+	loadOpts := config.LoadOptions{
 		AllowInsecureTransport: allowInsecureFlag,
-	})
+	}
+	loaded, err := loadAssessConfig(cfgPath, loadOpts)
 	if err != nil {
 		return resolvedConfigMeta{}, usageErrorf("load --config %q: %w", cfgPath, err)
 	}
+	if loaded.v1 != nil {
+		// For schemaVersion 1, resolve only the source URI (if not already provided by
+		// --uri/MONGO_URI) so read-only assess start never requires target.connectionStringFile
+		// to exist locally unless --probe-writes explicitly connects to target Firestore.
+		resolvedURI := currentURI
+		if resolvedURI == "" {
+			var srcErr error
+			resolvedURI, srcErr = config.ResolveSourceURIForV1(loaded.v1, filepath.Dir(cfgPath))
+			if srcErr != nil {
+				return resolvedConfigMeta{}, usageErrorf("load --config %q: %w", cfgPath, srcErr)
+			}
+		}
+		resolvedDBs := currentDBs
+		if len(resolvedDBs) == 0 {
+			for _, pair := range loaded.v1.Schema.DatabasePairs {
+				if db := strings.TrimSpace(pair.Source.Database); db != "" {
+					resolvedDBs = append(resolvedDBs, db)
+				}
+			}
+		}
+		fdm := config.FullDocumentModeUpdateLookup
+		if loaded.v1.CDC != nil && loaded.v1.CDC.FullDocumentMode != "" {
+			fdm = loaded.v1.CDC.FullDocumentMode
+		}
+		return resolvedConfigMeta{
+			uri:                    resolvedURI,
+			dbs:                    resolvedDBs,
+			allowInsecureTransport: loaded.v1.AllowInsecureTransport,
+			fullDocumentMode:       fdm,
+			loadedConfigV1:         loaded.v1,
+		}, nil
+	}
+
+	cfg := loaded.legacy
 	if len(cfg.DatabasePairs) == 0 {
 		return resolvedConfigMeta{}, usageErrorf("--config %q contains no databasePairs", cfgPath)
 	}
@@ -688,6 +749,7 @@ func resolveConfigSource(cfgPath, currentURI string, currentDBs []string, allowI
 		allowInsecureTransport: cfg.AllowInsecureTransport,
 		fullDocumentMode:       cfg.FullDocumentMode,
 		loadedConfig:           cfg,
+		loadedConfigV1:         loaded.v1,
 	}, nil
 }
 

@@ -220,6 +220,9 @@ func Evaluate(cap *schema.WorkloadCapture, opts Options) *Result {
 
 	res.ResourceBudget = budget
 	res.Config = cfg
+	v1Cfg, v1Advisories := buildRecommendedConfigV1(cap, ew, cfg, opts)
+	res.ConfigV1 = v1Cfg
+	res.Advisories = append(res.Advisories, v1Advisories...)
 	res.RecommendedVM = adviseVMSize(wp, host)
 	res.ParameterRationale = buildParameterRationales(cfg, wp, host, budget, impact)
 	res.Advisories = append(res.Advisories, buildOperationalAdvisories(cap, wp, host, budget, res.RecommendedVM)...)

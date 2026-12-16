@@ -80,7 +80,7 @@ func recommendFlags() []ucli.Flag {
 		&ucli.StringFlag{
 			Name:  "config-out",
 			Local: true,
-			Usage: "Write a new 0600 starter FireSync config JSON file with placeholder credentials (implies --recommend-config)",
+			Usage: "Write a new 0600 starter FireSync schemaVersion 1 config file (YAML by default, or JSON if path ends with .json) with connectionStringFile placeholders (implies --recommend-config)",
 		},
 		&ucli.BoolFlag{
 			Name:  "apply-config",
@@ -218,6 +218,7 @@ type recommendExecutionContext struct {
 	CLIOpts                RecommendCLIOptions
 	ConfigPath             string
 	ExistingConfig         *config.Config
+	ExistingConfigV1       *config.ConfigV1
 	SourceURIHint          string
 	AllowInsecureTransport bool
 	RT                     RuntimeOptions
@@ -271,6 +272,7 @@ func evaluateRecommendation(ec recommendExecutionContext) (*recommend.Result, er
 		SourceURIHint:          ec.SourceURIHint,
 		AllowInsecureTransport: ec.AllowInsecureTransport,
 		ExistingConfig:         ec.ExistingConfig,
+		ExistingConfigV1:       ec.ExistingConfigV1,
 		IndexSupportFn:         idxFn,
 		IDTypeSupportedFn:      idFn,
 	})
@@ -283,7 +285,8 @@ func persistRecommendedConfig(rec *recommend.Result, opts RecommendCLIOptions, c
 	}
 	if opts.ConfigOutPath != "" {
 		cleanOut := filepath.Clean(opts.ConfigOutPath)
-		if err := recommend.WriteConfigFile(cleanOut, &rec.Config, opts.Overwrite, false); err != nil {
+		header := recommend.FormatConfigV1CommentHeader(rec)
+		if err := recommend.WriteConfigV1File(cleanOut, rec.ConfigV1, header, opts.Overwrite, false); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				return wrapUsageError(err)
 			}
@@ -298,17 +301,32 @@ func persistRecommendedConfig(rec *recommend.Result, opts RecommendCLIOptions, c
 		if captureAnonymized {
 			return usageErrorf("--apply-config cannot be applied from an anonymized capture (contains hashed database/collection names)")
 		}
-		// Always load fresh from disk without CLI --allow-insecure-transport mutation
-		// so a transient CLI flag can never silently weaken transport security on disk.
-		existing, err := config.LoadConfig(cfgPath)
-		if err != nil {
-			return usageErrorf("load --config %q for --apply-config: %w", cfgPath, err)
+		cleanCfg := filepath.Clean(cfgPath)
+		// Inspect on-disk format first without CLI --allow-insecure-transport mutation
+		// and without expanding connectionStringFile secrets into memory.
+		loaded, rerr := loadAssessConfig(cfgPath, config.LoadOptions{})
+		if rerr != nil {
+			return usageErrorf("load --config %q for --apply-config: %w", cfgPath, rerr)
 		}
-		merged, diffs, err := recommend.MergeIntoExistingConfig(existing, rec)
+		if loaded.v1 != nil {
+			mergedV1, diffs, err := recommend.MergeIntoExistingConfigV1(loaded.v1, rec)
+			if err != nil {
+				return err
+			}
+			if err := recommend.WriteConfigV1FileWithFormat(cleanCfg, mergedV1, !loaded.isYAML, "", true, true); err != nil {
+				return fmt.Errorf("apply config to %q: %w", cleanCfg, err)
+			}
+			rec.ConfigOutPath = ""
+			rec.ConfigApplied = true
+			rec.AppliedChanges = diffs
+			return nil
+		}
+
+		// Legacy unversioned JSON config path (preserved for backwards compatibility).
+		merged, diffs, err := recommend.MergeIntoExistingConfig(loaded.legacy, rec)
 		if err != nil {
 			return err
 		}
-		cleanCfg := filepath.Clean(cfgPath)
 		if err := recommend.WriteConfigFile(cleanCfg, merged, true, true); err != nil {
 			return fmt.Errorf("apply config to %q: %w", cleanCfg, err)
 		}

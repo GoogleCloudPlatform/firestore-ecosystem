@@ -283,7 +283,7 @@ func (r *ClientLevelReplicator) startReplication(ctx context.Context, globalResu
 		}
 
 		// Build a zero-JS, loopless FNV-inspired BSON aggregation pipeline stage with server-side database & collection filtering
-		pipeline := BuildPartitionPipeline(i, r.config.IncrementalStreamPartitions, pair.Source.Database, pair.Target.Collections)
+		pipeline := BuildPartitionPipelineWithExcludes(i, r.config.IncrementalStreamPartitions, pair.Source.Database, pair.Target.Collections, pair.Target.ExcludeCollections)
 		r.log.Infof("[Partition %d/%d] Creating client-level change stream (ResumeToken: %v)", i+1, r.config.IncrementalStreamPartitions, token != nil)
 
 		stream, err := r.sourceDB.CreateClientLevelChangeStream(
@@ -344,6 +344,9 @@ func (r *ClientLevelReplicator) startReplication(ctx context.Context, globalResu
 		r.incrementalStatsManager,
 		r.DryRun,
 	)
+	if len(pair.Target.RenameCollections) > 0 {
+		distributor.SetRenameCollections(pair.Source.Database, pair.Target.RenameCollections)
+	}
 
 	if migrator != nil && ctx.Err() == nil {
 		migrator.setPairPhase(r.pairIndex, telemetry.PhaseStreamingCDC)
@@ -363,7 +366,7 @@ func (r *ClientLevelReplicator) resolveStartupCheckpoints(globalResumeToken inte
 	// Scan for any files matching: resumeToken-<db>-<coll>-partition-*-of-*.json
 	dir := filepath.Dir(globalResumeTokenPath)
 	files, err := os.ReadDir(dir)
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to read checkpoint directory %s: %w", dir, err)
 	}
 
@@ -685,6 +688,15 @@ func (r *ClientLevelReplicator) runInitialMigration(ctx context.Context, initial
 
 	if criticalErr != nil {
 		return false, criticalErr
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	if migrator != nil && len(pair.Target.AfterBackfillIndexes) > 0 {
+		if err := migrator.syncAfterBackfillIndexes(ctx, r.sourceDB, r.targetDB, pair); err != nil {
+			r.log.Warnf("Post-backfill index sync encountered issues: %v", err)
+		}
 	}
 
 	initialMigrationDuration := time.Since(initialMigrationStart)

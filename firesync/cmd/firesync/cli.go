@@ -66,6 +66,7 @@ type cliOptions struct {
 	ConfigPath                string
 	Mode                      config.Mode
 	LogLevel                  string
+	LogLevelSet               bool
 	LogFile                   string
 	CDCStartTimestamp         *primitive.Timestamp
 	FullDocumentMode          string
@@ -117,8 +118,11 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 
 	var allowNonLoopbackFlag *bool
 	var allowInsecureTransportFlag *bool
+	var logLevelSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case flagLogLevel:
+			logLevelSet = true
 		case flagTelemetryAllowNonLoopback:
 			v := *telemetryAllowNonLoopback
 			allowNonLoopbackFlag = &v
@@ -180,6 +184,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 		ConfigPath:                *configPath,
 		Mode:                      mode,
 		LogLevel:                  logLevel,
+		LogLevelSet:               logLevelSet,
 		LogFile:                   *logFile,
 		CDCStartTimestamp:         cdcStartTime,
 		FullDocumentMode:          fullDocMode,
@@ -206,7 +211,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "        Run '%s %s --help' for subcommand options.\n", programName, subcommandAssess)
 	fmt.Fprintf(w, "Options:\n")
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
-	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
+	fmt.Fprintf(w, "        Path to configuration file (schemaVersion 1 YAML/JSON or legacy JSON; default %q)\n", config.DefaultConfigPath)
 	fmt.Fprintf(w, "  -%s string\n", flagMode)
 	fmt.Fprintf(w, "        Operation mode: '%s', '%s', '%s', or '%s' (default %q)\n",
 		config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken, config.ModeBackfillOnly)
