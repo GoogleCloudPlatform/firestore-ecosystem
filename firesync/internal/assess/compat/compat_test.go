@@ -498,3 +498,135 @@ func TestEvaluateWithMatrix_CustomNilAndAtlasSearchIsolation(t *testing.T) {
 		t.Errorf("EvaluateWithMatrix(cap, nil) = %+v, want fallback default matrix result", nilRes)
 	}
 }
+
+func TestMatrix_IsSupportedIndex(t *testing.T) {
+	t.Parallel()
+
+	m, err := DefaultMatrix()
+	if err != nil {
+		t.Fatalf("DefaultMatrix: %v", err)
+	}
+
+	tooManyFields := make([]string, 101)
+	for i := range tooManyFields {
+		tooManyFields[i] = "f"
+	}
+
+	cases := []struct {
+		name    string
+		matrix  *Matrix
+		idx     schema.IndexCapture
+		wantOK  bool
+		wantSub string
+	}{
+		{
+			name:   "supported compound asc/desc",
+			matrix: m,
+			idx:    schema.IndexCapture{Name: "a_1_b_-1", KeyFields: []string{"a", "b"}, KeyTypes: []string{"asc", "desc"}},
+			wantOK: true,
+		},
+		{
+			name:   "supported text and 2dsphere",
+			matrix: m,
+			idx:    schema.IndexCapture{Name: "geo_txt", KeyFields: []string{"loc"}, KeyTypes: []string{"2dsphere"}},
+			wantOK: true,
+		},
+		{
+			name:    "atlas search flag",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "search_1", IsAtlasSearch: true, KeyFields: []string{"body"}, KeyTypes: []string{"text"}},
+			wantOK:  false,
+			wantSub: "Atlas Search",
+		},
+		{
+			name:    "exceeds MaxFieldsPerIndex",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "wide", KeyFields: tooManyFields, KeyTypes: []string{"asc"}},
+			wantOK:  false,
+			wantSub: "101 fields",
+		},
+		{
+			name:    "wildcard key type",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "wild", KeyFields: []string{"$**"}, KeyTypes: []string{"wildcard"}},
+			wantOK:  false,
+			wantSub: "wildcard",
+		},
+		{
+			name:    "hashed key type",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "h", KeyFields: []string{"a"}, KeyTypes: []string{"hashed"}},
+			wantOK:  false,
+			wantSub: "hashed",
+		},
+		{
+			name:    "2d key type",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "g", KeyFields: []string{"loc"}, KeyTypes: []string{"2d"}},
+			wantOK:  false,
+			wantSub: "2d",
+		},
+		{
+			name:    "partial filter expression",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "p", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, HasPartialFilter: true},
+			wantOK:  false,
+			wantSub: "partialFilterExpression",
+		},
+		{
+			name:    "hidden option",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "hid", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, Hidden: true},
+			wantOK:  false,
+			wantSub: "hidden",
+		},
+		{
+			name:    "case-insensitive collation checked independently",
+			matrix:  &Matrix{IndexProperties: map[string]FeatureSpec{"collation": {Status: "supported"}, "collation_case_insensitive": {Status: "unsupported"}}},
+			idx:     schema.IndexCapture{Name: "ci", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, HasCaseInsensitiveCollation: true},
+			wantOK:  false,
+			wantSub: "case-insensitive",
+		},
+		{
+			name:   "plain collation allowed when only case-insensitive unsupported",
+			matrix: &Matrix{IndexProperties: map[string]FeatureSpec{"collation": {Status: "supported"}, "collation_case_insensitive": {Status: "unsupported"}}},
+			idx:    schema.IndexCapture{Name: "col", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, HasCollation: true},
+			wantOK: true,
+		},
+		{
+			name:    "storageEngine option",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "se", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, HasStorageEngine: true},
+			wantOK:  false,
+			wantSub: "storageEngine",
+		},
+		{
+			name:    "dropDups option",
+			matrix:  m,
+			idx:     schema.IndexCapture{Name: "dd", KeyFields: []string{"a"}, KeyTypes: []string{"asc"}, HasDropDups: true},
+			wantOK:  false,
+			wantSub: "dropDups",
+		},
+		{
+			name:    "nil matrix fallback rejects atlas_search",
+			matrix:  nil,
+			idx:     schema.IndexCapture{Name: "as", KeyFields: []string{"a"}, KeyTypes: []string{"atlas_search"}},
+			wantOK:  false,
+			wantSub: "atlas_search",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ok, reason := tc.matrix.IsSupportedIndex(tc.idx)
+			if ok != tc.wantOK {
+				t.Fatalf("IsSupportedIndex() = (%v, %q), want ok=%v", ok, reason, tc.wantOK)
+			}
+			if tc.wantSub != "" && !strings.Contains(reason, tc.wantSub) {
+				t.Errorf("reason = %q, want substring %q", reason, tc.wantSub)
+			}
+		})
+	}
+}

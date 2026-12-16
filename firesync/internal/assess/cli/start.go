@@ -27,8 +27,10 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/anonymize"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/reportstore"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 )
 
 // StartOptions holds parsed CLI options for `firesync assess start`.
@@ -54,6 +56,7 @@ type StartOptions struct {
 	MongoLogFilePath       string
 	SourceDir              string
 	CheckCompatibility     bool // Strictly gates compatibility report & extra compatibility collection
+	Recommend              RecommendCLIOptions
 	ProbeWrites            bool // Strictly opt-in target Firestore write probes (requires --config)
 	AnonymizeNames         bool
 	AnonymizeSalt          string
@@ -115,7 +118,7 @@ func startFlags() []ucli.Flag {
 			Name:  "duration",
 			Value: 1 * time.Hour,
 			Local: true,
-			Usage: "Total sampling duration (default 1h; defaults to 0s when --compatibility is set and --duration is omitted)",
+			Usage: "Total sampling duration (default 1h; defaults to 0s when --compatibility or --recommend-config is set and --duration is omitted)",
 		},
 		&ucli.DurationFlag{
 			Name:  "poll-interval",
@@ -214,19 +217,24 @@ func startFlags() []ucli.Flag {
 	}
 }
 
+func startCommandFlags() []ucli.Flag {
+	return append(startFlags(), recommendFlags()...)
+}
+
 func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 	return &ucli.Command{
 		Name:  "start",
-		Usage: "Run a read-only MongoDB preflight check, workload capture, and optional Firestore compatibility report",
-		Flags: startFlags(),
+		Usage: "Run a read-only MongoDB preflight check, workload capture, and optional Firestore compatibility or config recommendation report",
+		Flags: startCommandFlags(),
 		Action: func(ctx context.Context, cmd *ucli.Command) error {
 			rt := resolveRuntimeOptions(cmd, baseRT)
 			checkCompat := cmd.Bool("compatibility")
+			recOpts := parseRecommendCLIOptions(cmd)
 			dur := cmd.Duration("duration")
-			// When --compatibility is enabled and --duration is not explicitly set,
-			// default to instant metadata + $sample + compatibility evaluation (0s)
-			// instead of waiting 1 hour.
-			if checkCompat && !cmd.IsSet("duration") {
+			// When --compatibility or --recommend-config is enabled and --duration is not
+			// explicitly set, default to instant metadata + $sample evaluation (0s) instead
+			// of waiting 1 hour.
+			if (checkCompat || recOpts.Enabled()) && !cmd.IsSet("duration") {
 				dur = 0
 			}
 			return RunStart(ctx, StartOptions{
@@ -251,6 +259,7 @@ func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 				MongoLogFilePath:       cmd.String("mongo-log-file"),
 				SourceDir:              cmd.String("source-dir"),
 				CheckCompatibility:     checkCompat,
+				Recommend:              recOpts,
 				ProbeWrites:            cmd.Bool("probe-writes"),
 				AnonymizeNames:         cmd.Bool("anonymize-names"),
 				AnonymizeSalt:          cmd.String("anonymize-salt"),
@@ -282,6 +291,9 @@ func validateStartOptions(opts StartOptions, rt RuntimeOptions) error {
 			return usageErrorf("--probe-writes is not supported by this legacy driver build; run the main firesync binary")
 		}
 	}
+	if err := validateRecommendCLIOptions(opts.Recommend, opts.ConfigPath, opts.AnonymizeNames); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -309,6 +321,16 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	if err != nil {
 		return fail(err, "Export MONGO_URI or pass --uri / --config.")
 	}
+	if opts.Recommend.ApplyConfig {
+		// Pre-validate the on-disk --config without transient CLI --allow-insecure-transport
+		// mutation so plaintext configs fail fast before running a live capture.
+		if _, cerr := config.LoadConfig(opts.ConfigPath); cerr != nil {
+			return fail(
+				usageErrorf("validate --config %q for --apply-config (without CLI --allow-insecure-transport): %w", opts.ConfigPath, cerr),
+				"Enable TLS 1.2+ in --config or explicitly set \"allowInsecureTransport\": true in the config file before using --apply-config.",
+			)
+		}
+	}
 
 	logWriter := rt.Stderr
 	if !rt.allowsWarnLogs() {
@@ -316,6 +338,7 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	}
 
 	sharedRedactor := anonymize.New(opts.AnonymizeNames, opts.AnonymizeSalt)
+	var liveSourceCap *recommend.SourceClusterCapacity
 
 	collOpts := collector.Options{
 		URI:                    targetMeta.uri,
@@ -338,6 +361,10 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		LogFilePath:            opts.MongoLogFilePath,
 		SourceDir:              opts.SourceDir,
 		CheckCompatibility:     opts.CheckCompatibility,
+		CollectSourceCapacity:  opts.Recommend.Enabled(),
+		OnSourceCapacity: func(sc *recommend.SourceClusterCapacity) {
+			liveSourceCap = sc
+		},
 		AnonymizeNames:         opts.AnonymizeNames,
 		AnonymizeSalt:          opts.AnonymizeSalt,
 		Redactor:               sharedRedactor,
@@ -385,16 +412,28 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	}
 
 	report, err := buildAssessReport(capture, buildReportOptions{
-		CapturePath:        opts.OutputPath,
-		ConfigPath:         opts.ConfigPath,
-		FullDocumentMode:   targetMeta.fullDocumentMode,
-		CheckCompatibility: opts.CheckCompatibility,
-		ProbeWrites:        opts.ProbeWrites,
-		TargetProbes:       probeResults,
-		DeferNextActions:   true,
+		CapturePath:            opts.OutputPath,
+		ConfigPath:             opts.ConfigPath,
+		ExistingConfig:         targetMeta.loadedConfig,
+		SourceCapacity:         liveSourceCap,
+		SourceURIHint:          targetMeta.uri,
+		AllowInsecureTransport: targetMeta.allowInsecureTransport,
+		FullDocumentMode:       targetMeta.fullDocumentMode,
+		CheckCompatibility:     opts.CheckCompatibility,
+		Recommend:              opts.Recommend,
+		ProbeWrites:            opts.ProbeWrites,
+		TargetProbes:           probeResults,
+		DeferNextActions:       true,
+		RT:                     rt,
 	})
 	if err != nil {
 		return fail(err, "")
+	}
+
+	if report.ConfigRecommended && report.ConfigRecommendation != nil {
+		if perr := persistRecommendedConfig(report.ConfigRecommendation, opts.Recommend, opts.ConfigPath, capture.Anonymized); perr != nil {
+			return fail(perr, "Check --config-out / --apply-config path permissions or pass --overwrite to replace an existing file.")
+		}
 	}
 
 	store := reportstore.New(rt.StateDir)
@@ -433,13 +472,19 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 }
 
 type buildReportOptions struct {
-	CapturePath        string
-	ConfigPath         string
-	FullDocumentMode   string
-	CheckCompatibility bool
-	ProbeWrites        bool
-	TargetProbes       []compat.TargetProbeResult
-	DeferNextActions   bool
+	CapturePath            string
+	ConfigPath             string
+	ExistingConfig         *config.Config
+	SourceCapacity         *recommend.SourceClusterCapacity
+	SourceURIHint          string
+	AllowInsecureTransport bool
+	FullDocumentMode       string
+	CheckCompatibility     bool
+	Recommend              RecommendCLIOptions
+	ProbeWrites            bool
+	TargetProbes           []compat.TargetProbeResult
+	DeferNextActions       bool
+	RT                     RuntimeOptions
 }
 
 func redactTargetProbeResults(in []compat.TargetProbeResult, redactor *anonymize.Redactor) []compat.TargetProbeResult {
@@ -496,6 +541,23 @@ func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions)
 		}
 		report.Compatibility = compRes
 	}
+	if opts.Recommend.Enabled() {
+		recRes, err := evaluateRecommendation(recommendExecutionContext{
+			Capture:                capture,
+			SourceCapacity:         opts.SourceCapacity,
+			CLIOpts:                opts.Recommend,
+			ConfigPath:             opts.ConfigPath,
+			ExistingConfig:         opts.ExistingConfig,
+			SourceURIHint:          opts.SourceURIHint,
+			AllowInsecureTransport: opts.AllowInsecureTransport,
+			RT:                     opts.RT,
+		})
+		if err != nil {
+			return nil, err
+		}
+		report.ConfigRecommended = true
+		report.ConfigRecommendation = recRes
+	}
 	if !opts.DeferNextActions {
 		report.NextActions = buildNextActions(report)
 	}
@@ -535,6 +597,35 @@ func buildNextActions(report *compat.AssessReport) []compat.NextAction {
 			Command:     fmt.Sprintf("firesync -config=%s -mode=backfill-only -dry-run", report.ConfigPath),
 			Description: "Preview migration partitioning with a dry run before starting backfill.",
 		})
+	}
+	if report.ConfigRecommended && report.ConfigRecommendation != nil {
+		rec := report.ConfigRecommendation
+		capPath := strings.TrimSpace(report.CapturePath)
+		if capPath == "" {
+			capPath = "<workload_capture.json>"
+		}
+		switch {
+		case rec.ConfigOutPath != "":
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync -config=%s -mode=backfill-only -dry-run", rec.ConfigOutPath),
+				Description: "Fill in source/target credentials in the generated starter config, then run a dry-run backfill.",
+			})
+		case rec.ConfigApplied && report.ConfigPath != "":
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync -config=%s -mode=backfill-only -dry-run", report.ConfigPath),
+				Description: "Validate the updated configuration with a dry-run backfill.",
+			})
+		case report.ConfigPath != "":
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync assess status --input %s --config %s --apply-config", capPath, report.ConfigPath),
+				Description: "Apply the recommended tunables and transform flags into your existing FireSync config in place.",
+			})
+		default:
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync assess status --input %s --config-out ./mongodb_replication_config.json", capPath),
+				Description: "Write the recommended starter FireSync configuration file (0600 permissions).",
+			})
+		}
 	}
 	return actions
 }

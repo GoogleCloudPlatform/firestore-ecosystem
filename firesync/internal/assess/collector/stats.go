@@ -29,6 +29,11 @@ import (
 )
 
 func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, role string) (schema.NodeCounterSnapshot, error) {
+	snap, _, err := sampleServerStatusWithOptions(ctx, client, nodeID, role, false)
+	return snap, err
+}
+
+func sampleServerStatusWithOptions(ctx context.Context, client mongoclient.Client, nodeID, role string, collectCapacity bool) (schema.NodeCounterSnapshot, *nodeCapacitySample, error) {
 	sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
@@ -40,6 +45,15 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 			LegacyIsMaster bool   `bson:"ismaster"`
 			Secondary      bool   `bson:"secondary"`
 		} `bson:"repl"`
+		Connections struct {
+			Current   int64 `bson:"current,truncate"`
+			Available int64 `bson:"available,truncate"`
+		} `bson:"connections"`
+		WiredTiger *struct {
+			Cache struct {
+				MaxBytesConfigured int64 `bson:"maximum bytes configured,truncate"`
+			} `bson:"cache"`
+		} `bson:"wiredTiger"`
 		Opcounters struct {
 			Insert  int64 `bson:"insert,truncate"`
 			Query   int64 `bson:"query,truncate"`
@@ -78,11 +92,11 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 	if err != nil {
 		raw, err = client.RunCommandRaw(sctx, "admin", []mongoclient.KV{{Key: "serverStatus", Value: 1}})
 		if err != nil {
-			return schema.NodeCounterSnapshot{}, err
+			return schema.NodeCounterSnapshot{}, nil, err
 		}
 	}
 	if err := bson.Unmarshal(raw, &ss); err != nil {
-		return schema.NodeCounterSnapshot{}, err
+		return schema.NodeCounterSnapshot{}, nil, err
 	}
 
 	// Subtract MongoDB 4.4+ internal secondary mirrored reads (cache-warming traffic mirrored
@@ -115,7 +129,7 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 		}
 	}
 
-	return schema.NodeCounterSnapshot{
+	snap := schema.NodeCounterSnapshot{
 		Timestamp:           time.Now().UTC(),
 		NodeID:              nodeID,
 		Role:                liveRole,
@@ -134,7 +148,24 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 		DocsExamined:        ss.Metrics.QueryExecutor.ScannedObjects,
 		TTLDeletedDocuments: ss.Metrics.TTL.DeletedDocuments,
 		NetworkBytesOut:     ss.Network.BytesOut,
-	}, nil
+	}
+	var capSample *nodeCapacitySample
+	if collectCapacity {
+		s := nodeCapacitySample{}
+		if ss.Connections.Current > 0 {
+			s.ConnectionsCurrent = ss.Connections.Current
+		}
+		if ss.Connections.Available > 0 {
+			s.ConnectionsAvailable = ss.Connections.Available
+		}
+		if ss.WiredTiger != nil && ss.WiredTiger.Cache.MaxBytesConfigured > 0 {
+			s.WiredTigerCacheMaxBytes = ss.WiredTiger.Cache.MaxBytesConfigured
+		}
+		if s.ConnectionsCurrent > 0 || s.ConnectionsAvailable > 0 || s.WiredTigerCacheMaxBytes > 0 {
+			capSample = &s
+		}
+	}
+	return snap, capSample, nil
 }
 
 type topCollCounts struct {

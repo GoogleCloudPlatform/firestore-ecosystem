@@ -61,6 +61,7 @@ Everything else is optional. Unknown keys are rejected at startup, so check spel
 
 - **[Configuration Reference](docs/CONFIGURATION.md)**: every option with its default, plus examples for collection mapping, upserts, and index sync.
 - **[Production Configuration Template](docs/USER_GUIDE.md#production-configuration-template)**: a tuned starting point for large migrations.
+- **Automatic Configuration Recommendations**: run `./firesync assess start --recommend-config --config-out ./recommended_config.json` (or `--apply-config` with `--config`) to generate migration defaults sized to your VM, source MongoDB capacity, and workload. See [Pre-Migration Assessment](docs/ASSESS.md#migration-configuration-recommendations---recommend-config).
 
 ## Usage
 
@@ -129,21 +130,22 @@ Run `./firesync -help` for every option.
 rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
 ```
 
-**Assess source readiness, collect zero-PII workload telemetry, and optionally run Firestore compatibility checks before migrating.** Connect read-only (`secondaryPreferred`) to verify source prerequisites, capture storage, index, document shape, operation counters, query profiles, oplog window, and Change Stream metadata without storing document values or credentials. Pass `--compatibility` to enable Firestore Enterprise MongoDB 8.0 compatibility inspection and reporting:
+**Assess source readiness, collect zero-PII workload telemetry, check compatibility, and recommend migration config defaults.** Connect read-only (`secondaryPreferred`) to verify source prerequisites, capture storage, index, document shape, operation counters, query profiles, oplog window, and Change Stream metadata without storing document values or credentials. Pass `--compatibility` for Firestore Enterprise MongoDB 8.0 compatibility checks and `--recommend-config` (with optional `--config-out` or `--apply-config`) for VM- and workload-sized migration defaults:
 
 ```bash
 export MONGO_URI="mongodb+srv://readonly_user:password@cluster.example.mongodb.net/"
 ./firesync assess start --duration 24h --anonymize-names --checkpoint ./capture.jsonl --out ./workload_capture.json
-./firesync assess start --compatibility --config ./mongodb_replication_config.json
+./firesync assess start --compatibility --recommend-config --config-out ./recommended_config.json
+./firesync assess start --compatibility --config ./mongodb_replication_config.json --apply-config
 ./firesync assess status
 ```
 
-See [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md) for `--compatibility`, `--probe-writes`, local `ReportStore` (`./.firesync/reports/`), structured `--json` output, legacy MongoDB 2.6-4.2 driver builds (`legacy/mongo36` and `legacy/mongo26`), and required read-only privileges.
+See [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md) for `--compatibility`, `--recommend-config`, `--config-out`, `--apply-config`, `--probe-writes`, local `ReportStore` (`./.firesync/reports/`), structured `--json` output, legacy MongoDB 2.6-4.2 driver builds (`legacy/mongo36` and `legacy/mongo26`), and required read-only privileges.
 
 ## Documentation
 
 - [User Guide](docs/USER_GUIDE.md): production runbook, from pre-flight tests to cutover.
-- [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md): zero-PII `firesync assess` subcommand (`start`, `status`, `--compatibility`, `--probe-writes`), multi-version driver builds (MongoDB 2.6-9.0+), and sampling guidance.
+- [Pre-Migration Assessment and Workload Telemetry](docs/ASSESS.md): zero-PII `firesync assess` subcommand (`start`, `status`, `--compatibility`, `--recommend-config`, `--probe-writes`), multi-version driver builds (MongoDB 2.6-9.0+), and sampling guidance.
 - [Deploying on Compute Engine](docs/DEPLOYMENT_GCE.md): create a VM, give it access to Firestore, and build FireSync on it.
 - [VPC Networking and Security Guide](docs/NETWORKING_SECURITY.md): private-IP GCE VMs, Private Google Access, VPC peering/PSC, firewall rules, and TLS 1.2+ hardening.
 - [Configuration Reference](docs/CONFIGURATION.md): every option, with defaults and examples.

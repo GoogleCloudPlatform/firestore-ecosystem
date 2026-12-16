@@ -16,9 +16,8 @@ package collector
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/atomicfile"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
 
@@ -34,45 +33,5 @@ func WriteCaptureJSON(path string, capture *schema.WorkloadCapture) error {
 
 // WriteFileAtomic writes encoded bytes to path via a 0600 temp file + fsync + atomic rename.
 func WriteFileAtomic(path string, encoded []byte) error {
-	cleanPath := filepath.Clean(path)
-	dir := filepath.Dir(cleanPath)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			return err
-		}
-	} else {
-		dir = "."
-	}
-
-	tmp, err := os.CreateTemp(dir, ".firesync-assess-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, cleanPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return atomicfile.WriteReplace(path, encoded, 0o600)
 }

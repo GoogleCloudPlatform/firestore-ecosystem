@@ -30,6 +30,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/hostenv"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
@@ -118,6 +119,7 @@ type RuntimeOptions struct {
 	StateDir          string
 	TargetProbeRunner TargetProbeFunc
 	CollectorFunc     func(ctx context.Context, opts collector.Options) (*schema.WorkloadCapture, error)
+	DetectHostFunc    func(dir string) hostenv.HostProfile
 }
 
 func normalizeRuntime(rt RuntimeOptions) RuntimeOptions {
@@ -132,6 +134,9 @@ func normalizeRuntime(rt RuntimeOptions) RuntimeOptions {
 	}
 	if rt.CollectorFunc == nil {
 		rt.CollectorFunc = collector.Run
+	}
+	if rt.DetectHostFunc == nil {
+		rt.DetectHostFunc = hostenv.Detect
 	}
 	return rt
 }
@@ -263,12 +268,15 @@ EXAMPLES:
   # Fast zero-PII Firestore Enterprise compatibility & prerequisite check (defaults to --duration 0s)
   firesync assess start --compatibility --config ./mongodb_replication_config.json
 
+  # Recommend VM- & workload-tuned migration config defaults and write a 0600 starter config
+  firesync assess start --recommend-config --config-out ./mongodb_replication_config.json
+
   # Combined 24h workload capture + Firestore compatibility report + optional source code scan
   firesync assess start --compatibility --duration 24h --source-dir ./app --out ./workload_capture.json
 
-  # View the latest saved assessment report from ./.firesync/reports/ (or audit a capture file offline)
+  # View the latest saved assessment report from ./.firesync/reports/ (or resize offline for a larger VM)
   firesync assess status
-  firesync assess status --input ./workload_capture.json --compatibility --json
+  firesync assess status --input ./workload_capture.json --recommend-config --target-vcpus 32 --target-memory-gb 256
 
   # Generate a synthetic sample capture for dry runs
   firesync assess simulate --duration-hours 24 --out ./sample_capture.json`, mongoclient.CurrentDriverInfo().Summary())
@@ -632,6 +640,7 @@ type resolvedConfigMeta struct {
 	dbs                    []string
 	allowInsecureTransport bool
 	fullDocumentMode       string
+	loadedConfig           *config.Config
 }
 
 func resolveConfigSource(cfgPath, currentURI string, currentDBs []string, allowInsecureFlag *bool) (resolvedConfigMeta, error) {
@@ -678,6 +687,7 @@ func resolveConfigSource(cfgPath, currentURI string, currentDBs []string, allowI
 		dbs:                    resolvedDBs,
 		allowInsecureTransport: cfg.AllowInsecureTransport,
 		fullDocumentMode:       cfg.FullDocumentMode,
+		loadedConfig:           cfg,
 	}, nil
 }
 

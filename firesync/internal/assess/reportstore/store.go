@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/atomicfile"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
 )
 
@@ -46,6 +47,7 @@ type Summary struct {
 	ReportPath           string    `json:"report_path"`
 	CompatibilityChecked bool      `json:"compatibility_checked"`
 	CompatibilityStatus  string    `json:"compatibility_status,omitempty"`
+	ConfigRecommended    bool      `json:"config_recommended,omitempty"`
 	Blockers             int       `json:"blockers,omitempty"`
 	Warnings             int       `json:"warnings,omitempty"`
 }
@@ -233,6 +235,7 @@ func (s *Store) List() ([]Summary, error) {
 			GeneratedAt:          rep.GeneratedAt,
 			ReportPath:           p,
 			CompatibilityChecked: rep.CompatibilityChecked,
+			ConfigRecommended:    rep.ConfigRecommended,
 		}
 		if rep.Compatibility != nil {
 			sum.CompatibilityStatus = rep.Compatibility.Summary.Status
@@ -325,58 +328,7 @@ func splitReportKey(id string) (tsPart string, suffix int) {
 }
 
 // writeExclusiveAtomic writes data to a 0600 temp file and publishes it to path without
-// ever overwriting an existing file. It prefers os.Link + os.Remove (atomic and exclusive on
-// POSIX/Windows NTFS) and falls back to O_CREATE|O_EXCL when hard links are not permitted.
+// ever overwriting an existing file.
 func writeExclusiveAtomic(path string, data []byte) error {
-	clean := filepath.Clean(path)
-	dir := filepath.Dir(clean)
-	tmp, err := os.CreateTemp(dir, ".firesync-assess-report-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp report file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = os.Remove(tmpPath)
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	linkErr := os.Link(tmpPath, clean)
-	if linkErr == nil {
-		return nil
-	}
-	if errors.Is(linkErr, os.ErrExist) {
-		return linkErr
-	}
-	// Fallback for filesystems where hard links are disallowed: exclusive create without overwrite.
-	f, openErr := os.OpenFile(clean, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrExist) {
-			return openErr
-		}
-		return linkErr
-	}
-	if _, werr := f.Write(data); werr != nil {
-		_ = f.Close()
-		_ = os.Remove(clean)
-		return werr
-	}
-	if serr := f.Sync(); serr != nil {
-		_ = f.Close()
-		_ = os.Remove(clean)
-		return serr
-	}
-	return f.Close()
+	return atomicfile.WriteExclusive(path, data, 0o600)
 }

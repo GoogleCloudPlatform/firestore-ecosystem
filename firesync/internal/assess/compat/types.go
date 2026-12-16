@@ -17,6 +17,7 @@ package compat
 import (
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
 
@@ -140,12 +141,14 @@ type AssessReport struct {
 	ConfigPath           string                 `json:"config_path,omitempty"`
 	Anonymized           bool                   `json:"anonymized"`
 	CompatibilityChecked bool                   `json:"compatibility_checked"`
+	ConfigRecommended    bool                   `json:"config_recommended,omitempty"`
 	TargetWriteProbesRun bool                   `json:"target_write_probes_run"`
 	Cluster              schema.ClusterMetadata `json:"cluster"`
 	Prerequisites        []PrerequisiteCheck    `json:"prerequisites"`
 	CaptureSummary       CaptureSummary         `json:"capture_summary"`
 	PrivacyAudit         PrivacyAuditSummary    `json:"privacy_audit"`
 	Compatibility        *CompatibilityResult   `json:"compatibility,omitempty"`
+	ConfigRecommendation *recommend.Result      `json:"config_recommendation,omitempty"`
 	TargetProbes         []TargetProbeResult    `json:"target_probes,omitempty"`
 	Warnings             []string               `json:"warnings,omitempty"`
 	NextActions          []NextAction           `json:"next_actions,omitempty"`

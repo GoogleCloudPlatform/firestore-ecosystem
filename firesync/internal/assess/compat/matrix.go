@@ -21,7 +21,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
 
 //go:embed compat_matrix.json
@@ -100,4 +103,55 @@ func (m *Matrix) IsSupportedIDType(bsonType string) bool {
 		return m.supportedIDSet[bsonType]
 	}
 	return slices.Contains(m.SupportedIDTypes, bsonType)
+}
+
+// IsSupportedIndex reports whether idx can be synchronized directly to Firestore Enterprise
+// according to the embedded compatibility matrix, returning a short reason when unsupported.
+func (m *Matrix) IsSupportedIndex(idx schema.IndexCapture) (bool, string) {
+	if idx.IsAtlasSearch {
+		return false, "Atlas Search index is not supported"
+	}
+	maxFields := 100
+	if m != nil && m.Limits.MaxFieldsPerIndex > 0 {
+		maxFields = m.Limits.MaxFieldsPerIndex
+	}
+	if len(idx.KeyFields) > maxFields {
+		return false, fmt.Sprintf("index has %d fields (limit %d)", len(idx.KeyFields), maxFields)
+	}
+	for _, kt := range idx.KeyTypes {
+		key := strings.ToLower(strings.TrimSpace(kt))
+		if m != nil {
+			if spec, ok := m.IndexTypes[key]; ok && spec.Status != "supported" {
+				return false, fmt.Sprintf("index type %q (%s)", kt, spec.Status)
+			}
+		} else if key == "2d" || key == "hashed" || key == "wildcard" || key == "vector" || key == "atlas_search" {
+			return false, fmt.Sprintf("index type %q is unsupported", kt)
+		}
+	}
+	propUnsupported := func(prop string) bool {
+		if m == nil {
+			return true
+		}
+		spec, ok := m.IndexProperties[prop]
+		return ok && spec.Status != "supported"
+	}
+	if idx.HasPartialFilter && propUnsupported("partialFilterExpression") {
+		return false, "partialFilterExpression is not supported"
+	}
+	if idx.Hidden && propUnsupported("hidden") {
+		return false, "hidden index option is not supported"
+	}
+	if idx.HasCaseInsensitiveCollation && propUnsupported("collation_case_insensitive") {
+		return false, "case-insensitive index collation is not supported"
+	}
+	if idx.HasCollation && propUnsupported("collation") {
+		return false, "non-simple index collation is not supported"
+	}
+	if idx.HasStorageEngine && propUnsupported("storageEngine") {
+		return false, "storageEngine index option is not supported"
+	}
+	if idx.HasDropDups && propUnsupported("dropDups") {
+		return false, "dropDups index option is not supported"
+	}
+	return true, ""
 }

@@ -89,6 +89,7 @@ type captureSession struct {
 
 	capMu           sync.Mutex
 	capture         *schema.WorkloadCapture
+	capacitySamples []nodeCapacitySample
 	sensitiveTokens map[string]string
 	cpWriter        *checkpointWriter
 	cpWarnedOnce    bool
@@ -483,12 +484,15 @@ func (s *captureSession) takeSnapshot(sctx context.Context) {
 		s.capMu.Lock()
 		curRole := s.nodeRoles[nodeID]
 		s.capMu.Unlock()
-		snap, serr := sampleServerStatus(sctx, nc, nodeID, curRole)
+		snap, capSample, serr := sampleServerStatusWithOptions(sctx, nc, nodeID, curRole, s.opts.CollectSourceCapacity)
 		if serr != nil {
 			s.warnings.add(fmt.Sprintf("serverStatus failed on %s: %v", nodeID, serr))
 			continue
 		}
 		s.capMu.Lock()
+		if capSample != nil {
+			s.capacitySamples = append(s.capacitySamples, *capSample)
+		}
 		if prev, ok := s.lastSnapByNode[nodeID]; ok && snap.UptimeSeconds < prev.UptimeSeconds {
 			s.profileSelf.reset(nodeID)
 		}
@@ -719,6 +723,26 @@ func (s *captureSession) finalizeWindow(ctx context.Context) {
 	}
 
 	applyChangeStreamIndexFrequencies(s.capture.Collections, s.capture.ChangeStreamBursts)
+}
+
+func (s *captureSession) collectSourceCapacity(ctx context.Context) {
+	if !s.opts.CollectSourceCapacity {
+		return
+	}
+	capCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	s.capMu.Lock()
+	samples := append([]nodeCapacitySample(nil), s.capacitySamples...)
+	roles := make(map[string]string, len(s.nodeRoles))
+	for k, v := range s.nodeRoles {
+		roles[k] = v
+	}
+	s.capMu.Unlock()
+
+	srcCap := collectSourceClusterCapacity(capCtx, s.nodeClients, roles, s.client, samples)
+	if srcCap != nil && s.opts.OnSourceCapacity != nil {
+		s.opts.OnSourceCapacity(srcCap)
+	}
 }
 
 func (s *captureSession) collectQueryProfileAndActivity() {
