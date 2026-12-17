@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GoogleCloudPlatform/firestore-ecosystem/main/firesync/schemas/firesync-collections.v1.schema.json",
+  "title": "FireSync v1 External Collections Catalog",
+  "description": "Standalone schema for external collections files referenced by schema.collections.file in firesync-config.v1.schema.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional JSON Schema URI or relative path for editor autocomplete and CI validation."
+    },
+    "include": {
+      "type": "array",
+      "description": "Optional allowlist of source collection names. Omit to include all non-excluded collections.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "exclude": {
+      "type": "array",
+      "description": "Optional denylist of source collection names. Always wins over include.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "rename": {
+      "type": "object",
+      "description": "Optional source-to-target collection name overrides (omit for same-name copy). Only valid when backfilling (backfill.mode != \"disabled\"); rejected in CDC-only mode. All other config, index, DLQ, and verify references use source collection names; duplicate target names are invalid.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

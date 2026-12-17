@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GoogleCloudPlatform/firestore-ecosystem/main/firesync/schemas/firesync-indexes.v1.schema.json",
+  "title": "FireSync v1 External Indexes Catalog",
+  "description": "Standalone schema for external index files referenced by schema.indexes.file in firesync-config.v1.schema.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional JSON Schema URI or relative path for editor autocomplete and CI validation."
+    },
+    "include": {
+      "type": "array",
+      "description": "Explicit list of target index definitions.",
+      "items": {
+        "$ref": "#/$defs/indexSpec"
+      }
+    }
+  },
+  "$defs": {
+    "indexBuildTiming": {
+      "type": "string",
+      "enum": [
+        "beforeBackfill",
+        "afterBackfill",
+        "manual"
+      ],
+      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly)."
+    },
+    "indexKeyField": {
+      "type": "object",
+      "description": "Single ordered field entry in an index key specification.",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "order"
+      ],
+      "properties": {
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Field path to index."
+        },
+        "order": {
+          "enum": [
+            1,
+            -1,
+            "text",
+            "2dsphere"
+          ],
+          "description": "Index direction or type: 1 (ascending), -1 (descending), \"text\", or \"2dsphere\"."
+        }
+      }
+    },
+    "indexSpec": {
+      "type": "object",
+      "description": "Explicit target index definition for Firestore with MongoDB compatibility.",
+      "additionalProperties": false,
+      "required": [
+        "collection",
+        "name",
+        "key",
+        "buildTiming"
+      ],
+      "properties": {
+        "collection": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source collection name (even if renamed via collections.rename)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Index name."
+        },
+        "key": {
+          "type": "array",
+          "description": "Ordered array of index key fields (array preserves compound key order across decoding and canonical hashing).",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/indexKeyField"
+          }
+        },
+        "unique": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enforce uniqueness on the indexed field(s)."
+        },
+        "sparse": {
+          "type": "boolean",
+          "default": false,
+          "description": "Omit documents missing all indexed fields from the index."
+        },
+        "multikey": {
+          "type": "boolean",
+          "default": false,
+          "description": "Required explicitly in Firestore with MongoDB compatibility when indexing array fields (indexes do not auto-convert to multikey on write)."
+        },
+        "expireAfterSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "TTL expiration offset in seconds after the indexed Date field value (single-field only; maximum 1 TTL policy per collection; not used for query planning)."
+        },
+        "buildTiming": {
+          "$ref": "#/$defs/indexBuildTiming",
+          "description": "When to build this index: beforeBackfill, afterBackfill, or manual."
+        }
+      }
+    }
+  }
+}

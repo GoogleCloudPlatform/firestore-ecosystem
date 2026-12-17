@@ -1,0 +1,980 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GoogleCloudPlatform/firestore-ecosystem/main/firesync/schemas/firesync-config.v1.schema.json",
+  "title": "FireSync v1 Configuration",
+  "description": "Configuration schema (schemaVersion 1) for FireSync MongoDB-to-Firestore migrations, separating the immutable migration contract (schema) from mutable runtime tuning.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "schema"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional JSON Schema URI or relative path for editor autocomplete and CI validation."
+    },
+    "schemaVersion": {
+      "const": 1,
+      "description": "Configuration format version. Must be 1 for this schema."
+    },
+    "schema": {
+      "type": "object",
+      "description": "Immutable migration contract defining what data moves and how it is transformed. Credential paths/values, URI query parameters, catalog file paths, target.requireEmpty (preflight-only), and stateDir are excluded from schemaHash so credentials can rotate and state/catalog files can be relocated without triggering drift.",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "target"
+      ],
+      "properties": {
+        "migrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
+          "description": "Optional stable migration identifier (lowercase alphanumeric and hyphens, typically including a UTC timestamp such as \"orders-prod-20260412-143000z\"). If omitted, FireSync auto-generates \"<database>-<YYYYMMDD-HHMMSSz>-<short-uuid>\" on first run and freezes it in schema_snapshot.json. Used in logs, telemetry labels, and to namespace <stateDir>/<migrationId>/ when sharing a bucket."
+        },
+        "stateDir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "./.firesync",
+          "description": "Local directory path or Cloud Storage URI (gs://bucket/prefix) storing schema_snapshot.json, stage statuses, checkpoints, DLQ ledgers, and reports. Excluded from schemaHash."
+        },
+        "source": {
+          "$ref": "#/$defs/sourceEndpoint",
+          "description": "Source MongoDB connection and database (v1 migrates one database per config)."
+        },
+        "target": {
+          "$ref": "#/$defs/targetEndpoint",
+          "description": "Target Firestore (with MongoDB compatibility) connection, database, and fresh-start preflight guard."
+        },
+        "collections": {
+          "$ref": "#/$defs/collectionsConfig",
+          "description": "Collection selection (include/exclude) and optional source-to-target renames, inline or via external file."
+        },
+        "indexes": {
+          "$ref": "#/$defs/indexesConfig",
+          "description": "Target index catalog: explicit inline include list or external file."
+        },
+        "transforms": {
+          "$ref": "#/$defs/transformsConfig",
+          "description": "Deterministic document _id and field-name transformation rules shared across backfill, CDC, DLQ replay, and verify."
+        }
+      }
+    },
+    "indexes": {
+      "$ref": "#/$defs/indexRuntimeConfig",
+      "description": "Runtime orchestration mode for index builds."
+    },
+    "backfill": {
+      "$ref": "#/$defs/backfillConfig",
+      "description": "Orchestration mode, runner backend, and throughput/ramp-up tuning for initial bulk copy."
+    },
+    "cdc": {
+      "$ref": "#/$defs/cdcConfig",
+      "description": "Orchestration mode, optional CDC-only start position, partitioning, batching, and full-document strategy for live Change Data Capture."
+    },
+    "retry": {
+      "$ref": "#/$defs/retryConfig",
+      "description": "Transient write failure retry cap (exponential backoff and contention-isolating batch splitting are always enabled internally)."
+    },
+    "dlq": {
+      "$ref": "#/$defs/dlqConfig",
+      "description": "Dead-Letter Queue circuit-breaker policy for retryable/ and permanent/ ledgers under stateDir."
+    },
+    "logging": {
+      "$ref": "#/$defs/loggingConfig",
+      "description": "Log verbosity, optional log file output, and periodic progress summary interval."
+    },
+    "telemetry": {
+      "$ref": "#/$defs/telemetryConfig",
+      "description": "Optional HTTP live metrics server and periodic JSON metrics snapshot export."
+    },
+    "verify": {
+      "$ref": "#/$defs/verifyConfig",
+      "description": "Post-migration verification sampling, DLQ handling, and mismatch stop threshold."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "indexes"
+        ],
+        "properties": {
+          "indexes": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "automatic"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "backfill": {
+            "properties": {
+              "mode": {
+                "const": "automatic"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "cdc"
+        ],
+        "properties": {
+          "cdc": {
+            "type": "object",
+            "required": [
+              "startAt"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "backfill"
+        ],
+        "properties": {
+          "backfill": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "disabled"
+              }
+            }
+          },
+          "cdc": {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "automatic",
+                  "manual"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "backfill"
+        ],
+        "properties": {
+          "backfill": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "disabled"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "schema": {
+            "properties": {
+              "collections": {
+                "not": {
+                  "required": [
+                    "rename"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sourceEndpoint": {
+      "type": "object",
+      "description": "Source MongoDB connection and database. Credentials must be supplied via connectionStringFile (never plaintext in this config file). TLS/mTLS options belong in standard MongoDB URI query parameters; TLS 1.2+ is enforced unless the CLI flag --allow-insecure-transport is passed for local testing.",
+      "additionalProperties": false,
+      "required": [
+        "connectionStringFile",
+        "database"
+      ],
+      "properties": {
+        "connectionStringFile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to an owner-read-only local file containing the source MongoDB URI (supports credential rotation on reconnect without restart; can omit the database path so one cluster URI file can be shared across multiple DB configs)."
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source MongoDB database name."
+        }
+      }
+    },
+    "targetEndpoint": {
+      "type": "object",
+      "description": "Target Firestore (with MongoDB compatibility) connection, database, and fresh-start preflight guard. Credentials must be supplied via connectionStringFile (never plaintext in this config file).",
+      "additionalProperties": false,
+      "required": [
+        "connectionStringFile",
+        "database"
+      ],
+      "properties": {
+        "connectionStringFile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to an owner-read-only local file containing the target Firestore connection URI (supports credential rotation on reconnect without restart)."
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Target Firestore database ID."
+        },
+        "requireEmpty": {
+          "type": "boolean",
+          "default": true,
+          "description": "Startup preflight guard for fresh backfill starts (when schema_snapshot.json does not exist in stateDir). When true (default), FireSync fails closed if any target collection already contains documents; once started (including crash/resume and backfill-to-CDC overlap), FireSync always upserts on _id duplicates. When false, FireSync allows starting fresh over an already-populated target database and upserts matching _id values. Bypassed automatically on resume and in CDC-only mode (backfill.mode == \"disabled\"). Unique secondary-index E11000 collisions always route to dlq/permanent/."
+        }
+      }
+    },
+    "collectionsConfig": {
+      "type": "object",
+      "description": "Collection selection and optional source-to-target rename overrides. Specify either an external file path or inline rules (mutually exclusive). Resolved contents are hashed into schemaHash.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path (relative to this config file) or gs:// URI to a JSON file matching firesync-collections.v1.schema.json."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "include": {
+              "type": "array",
+              "description": "Optional allowlist of source collection names. Omit to include all non-excluded collections.",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "exclude": {
+              "type": "array",
+              "description": "Optional denylist of source collection names. Always wins over include.",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "rename": {
+              "type": "object",
+              "description": "Optional source-to-target collection name overrides (omit for same-name copy). Only valid when backfilling (backfill.mode != \"disabled\"); rejected in CDC-only mode. All other config, index, DLQ, and verify references use source collection names; duplicate target names are invalid.",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "indexBuildTiming": {
+      "type": "string",
+      "enum": [
+        "beforeBackfill",
+        "afterBackfill",
+        "manual"
+      ],
+      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly)."
+    },
+    "indexKeyField": {
+      "type": "object",
+      "description": "Single ordered field entry in an index key specification.",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "order"
+      ],
+      "properties": {
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Field path to index."
+        },
+        "order": {
+          "enum": [
+            1,
+            -1,
+            "text",
+            "2dsphere"
+          ],
+          "description": "Index direction or type: 1 (ascending), -1 (descending), \"text\", or \"2dsphere\"."
+        }
+      }
+    },
+    "indexSpec": {
+      "type": "object",
+      "description": "Explicit target index definition for Firestore with MongoDB compatibility.",
+      "additionalProperties": false,
+      "required": [
+        "collection",
+        "name",
+        "key",
+        "buildTiming"
+      ],
+      "properties": {
+        "collection": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source collection name (even if renamed via collections.rename)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Index name."
+        },
+        "key": {
+          "type": "array",
+          "description": "Ordered array of index key fields (array preserves compound key order across decoding and canonical hashing).",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/indexKeyField"
+          }
+        },
+        "unique": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enforce uniqueness on the indexed field(s)."
+        },
+        "sparse": {
+          "type": "boolean",
+          "default": false,
+          "description": "Omit documents missing all indexed fields from the index."
+        },
+        "multikey": {
+          "type": "boolean",
+          "default": false,
+          "description": "Required explicitly in Firestore with MongoDB compatibility when indexing array fields (indexes do not auto-convert to multikey on write)."
+        },
+        "expireAfterSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "TTL expiration offset in seconds after the indexed Date field value (single-field only; maximum 1 TTL policy per collection; not used for query planning)."
+        },
+        "buildTiming": {
+          "$ref": "#/$defs/indexBuildTiming",
+          "description": "When to build this index: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes for faster load), or manual (skipped unless targeted explicitly on CLI)."
+        }
+      }
+    },
+    "indexesConfig": {
+      "type": "object",
+      "description": "Explicit target index catalog. Specify either an external file path or an inline include[] list (mutually exclusive). Resolved definitions are hashed into schemaHash.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path (relative to this config file) or gs:// URI to a JSON file matching firesync-indexes.v1.schema.json."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "include": {
+              "type": "array",
+              "description": "Explicit list of target index definitions.",
+              "items": {
+                "$ref": "#/$defs/indexSpec"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "firestoreSupportedBsonIdType": {
+      "type": "string",
+      "enum": [
+        "objectId",
+        "string",
+        "int",
+        "long",
+        "double",
+        "binData",
+        "object",
+        "bool"
+      ],
+      "description": "MongoDB BSON $type alias natively supported for document _id values by Firestore with MongoDB compatibility."
+    },
+    "bsonIdType": {
+      "type": "string",
+      "enum": [
+        "objectId",
+        "string",
+        "int",
+        "long",
+        "double",
+        "binData",
+        "object",
+        "bool",
+        "array",
+        "date",
+        "timestamp",
+        "decimal",
+        "regex",
+        "null",
+        "minKey",
+        "maxKey",
+        "javascript",
+        "javascriptWithScope",
+        "symbol",
+        "dbPointer",
+        "undefined"
+      ],
+      "description": "Standard MongoDB BSON $type alias for document _id values."
+    },
+    "documentIdActionRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "stringify",
+            "hash_sha256",
+            "dlq",
+            "fail"
+          ],
+          "description": "Remediation action: stringify (deterministic readable string; chains into oversized if > maxBytes), hash_sha256 (fixed-length hex digest), dlq (record in permanent DLQ and continue), or fail (abort immediately)."
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Optional prefix prepended to rewritten string _id values (ignored for dlq/fail)."
+        }
+      }
+    },
+    "transformsConfig": {
+      "type": "object",
+      "description": "Deterministic document and _id transformation rules shared across backfill, CDC, DLQ replay, and verify. Immutable within an active run. Pipeline order for _id is: unsupportedType/byType -> reserved -> oversized.",
+      "additionalProperties": false,
+      "properties": {
+        "documentId": {
+          "type": "object",
+          "description": "Deterministic _id remediation pipeline evaluated in order: unsupportedType/byType -> reserved -> oversized (so a stringified or prefixed _id exceeding maxBytes automatically chains into oversized).",
+          "additionalProperties": false,
+          "properties": {
+            "preserveOriginalField": {
+              "type": "string",
+              "default": "",
+              "not": {
+                "anyOf": [
+                  {
+                    "const": "_id"
+                  },
+                  {
+                    "pattern": "^(__fs_.*__|__.{1,3}:.*__|__esc.*__)$"
+                  }
+                ]
+              },
+              "description": "Optional field name storing the original typed BSON _id only when _id is rewritten. Empty string disables injection. Cannot be \"_id\" or a Firestore-reserved field pattern (__fs_.*__, __.{1,3}:.*__, __esc.*__); if enabling, use a namespaced field such as \"_firesync_source_id\"."
+            },
+            "onPreserveFieldCollision": {
+              "type": "string",
+              "enum": [
+                "dlq",
+                "fail"
+              ],
+              "default": "dlq",
+              "description": "Action when preserveOriginalField already exists on a source document."
+            },
+            "supportedTypes": {
+              "type": "array",
+              "description": "Optional subset of Firestore-supported BSON _id types passed through without type conversion. Defaults to all 8 types natively supported by Firestore with MongoDB compatibility (unsupported types like array or date cannot be added here); resolved sorted list is frozen in schema_snapshot.json.",
+              "minItems": 1,
+              "uniqueItems": true,
+              "default": [
+                "objectId",
+                "string",
+                "int",
+                "long",
+                "double",
+                "binData",
+                "object",
+                "bool"
+              ],
+              "items": {
+                "$ref": "#/$defs/firestoreSupportedBsonIdType"
+              }
+            },
+            "unsupportedType": {
+              "$ref": "#/$defs/documentIdActionRule",
+              "description": "Default rule for _id values whose BSON type is not in supportedTypes (unless overridden in byType). Default action is stringify with prefix \"_converted:\"."
+            },
+            "byType": {
+              "type": "object",
+              "description": "Optional per-BSON-type remediation overrides keyed by MongoDB $type alias (e.g., hash_sha256 for array, dlq for null).",
+              "propertyNames": {
+                "$ref": "#/$defs/bsonIdType"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/documentIdActionRule"
+              }
+            },
+            "oversized": {
+              "type": "object",
+              "description": "Rule for any _id value (String, Binary, Object, or rewritten string) exceeding maxBytes UTF-8/encoded bytes.",
+              "additionalProperties": false,
+              "required": [
+                "action"
+              ],
+              "properties": {
+                "maxBytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1500,
+                  "default": 1500,
+                  "description": "Maximum allowed encoded _id size in bytes (1..1500; Firestore hard limit is 1,500 bytes)."
+                },
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "hash_sha256",
+                    "dlq",
+                    "fail"
+                  ],
+                  "default": "hash_sha256",
+                  "description": "Action when an _id exceeds maxBytes: hash_sha256 (default; fixed-length SHA-256 hex digest that always fits within 1,500 bytes), dlq (record in permanent DLQ and continue), or fail (abort immediately)."
+                },
+                "prefix": {
+                  "type": "string",
+                  "default": "_sha256:",
+                  "description": "Prefix prepended to SHA-256 hashed _id strings (ignored for dlq/fail)."
+                }
+              }
+            },
+            "reserved": {
+              "type": "object",
+              "description": "Rule for reserved top-level string _id values (such as __.*__) or Object _id keys starting with $ or matching __.*__.",
+              "additionalProperties": false,
+              "required": [
+                "action"
+              ],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "prefix",
+                    "hash_sha256",
+                    "dlq",
+                    "fail"
+                  ],
+                  "default": "prefix",
+                  "description": "Action for reserved _id values or reserved Object _id keys: prefix (default; prepend prefix and chain into oversized if needed), hash_sha256 (deterministic digest), dlq (record in permanent DLQ and continue), or fail (abort immediately)."
+                },
+                "prefix": {
+                  "type": "string",
+                  "default": "_esc:",
+                  "description": "Prefix prepended to escaped reserved _id strings (ignored for dlq/fail)."
+                }
+              }
+            }
+          }
+        },
+        "fields": {
+          "type": "object",
+          "description": "Document field-name compatibility rules applied recursively across root and nested fields. Empty field names (\"\") are natively preserved by Firestore with MongoDB compatibility.",
+          "additionalProperties": false,
+          "properties": {
+            "longFieldName": {
+              "type": "object",
+              "description": "Handling for field names (root or nested) or flattened field paths exceeding maxBytes UTF-8 bytes.",
+              "additionalProperties": false,
+              "required": [
+                "action"
+              ],
+              "properties": {
+                "maxBytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1500,
+                  "default": 1500,
+                  "description": "Maximum allowed UTF-8 byte length for field names/paths (1..1500; Firestore hard limit is 1,500 UTF-8 bytes)."
+                },
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "stringify_parent",
+                    "dlq",
+                    "fail"
+                  ],
+                  "default": "stringify_parent",
+                  "description": "Action when a field name or path exceeds maxBytes: stringify_parent (default; serialize the enclosing object to a JSON string), dlq (record in permanent DLQ and continue), or fail (abort immediately)."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "stageMode": {
+      "type": "string",
+      "enum": [
+        "automatic",
+        "manual",
+        "disabled"
+      ],
+      "description": "Stage execution mode: automatic (started by orchestrator), manual (waits for explicit CLI invocation), or disabled (stage skipped)."
+    },
+    "cdcStartAt": {
+      "type": "object",
+      "description": "Optional starting position for CDC-only runs (backfill.mode must be \"disabled\" and cdc.mode must not be \"disabled\"). Fail-closed on invalid timestamps or unreadable token files.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "now",
+              "description": "Start change stream from the current cluster time."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "timestamp",
+              "description": "Start change stream from the cluster operation time given in value."
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+              "description": "RFC-3339 cluster timestamp with explicit UTC offset (for example, \"2026-09-01T00:00:00Z\"). Fail-closed if unparseable; never silently falls back to \"now\"."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resumeTokenFile",
+              "description": "Start change stream from a previously persisted MongoDB resume token file given in value."
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a previously captured MongoDB change-stream resume token file. Fail-closed if missing or unreadable."
+            }
+          }
+        }
+      ]
+    },
+    "indexRuntimeConfig": {
+      "type": "object",
+      "description": "Mutable orchestration mode for index builds. Concurrency is fixed at 1 internally for Firestore to avoid cross-transaction schema contention.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/stageMode",
+          "default": "manual",
+          "description": "How beforeBackfill/afterBackfill index phases are triggered: manual (default; operator runs index apply), automatic (orchestrator runs phases around backfill; only valid when backfill.mode is automatic; indexes with buildTiming \"manual\" are still skipped), or disabled (skip index sync)."
+        }
+      }
+    },
+    "backfillConfig": {
+      "type": "object",
+      "description": "Runtime tuning and orchestration mode for initial backfill. Safe to change across restarts, except maxReadPartitions should not be changed mid-backfill resume.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/stageMode",
+          "default": "automatic",
+          "description": "Backfill run mode: automatic (default; orchestrator starts backfill after resume-token capture), manual (wait for explicit backfill start), or disabled (CDC-only mode; lifts the backfill-complete gate on CDC)."
+        },
+        "runner": {
+          "const": "local",
+          "default": "local",
+          "description": "Backfill execution backend. v1.0 supports \"local\"."
+        },
+        "local": {
+          "type": "object",
+          "description": "Local-process backfill worker, partitioning, and adaptive write-QPS ramp-up settings (used when runner is \"local\"). Work-stealing splits and cursor read batch sizes are derived internally.",
+          "additionalProperties": false,
+          "properties": {
+            "workers": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 16,
+              "description": "Worker goroutines applying backfill write batches."
+            },
+            "writeBatchSize": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 128,
+              "description": "Documents written per target bulk write batch (1..500; lower for large documents to avoid RPC payload limits)."
+            },
+            "maxReadPartitions": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 8,
+              "description": "Maximum concurrent _id-range reader cursors per collection (work-stealing splits are derived internally). Do not change mid-backfill resume."
+            },
+            "maxConcurrentReads": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 32,
+              "description": "Cluster-wide cap on total concurrent open source cursors across all collections (0 means uncapped). Prevents cursor exhaustion on wide databases."
+            },
+            "rampUp": {
+              "type": "object",
+              "description": "Optional adaptive write-QPS ramp-up throttler to warm up Firestore autoscaling smoothly while automatically backing off on latency spikes or errors.",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Enable adaptive write-QPS ramp-up throttling during backfill (default: false)."
+                },
+                "startQps": {
+                  "type": "number",
+                  "minimum": 1,
+                  "default": 2000,
+                  "description": "Initial global write-QPS ceiling when backfill starts (must be >= 1; default: 2000)."
+                },
+                "maxQps": {
+                  "type": "number",
+                  "minimum": 0,
+                  "default": 0,
+                  "description": "Hard upper global write-QPS ceiling (0 means uncapped; when > 0, must be >= startQps)."
+                },
+                "rampRatePerMin": {
+                  "type": "number",
+                  "minimum": 0,
+                  "default": 10000,
+                  "description": "Base global QPS increase per minute while healthy (default: 10000)."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "cdcConfig": {
+      "type": "object",
+      "description": "Change Data Capture (CDC) runtime settings and orchestration mode. When backfill.mode is automatic or manual, CDC must not start until backfill reaches COMPLETED. Batch ordering, distinct-_id grouping, flush intervals, and checkpoint cadence are managed safely internally. Safe to tune across restarts except streamPartitions, which is immutable mid-run in v1.0 and included in schemaHash.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/stageMode",
+          "default": "automatic",
+          "description": "CDC run mode: automatic (default; starts automatically once backfill is COMPLETED, or immediately when backfill.mode is disabled), manual (wait for explicit cdc start; still blocked until backfill completes unless backfill.mode is disabled), or disabled (backfill-only mode; skips resume-token capture)."
+        },
+        "startAt": {
+          "$ref": "#/$defs/cdcStartAt",
+          "description": "Optional CDC-only starting position (only valid when backfill.mode is \"disabled\" and cdc.mode is not \"disabled\"). Defaults to {\"type\": \"now\"} in CDC-only mode."
+        },
+        "streamPartitions": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Parallel source change-stream partitions (default: 1). Immutable mid-run in v1.0 and included in schemaHash because changing partition modulus mid-stream drops or duplicates events."
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Worker goroutines applying CDC write batches (omitted defaults to runtime.NumCPU())."
+        },
+        "writeBatchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 128,
+          "description": "Maximum CDC operations grouped into a single target bulk write batch (1..500; default: 128)."
+        },
+        "fullDocumentMode": {
+          "type": "string",
+          "enum": [
+            "updateLookup",
+            "postImage"
+          ],
+          "default": "updateLookup",
+          "description": "Strategy for obtaining full documents on MongoDB update events: updateLookup (default; look up the current full document from the source collection, compatible with MongoDB 4.0+) or postImage (use MongoDB 6.0+ change stream post-images; maps to MongoDB driver fullDocument \"required\" and fails fast at startup if changeStreamPreAndPostImages is disabled on any migrated collection)."
+        }
+      }
+    },
+    "retryConfig": {
+      "type": "object",
+      "description": "Mutable retry policy for transient write failures. Exponential backoff and contention-isolating batch splitting are always enabled internally.",
+      "additionalProperties": false,
+      "properties": {
+        "maxRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "description": "Maximum retries for retryable target write errors before routing failed documents to dlq/retryable/ (default: 5)."
+        }
+      }
+    },
+    "dlqConfig": {
+      "type": "object",
+      "description": "Dead-Letter Queue (DLQ) policy. FireSync splits DLQ ledgers under <stateDir>/dlq/ into retryable/ (transient failures replayed by retry-dlq) and permanent/ (deterministic failures such as transform DLQ rules, unique secondary-index collisions, or oversized documents).",
+      "additionalProperties": false,
+      "properties": {
+        "maxErrors": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Circuit breaker: abort the run if total DLQ records exceed this threshold (default: 10000; 0 means unlimited)."
+        }
+      }
+    },
+    "loggingConfig": {
+      "type": "object",
+      "description": "Logging and periodic statistics configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "description": "Log verbosity level: debug, info (default), warn, or error."
+        },
+        "file": {
+          "type": "string",
+          "default": "",
+          "description": "Optional log file path; empty string logs to stdout/stderr only."
+        },
+        "statsIntervalMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Interval in minutes for periodic throughput, lag, and unsupported-_id remediation statistics (default: 5)."
+        }
+      }
+    },
+    "telemetryConfig": {
+      "type": "object",
+      "description": "Optional HTTP and JSON file telemetry settings.",
+      "additionalProperties": false,
+      "properties": {
+        "httpAddr": {
+          "type": "string",
+          "default": "",
+          "description": "Optional HTTP listen address for live metrics (for example \"127.0.0.1:9090\"; empty string disables)."
+        },
+        "allowNonLoopback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Safety guard: must explicitly set true to bind telemetry.httpAddr to a non-loopback network interface."
+        },
+        "metricsFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional file path for periodic JSON metrics snapshots (empty string disables)."
+        }
+      }
+    },
+    "verifyConfig": {
+      "type": "object",
+      "description": "Post-migration verification settings colocated with migration config so verify shares endpoints, collection renames, and deterministic transforms.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable post-migration verification (default: true)."
+        },
+        "samplePercent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 5,
+          "description": "Percentage of documents to sample per collection (100 = full collection comparison, 0 = document count only)."
+        },
+        "onUnresolvedDlq": {
+          "type": "string",
+          "enum": [
+            "exclude_and_warn",
+            "fail"
+          ],
+          "default": "exclude_and_warn",
+          "description": "How verify reacts when unresolved DLQ records exist in stateDir: exclude_and_warn (default; skip known DLQ'd _id values from mismatch errors, report DLQ count, and warn) or fail (strict cutover gate requiring an empty DLQ)."
+        },
+        "maxMismatches": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Maximum mismatches tolerated before stopping verification early (0 means unlimited)."
+        }
+      }
+    }
+  }
+}
