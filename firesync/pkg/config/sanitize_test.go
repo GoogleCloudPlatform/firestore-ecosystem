@@ -387,11 +387,11 @@ func TestConfigSanitizedJSON(t *testing.T) {
 		}
 
 		wantVerify := VerifyConfig{
-			Workers:                16,
-			BatchSize:              500,
-			MaxSplitsPerCollection: 128,
-			TargetChunkSize:        10000,
-			SampleSize:             2000,
+			Workers:                    16,
+			BatchSize:                  500,
+			MaxPartitionsPerCollection: 128,
+			MinDocsPerPartition:        10000,
+			MaxMismatches:              100,
 		}
 		setCfg := &Config{
 			SaveThreshold: 100,

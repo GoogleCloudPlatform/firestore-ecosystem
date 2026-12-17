@@ -560,13 +560,13 @@ func TestLoadConfigVerify(t *testing.T) {
 		},
 		{
 			name:       "all_numeric_fields_decoded",
-			verifyJSON: `,"verify":{"workers":16,"batchSize":500,"maxSplitsPerCollection":256,"targetChunkSize":10000,"sampleSize":2000}`,
+			verifyJSON: `,"verify":{"workers":16,"batchSize":500,"maxPartitionsPerCollection":256,"minDocsPerPartition":10000,"maxMismatches":100}`,
 			want: VerifyConfig{
-				Workers:                16,
-				BatchSize:              500,
-				MaxSplitsPerCollection: 256,
-				TargetChunkSize:        10000,
-				SampleSize:             2000,
+				Workers:                    16,
+				BatchSize:                  500,
+				MaxPartitionsPerCollection: 256,
+				MinDocsPerPartition:        10000,
+				MaxMismatches:              100,
 			},
 		},
 		{
@@ -585,19 +585,19 @@ func TestLoadConfigVerify(t *testing.T) {
 			wantErrSub: "verify.batchSize",
 		},
 		{
-			name:       "negative_max_splits_per_collection_rejected",
-			verifyJSON: `,"verify":{"maxSplitsPerCollection":-1}`,
-			wantErrSub: "verify.maxSplitsPerCollection",
+			name:       "negative_max_partitions_per_collection_rejected",
+			verifyJSON: `,"verify":{"maxPartitionsPerCollection":-1}`,
+			wantErrSub: "verify.maxPartitionsPerCollection",
 		},
 		{
-			name:       "negative_target_chunk_size_rejected",
-			verifyJSON: `,"verify":{"targetChunkSize":-50}`,
-			wantErrSub: "verify.targetChunkSize",
+			name:       "negative_min_docs_per_partition_rejected",
+			verifyJSON: `,"verify":{"minDocsPerPartition":-50}`,
+			wantErrSub: "verify.minDocsPerPartition",
 		},
 		{
-			name:       "negative_sample_size_rejected",
-			verifyJSON: `,"verify":{"sampleSize":-10}`,
-			wantErrSub: "verify.sampleSize",
+			name:       "negative_max_mismatches_rejected",
+			verifyJSON: `,"verify":{"maxMismatches":-1}`,
+			wantErrSub: "verify.maxMismatches",
 		},
 	}
 

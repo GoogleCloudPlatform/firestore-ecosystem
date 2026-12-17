@@ -61,5 +61,13 @@
     "metricsFile": ""
   },
 
-  "allowInsecureTransport": false
+  "allowInsecureTransport": false,
+
+  "verify": {
+    "workers": 32,
+    "batchSize": 1000,
+    "maxPartitionsPerCollection": 512,
+    "minDocsPerPartition": 25000,
+    "maxMismatches": 0
+  }
 }

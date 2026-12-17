@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,15 +87,21 @@ func validateReplicationMethod(method string) error {
 	}
 }
 
+var supportedMigratorModes = []config.Mode{
+	config.ModeCaptureResumeToken,
+	config.ModeBackfillOnly,
+	config.ModeRetryDLQ,
+	config.ModeBackfillAndCDC,
+	config.ModeCDCOnly,
+}
+
 // Start starts the migration or replication process
 func (m *Migrator) Start(ctx context.Context, mode config.Mode) error {
 	// Validate mode: a caller can still build an arbitrary Mode from a string
 	if _, err := config.ParseMode(string(mode)); err != nil {
 		return err
 	}
-	switch mode {
-	case config.ModeCaptureResumeToken, config.ModeBackfillOnly, config.ModeRetryDLQ, config.ModeBackfillAndCDC, config.ModeCDCOnly:
-	default:
+	if !slices.Contains(supportedMigratorModes, mode) {
 		return fmt.Errorf("mode %q is not supported by Migrator", mode)
 	}
 	if mode == config.ModeRetryDLQ && m.DryRun {

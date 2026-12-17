@@ -103,11 +103,11 @@ type Config struct {
 // VerifyConfig holds tuning settings for FireSync's verification mode (-mode=verify).
 // Zero values defer to the verifier package's defaults.
 type VerifyConfig struct {
-	Workers                int `json:"workers,omitempty"`                // Number of concurrent goroutines verifying _id slices in parallel (0 defers to verifier default: 32)
-	BatchSize              int `json:"batchSize,omitempty"`              // Cursor batch size and $in lookup batch size (0 defers to verifier default: 1000)
-	MaxSplitsPerCollection int `json:"maxSplitsPerCollection,omitempty"` // Upper bound on _id partition slices planned per collection (0 defers to verifier default: 512)
-	TargetChunkSize        int `json:"targetChunkSize,omitempty"`        // Target number of documents per _id partition slice (0 defers to verifier default: 25000)
-	SampleSize             int `json:"sampleSize,omitempty"`             // Minimum _ids sampled from source via $sample to pick balanced slice boundaries (0 defers to verifier default: 1000)
+	Workers                    int `json:"workers,omitempty"`                    // Number of concurrent workers verifying partitions in parallel (0 uses verifier default)
+	BatchSize                  int `json:"batchSize,omitempty"`                  // Number of documents read and compared per batch (0 uses verifier default)
+	MaxPartitionsPerCollection int `json:"maxPartitionsPerCollection,omitempty"` // Upper bound on partitions planned per collection (0 uses verifier default)
+	MinDocsPerPartition        int `json:"minDocsPerPartition,omitempty"`        // Target minimum number of documents per partition (0 uses verifier default)
+	MaxMismatches              int `json:"maxMismatches,omitempty"`              // Maximum mismatches to tolerate before stopping verification early (0 means unlimited)
 }
 
 // Validate checks that all numeric verification settings are non-negative (0 means unset/default).
@@ -118,14 +118,14 @@ func (c VerifyConfig) Validate() error {
 	if c.BatchSize < 0 {
 		return fmt.Errorf("invalid verify.batchSize: %d. Must be >= 0", c.BatchSize)
 	}
-	if c.MaxSplitsPerCollection < 0 {
-		return fmt.Errorf("invalid verify.maxSplitsPerCollection: %d. Must be >= 0", c.MaxSplitsPerCollection)
+	if c.MaxPartitionsPerCollection < 0 {
+		return fmt.Errorf("invalid verify.maxPartitionsPerCollection: %d. Must be >= 0", c.MaxPartitionsPerCollection)
 	}
-	if c.TargetChunkSize < 0 {
-		return fmt.Errorf("invalid verify.targetChunkSize: %d. Must be >= 0", c.TargetChunkSize)
+	if c.MinDocsPerPartition < 0 {
+		return fmt.Errorf("invalid verify.minDocsPerPartition: %d. Must be >= 0", c.MinDocsPerPartition)
 	}
-	if c.SampleSize < 0 {
-		return fmt.Errorf("invalid verify.sampleSize: %d. Must be >= 0", c.SampleSize)
+	if c.MaxMismatches < 0 {
+		return fmt.Errorf("invalid verify.maxMismatches: %d. Must be >= 0", c.MaxMismatches)
 	}
 	return nil
 }
