@@ -27,6 +27,7 @@ func TestParseMode(t *testing.T) {
 		"cdc-only":             ModeCDCOnly,
 		"retry-dlq":            ModeRetryDLQ,
 		"capture-resume-token": ModeCaptureResumeToken,
+		"verify":               ModeVerify,
 	}
 	// Fails when a mode is added to validModes without a case here.
 	if len(validCases) != len(validModes) {
@@ -64,14 +65,16 @@ func TestParseMode(t *testing.T) {
 		if got != "" {
 			t.Errorf("ParseMode(%q) = %q with an error, want the empty Mode", s, got)
 		}
-		// The error must name the rejected value and every listed mode, but not the hidden one.
-		for _, want := range append([]string{"invalid mode '" + s + "'"}, "'backfill-only'", "'cdc-only'", "'retry-dlq'", "'capture-resume-token'") {
+		// The error must name the rejected value and every listed mode, but not the hidden ones.
+		for _, want := range []string{"invalid mode '" + s + "'", "'backfill-only'", "'cdc-only'", "'retry-dlq'", "'capture-resume-token'"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("ParseMode(%q) error = %q, want it to contain %q", s, err, want)
 			}
 		}
-		if strings.Contains(err.Error(), string(ModeBackfillAndCDC)) {
-			t.Errorf("ParseMode(%q) error = %q, want it not to name %q", s, err, ModeBackfillAndCDC)
+		for _, hidden := range []Mode{ModeBackfillAndCDC, ModeVerify} {
+			if strings.Contains(err.Error(), string(hidden)) {
+				t.Errorf("ParseMode(%q) error = %q, want it not to name %q", s, err, hidden)
+			}
 		}
 		if Mode(s).IsValid() {
 			t.Errorf("Mode(%q).IsValid() = true, want false", s)
@@ -79,8 +82,8 @@ func TestParseMode(t *testing.T) {
 	}
 }
 
-// TestListedModes verifies that backfill-and-cdc is the only valid mode left out of
-// the modes named in error messages.
+// TestListedModes verifies that backfill-and-cdc and verify are the only valid modes
+// left out of the modes named in error messages.
 func TestListedModes(t *testing.T) {
 	for _, m := range listedModes {
 		if !m.IsValid() {
@@ -93,7 +96,8 @@ func TestListedModes(t *testing.T) {
 			hidden = append(hidden, m)
 		}
 	}
-	if len(hidden) != 1 || hidden[0] != ModeBackfillAndCDC {
-		t.Errorf("valid modes that are not listed = %v, want only %q", hidden, ModeBackfillAndCDC)
+	wantHidden := []Mode{ModeBackfillAndCDC, ModeVerify}
+	if !slices.Equal(hidden, wantHidden) {
+		t.Errorf("valid modes that are not listed = %v, want %v", hidden, wantHidden)
 	}
 }

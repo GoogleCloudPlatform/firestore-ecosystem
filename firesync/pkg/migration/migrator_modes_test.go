@@ -60,6 +60,17 @@ func TestMigratorInvalidModesAndReplicationMethods(t *testing.T) {
 		}
 	})
 
+	t.Run("unsupported_migrator_modes", func(t *testing.T) {
+		cfg := baseCfg("")
+		m := NewMigrator(cfg, log)
+		if err := m.Start(context.Background(), config.ModeVerify); err == nil || !strings.Contains(err.Error(), "not supported by Migrator") {
+			t.Fatalf("Migrator.Start(%q) error = %v, want error containing 'not supported by Migrator'", config.ModeVerify, err)
+		}
+		if err := m.processDatabasePair(context.Background(), cfg.DatabasePairs[0], 0, config.ModeVerify); err == nil || !strings.Contains(err.Error(), "not supported by Migrator") {
+			t.Fatalf("processDatabasePair(%q) error = %v, want error containing 'not supported by Migrator'", config.ModeVerify, err)
+		}
+	})
+
 	invalidMethods := []string{"oplog", "oplog-legacy", "unknown"}
 	activeModes := []config.Mode{config.ModeBackfillOnly, config.ModeBackfillAndCDC, config.ModeCDCOnly, config.ModeCaptureResumeToken, config.ModeRetryDLQ}
 

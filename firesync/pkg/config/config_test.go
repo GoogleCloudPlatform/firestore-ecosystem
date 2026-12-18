@@ -17,6 +17,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -538,6 +539,91 @@ func TestLoadConfigTelemetry(t *testing.T) {
 			}
 			if err == nil && cfg.Telemetry != tc.want {
 				t.Errorf("LoadConfig(%s) Telemetry = %+v, want %+v", tc.name, cfg.Telemetry, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigVerify(t *testing.T) {
+	const basePairs = `"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}]`
+
+	tests := []struct {
+		name       string
+		verifyJSON string
+		want       VerifyConfig
+		wantErrSub string
+	}{
+		{
+			name:       "omitted_defaults_to_zero_values",
+			verifyJSON: "",
+			want:       VerifyConfig{},
+		},
+		{
+			name:       "all_numeric_fields_decoded",
+			verifyJSON: `,"verify":{"workers":16,"batchSize":500,"maxPartitionsPerCollection":256,"minDocsPerPartition":10000,"maxMismatches":100}`,
+			want: VerifyConfig{
+				Workers:                    16,
+				BatchSize:                  500,
+				MaxPartitionsPerCollection: 256,
+				MinDocsPerPartition:        10000,
+				MaxMismatches:              100,
+			},
+		},
+		{
+			name:       "unknown_field_inside_verify_rejected",
+			verifyJSON: `,"verify":{"unknownField":1}`,
+			wantErrSub: "unknownField",
+		},
+		{
+			name:       "negative_workers_rejected",
+			verifyJSON: `,"verify":{"workers":-4}`,
+			wantErrSub: "verify.workers",
+		},
+		{
+			name:       "negative_batch_size_rejected",
+			verifyJSON: `,"verify":{"batchSize":-100}`,
+			wantErrSub: "verify.batchSize",
+		},
+		{
+			name:       "negative_max_partitions_per_collection_rejected",
+			verifyJSON: `,"verify":{"maxPartitionsPerCollection":-1}`,
+			wantErrSub: "verify.maxPartitionsPerCollection",
+		},
+		{
+			name:       "negative_min_docs_per_partition_rejected",
+			verifyJSON: `,"verify":{"minDocsPerPartition":-50}`,
+			wantErrSub: "verify.minDocsPerPartition",
+		},
+		{
+			name:       "negative_max_mismatches_rejected",
+			verifyJSON: `,"verify":{"maxMismatches":-1}`,
+			wantErrSub: "verify.maxMismatches",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgJSON := `{` + basePairs + tc.verifyJSON + `}`
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", cfgPath, err)
+			}
+
+			cfg, err := LoadConfig(cfgPath)
+			if tc.wantErrSub != "" {
+				if err == nil {
+					t.Fatalf("LoadConfig(%s) error = nil, want error containing %q", tc.name, tc.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("LoadConfig(%s) error = %q, want it to contain %q", tc.name, err.Error(), tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig(%s) unexpected error: %v", tc.name, err)
+			}
+			if cfg.Verify != tc.want {
+				t.Errorf("LoadConfig(%s) Verify = %+v, want %+v", tc.name, cfg.Verify, tc.want)
 			}
 		})
 	}
