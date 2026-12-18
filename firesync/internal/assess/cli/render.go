@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/hostenv"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/reportstore"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
@@ -154,6 +156,10 @@ func renderAssessReportHuman(w io.Writer, report *compat.AssessReport, capture *
 				fmt.Fprintf(w, "    - %s: %v  (%s)\n", pc.Flag, pc.Value, pc.Reason)
 			}
 		}
+	}
+
+	if report.ConfigRecommended && report.ConfigRecommendation != nil {
+		renderConfigRecommendationHuman(w, report.ConfigRecommendation)
 	}
 
 	fmt.Fprintf(w, "\nPrivacy & Completeness Audit\n")
@@ -289,6 +295,104 @@ func renderReportListHuman(w io.Writer, storeDir string, items []reportstore.Sum
 		if it.CompatibilityChecked {
 			compatLabel = fmt.Sprintf("compat=%s (blockers=%d, warnings=%d)", it.CompatibilityStatus, it.Blockers, it.Warnings)
 		}
-		fmt.Fprintf(w, "  - %-26s | %s | %s\n", it.ReportID, it.GeneratedAt.UTC().Format(time.RFC3339), compatLabel)
+		recLabel := ""
+		if it.ConfigRecommended {
+			recLabel = " | recommend=on"
+		}
+		fmt.Fprintf(w, "  - %-26s | %s | %s%s\n", it.ReportID, it.GeneratedAt.UTC().Format(time.RFC3339), compatLabel, recLabel)
+	}
+}
+
+func renderConfigRecommendationHuman(w io.Writer, rec *recommend.Result) {
+	if w == nil || rec == nil {
+		return
+	}
+	hp := rec.HostProfile
+	wp := rec.WorkloadProfile
+	rb := rec.ResourceBudget
+	vm := rec.RecommendedVM
+	cfg := rec.Config
+
+	fmt.Fprintf(w, "\nRecommended Migration Configuration (source-impact=%s)\n", rec.SourceImpact)
+
+	ramStr := "unknown"
+	if hp.MemoryBytes > 0 {
+		ramStr = fmt.Sprintf("%.1f GiB", float64(hp.MemoryBytes)/(1024*1024*1024))
+	}
+	diskStr := ""
+	if hp.DiskFreeBytes > 0 {
+		diskStr = fmt.Sprintf(", Free Disk=%.1f GiB", float64(hp.DiskFreeBytes)/(1024*1024*1024))
+	}
+	nofileStr := ""
+	if hp.NOFILEHard > 0 {
+		nofileStr = fmt.Sprintf(", NOFILE=%d/%d", hp.NOFILESoft, hp.NOFILEHard)
+	}
+	if hp.Source == hostenv.SourceRecommendedVM {
+		fmt.Fprintf(w, "  Host Sizing    : Provision %s tier (%d+ vCPUs, %d+ GiB RAM, %d+ GiB disk — e.g. %s)\n",
+			vm.Tier, vm.MinVCPUs, vm.MinMemoryGiB, vm.RecommendedDiskGiB, vm.ExampleMachineType)
+	} else {
+		fmt.Fprintf(w, "  Migration VM   : %d vCPUs, %s RAM%s%s (%s/%s, %s)\n",
+			hp.VCPUs, ramStr, diskStr, nofileStr, hp.OS, hp.Arch, hp.Source)
+	}
+	if wp.SourceMinCPUCores > 0 || wp.HasSourceConnectionsAvail || wp.SourceMinConnectionsAvail > 0 || wp.SourceMinWiredTigerCache > 0 || wp.HasSourceReadTicketsAvail {
+		extra := ""
+		if wp.SourceMaxWTCacheFillRatio > 0 {
+			extra += fmt.Sprintf(", wtFill=%.0f%%", wp.SourceMaxWTCacheFillRatio*100)
+		}
+		if wp.HasSourceReadTicketsAvail || wp.SourceMinReadTicketsAvail > 0 {
+			extra += fmt.Sprintf(", readTickets=%d", wp.SourceMinReadTicketsAvail)
+		}
+		fmt.Fprintf(w, "  Source Capacity: minCores=%d, minConnAvail=%d, minWTCache=%.1f GiB%s, secondaries=%d\n",
+			wp.SourceMinCPUCores, wp.SourceMinConnectionsAvail,
+			float64(wp.SourceMinWiredTigerCache)/(1024*1024*1024), extra, wp.SecondaryCount)
+	}
+	if hp.Source != hostenv.SourceRecommendedVM {
+		fmt.Fprintf(w, "  VM Sizing Fit  : [%s] tier=%s (%s)\n",
+			strings.ToUpper(vm.FitStatus), vm.Tier, vm.ExampleMachineType)
+	}
+	fmt.Fprintf(w, "  Memory Budget  : usable=%.1f GiB | est. backfill peak=%.1f MiB | est. CDC peak=%.1f MiB (static chans=%.1f MiB)\n",
+		float64(rb.UsableMemoryBytes)/(1024*1024*1024),
+		float64(rb.EstimatedBackfillPeakBytes)/(1024*1024),
+		float64(rb.EstimatedCDCPeakBytes)/(1024*1024),
+		float64(rb.EstimatedCDCStaticChanBytes)/(1024*1024))
+	fmt.Fprintf(w, "  Workload Basis : %d DB pair(s), %d migratable coll(s), effDoc=%d B, designWriteQPS=%.1f (%s)\n",
+		len(cfg.DatabasePairs), wp.MigratableCollections, wp.EffectiveDocBytes, wp.DesignWriteQPS, wp.WriteQPSSource)
+
+	fmt.Fprintf(w, "  Backfill       : parallelReads=%v | concurrentCollections=%d | maxReadPartitions=%d | workersPerPartition=%d | splits=%d | sampleSize=%d\n",
+		cfg.ParallelReadsEnabled, cfg.ConcurrentCollections, cfg.MaxReadPartitions, cfg.WorkersPerPartition, cfg.MaxBackfillSplits, cfg.SampleSize)
+	fmt.Fprintf(w, "                   readBatch=%d | writeBatch=%d | chanBuf=%d | seqWorkers=%d | rampUp=%s (start=%.0f, +%.0f/min)\n",
+		cfg.InitialReadBatchSize, cfg.InitialWriteBatchSize, cfg.InitialChannelBufferSize, cfg.InitialMigrationWorkers,
+		cfg.BackfillRampUp.Strategy, cfg.BackfillRampUp.StartQps, cfg.BackfillRampUp.RampRatePerMin)
+	fmt.Fprintf(w, "  CDC            : streamPartitions=%d | workers=%d | inQueue=%d | procQueue=%d | readBatch=%d | writeBatch=%d\n",
+		cfg.IncrementalStreamPartitions, cfg.IncrementalWorkerCount, cfg.IncrementalIncomingQueueSize, cfg.IncrementalProcessingQueueSize,
+		cfg.IncrementalReadBatchSize, cfg.IncrementalWriteBatchSize)
+	fmt.Fprintf(w, "                   fullDocumentMode=%s | groupByDistinctId=%v | flushIntervalMs=%d | saveThreshold=%d | checkpointMin=%d\n",
+		cfg.FullDocumentMode, cfg.GroupOpsByDistinctId, cfg.FlushIntervalMs, cfg.SaveThreshold, cfg.CheckpointIntervalMinutes)
+	fmt.Fprintf(w, "  Pool & Safety  : targetPool=%d..%d | indexConcurrency=%d | batchSplit=%v (minBatch=%d, retries=%d)\n",
+		cfg.TargetMinPoolSize, cfg.TargetMaxPoolSize, cfg.IndexConcurrency,
+		cfg.RetryConfig.EnableBatchSplitting, cfg.RetryConfig.MinBatchSize, cfg.RetryConfig.MaxRetries)
+	fmt.Fprintf(w, "  Transforms     : dropEmptyFieldNames=%v | convertLongFieldNamesInNestedDocs=%v | convertInvalidIds=%v\n",
+		cfg.DropEmptyFieldNames, cfg.ConvertLongFieldNamesInNestedDocs, cfg.RetryConfig.ConvertInvalidIds)
+
+	if len(rec.ParameterRationale) > 0 {
+		fmt.Fprintf(w, "  Key Rationale  :\n")
+		for _, pr := range rec.ParameterRationale {
+			fmt.Fprintf(w, "    - %s = %v: %s\n", pr.Parameter, pr.Value, pr.Reason)
+		}
+	}
+	if len(rec.RequiredUserInputs) > 0 {
+		fmt.Fprintf(w, "  Required Inputs:\n")
+		for _, item := range rec.RequiredUserInputs {
+			fmt.Fprintf(w, "    * %s\n", item)
+		}
+	}
+	if len(rec.Advisories) > 0 {
+		fmt.Fprintf(w, "  Advisories     :\n")
+		for _, adv := range rec.Advisories {
+			fmt.Fprintf(w, "    ! %s\n", adv)
+		}
+	}
+	if rec.ConfigOutPath != "" {
+		fmt.Fprintf(w, "  Config Written : %s (mode 0600, placeholder JSON with source_connection placeholder)\n", rec.ConfigOutPath)
 	}
 }

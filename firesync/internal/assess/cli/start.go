@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/compat"
 	assessconfig "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/reportstore"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
@@ -56,6 +57,7 @@ type StartOptions struct {
 	MongoLogFilePath       string
 	SourceDir              string
 	CheckCompatibility     bool // Strictly gates compatibility report & extra compatibility collection
+	Recommend              RecommendCLIOptions
 	AnonymizeNames         bool
 	AnonymizeSalt          string
 	OutputPath             string
@@ -111,7 +113,7 @@ func startFlags() []ucli.Flag {
 			Name:  "duration",
 			Value: 1 * time.Hour,
 			Local: true,
-			Usage: "Total sampling duration (default 1h; defaults to 0s when --compatibility is set and --duration is omitted)",
+			Usage: "Total sampling duration (default 1h; defaults to 0s when --compatibility or --recommend-config is set and --duration is omitted)",
 		},
 		&ucli.DurationFlag{
 			Name:  "poll-interval",
@@ -205,11 +207,15 @@ func startFlags() []ucli.Flag {
 	}
 }
 
+func startCommandFlags() []ucli.Flag {
+	return append(startFlags(), recommendFlags()...)
+}
+
 func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 	return &ucli.Command{
 		Name:  "start",
-		Usage: "Run a read-only MongoDB preflight check, workload capture, and optional Firestore compatibility report",
-		Flags: startFlags(),
+		Usage: "Run a read-only MongoDB preflight check, workload capture, and optional Firestore compatibility or config recommendation report",
+		Flags: startCommandFlags(),
 		Action: func(ctx context.Context, cmd *ucli.Command) error {
 			rt := resolveRuntimeOptions(cmd, baseRT)
 			opts := StartOptions{
@@ -234,6 +240,7 @@ func newStartCommand(baseRT RuntimeOptions) *ucli.Command {
 				MongoLogFilePath:       cmd.String("mongo-log-file"),
 				SourceDir:              cmd.String("source-dir"),
 				CheckCompatibility:     cmd.Bool("compatibility"),
+				Recommend:              parseRecommendCLIOptions(cmd),
 				AnonymizeNames:         cmd.Bool("anonymize-names"),
 				AnonymizeSalt:          cmd.String("anonymize-salt"),
 				OutputPath:             cmd.String("out"),
@@ -271,6 +278,9 @@ func validateStartOptions(opts StartOptions) error {
 		ProfilerSampleRate: opts.ProfilerSampleRate,
 	}, true); err != nil {
 		return wrapUsageError(err)
+	}
+	if err := validateRecommendCLIOptions(opts.Recommend); err != nil {
+		return err
 	}
 	return nil
 }
@@ -347,6 +357,33 @@ func applyAssessConfigToStartOptions(explicit map[string]bool, opts *StartOption
 	if !isSet("report-out") && cfg.ReportOut != "" {
 		opts.ReportOutPath = cfg.ReportOut
 	}
+	if rc := cfg.RecommendConfig; rc != nil {
+		cliEnabled := opts.Recommend.Enabled()
+		cliExplicitlyDisabled := isSet("recommend-config") && !cliEnabled
+		cfgExplicitlyDisabled := !cliEnabled && rc.Enabled != nil && !*rc.Enabled
+		if !cliExplicitlyDisabled && !cfgExplicitlyDisabled {
+			if !isSet("recommend-config") && rc.Enabled != nil {
+				opts.Recommend.RecommendConfig = *rc.Enabled
+			}
+			if !isSet("assess-migration-vm") && rc.AssessMigrationVM != nil {
+				opts.Recommend.AssessMigrationVM = *rc.AssessMigrationVM
+			}
+			if !isSet("config-out") && strings.TrimSpace(rc.ConfigOut) != "" {
+				opts.Recommend.ConfigOutPath = strings.TrimSpace(rc.ConfigOut)
+			}
+			if !isSet("overwrite") && rc.Overwrite != nil && (!isSet("config-out") || opts.Recommend.ConfigOutPath != "") {
+				opts.Recommend.Overwrite = *rc.Overwrite
+			}
+			if !isSet("source-impact") && strings.TrimSpace(rc.SourceImpact) != "" {
+				opts.Recommend.SourceImpact = strings.TrimSpace(rc.SourceImpact)
+				opts.Recommend.SourceImpactSet = true
+			}
+			if !isSet("expected-write-qps") && rc.ExpectedWriteQPS != nil {
+				opts.Recommend.ExpectedWriteQPS = *rc.ExpectedWriteQPS
+				opts.Recommend.ExpectedWriteQPSSet = true
+			}
+		}
+	}
 }
 
 // RunStart validates options, executes the read-only MongoDB capture (with optional gated
@@ -373,8 +410,13 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		applyAssessConfigToStartOptions(opts.ExplicitFlags, &opts, loaded)
 		configHasDuration = loaded.Durations.Duration != nil
 	}
-	// --compatibility defaults to 0s when neither CLI --duration nor assess_config.json sets duration.
-	if opts.CheckCompatibility && !opts.ExplicitFlags["duration"] && !configHasDuration && (opts.ExplicitFlags != nil || opts.Duration == 0) {
+	// Explicit CLI --assess-migration-vm is an instantaneous tuning pass (0s polling unless
+	// --duration is explicitly passed on the CLI). Otherwise, --compatibility / --recommend-config
+	// (including assess_migration_vm set inside assess_config.json) default to 0s only when
+	// neither CLI --duration nor assess_config.json sets duration.
+	if opts.Recommend.AssessMigrationVM && opts.ExplicitFlags["assess-migration-vm"] && !opts.ExplicitFlags["duration"] {
+		opts.Duration = 0
+	} else if (opts.CheckCompatibility || opts.Recommend.Enabled()) && !opts.ExplicitFlags["duration"] && !configHasDuration && (opts.ExplicitFlags != nil || opts.Duration == 0) {
 		opts.Duration = 0
 	}
 
@@ -427,6 +469,8 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		_ = store.WriteLiveStatus(&liveStatus)
 	}
 
+	var liveSourceCap *recommend.SourceClusterCapacity
+
 	collOpts := collector.Options{
 		URI:                    targetMeta.uri,
 		Databases:              targetMeta.dbs,
@@ -448,6 +492,10 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 		LogFilePath:            opts.MongoLogFilePath,
 		SourceDir:              opts.SourceDir,
 		CheckCompatibility:     opts.CheckCompatibility,
+		CollectSourceCapacity:  opts.Recommend.Enabled(),
+		OnSourceCapacity: func(sc *recommend.SourceClusterCapacity) {
+			liveSourceCap = sc
+		},
 		OnProgress: func(ps collector.ProgressSnapshot) {
 			liveMu.Lock()
 			defer liveMu.Unlock()
@@ -520,16 +568,28 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 	}
 
 	report, err := buildAssessReport(capture, buildReportOptions{
-		CapturePath:        opts.OutputPath,
-		ConfigPath:         opts.ConfigPath,
-		ConfigKind:         targetMeta.configKind,
-		FullDocumentMode:   targetMeta.fullDocumentMode,
-		CheckCompatibility: opts.CheckCompatibility,
-		DeferNextActions:   true,
+		CapturePath:            opts.OutputPath,
+		ConfigPath:             opts.ConfigPath,
+		ConfigKind:             targetMeta.configKind,
+		SourceCapacity:         liveSourceCap,
+		SourceURIHint:          targetMeta.uri,
+		AllowInsecureTransport: targetMeta.allowInsecureTransport,
+		FullDocumentMode:       targetMeta.fullDocumentMode,
+		CheckCompatibility:     opts.CheckCompatibility,
+		Recommend:              opts.Recommend,
+		DeferNextActions:       true,
+		RT:                     rt,
 	})
 	if err != nil {
 		markLiveFailed(err)
 		return fail(err, "")
+	}
+
+	if report.ConfigRecommended && report.ConfigRecommendation != nil {
+		if perr := persistRecommendedConfig(report.ConfigRecommendation, opts.Recommend); perr != nil {
+			markLiveFailed(perr)
+			return fail(perr, "Check --config-out path permissions or pass --overwrite to replace an existing file.")
+		}
 	}
 
 	if _, _, serr := store.PutWithPrepare(report, func(r *compat.AssessReport) {
@@ -580,12 +640,17 @@ func RunStart(ctx context.Context, opts StartOptions, rt RuntimeOptions) error {
 }
 
 type buildReportOptions struct {
-	CapturePath        string
-	ConfigPath         string
-	ConfigKind         string
-	FullDocumentMode   string
-	CheckCompatibility bool
-	DeferNextActions   bool
+	CapturePath            string
+	ConfigPath             string
+	ConfigKind             string
+	SourceCapacity         *recommend.SourceClusterCapacity
+	SourceURIHint          string
+	AllowInsecureTransport bool
+	FullDocumentMode       string
+	CheckCompatibility     bool
+	Recommend              RecommendCLIOptions
+	DeferNextActions       bool
+	RT                     RuntimeOptions
 }
 
 func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions) (*compat.AssessReport, error) {
@@ -619,6 +684,22 @@ func buildAssessReport(capture *schema.WorkloadCapture, opts buildReportOptions)
 			return nil, err
 		}
 		report.Compatibility = compRes
+	}
+	if opts.Recommend.Enabled() {
+		recRes, err := evaluateRecommendation(recommendExecutionContext{
+			Capture:                capture,
+			SourceCapacity:         opts.SourceCapacity,
+			CLIOpts:                opts.Recommend,
+			ConfigPath:             opts.ConfigPath,
+			SourceURIHint:          opts.SourceURIHint,
+			AllowInsecureTransport: opts.AllowInsecureTransport,
+			RT:                     opts.RT,
+		})
+		if err != nil {
+			return nil, err
+		}
+		report.ConfigRecommended = true
+		report.ConfigRecommendation = recRes
 	}
 	if !opts.DeferNextActions {
 		report.NextActions = buildNextActions(report)
@@ -659,6 +740,30 @@ func buildNextActions(report *compat.AssessReport) []compat.NextAction {
 			Command:     fmt.Sprintf("firesync -config=%s -mode=backfill-only -dry-run", report.ConfigPath),
 			Description: "Preview migration partitioning with a dry run before starting backfill.",
 		})
+	}
+	if report.ConfigRecommended && report.ConfigRecommendation != nil {
+		rec := report.ConfigRecommendation
+		switch {
+		case rec.ConfigOutPath != "":
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("cat %s", rec.ConfigOutPath),
+				Description: "Review the placeholder recommended migration configuration JSON.",
+			})
+		case report.ReportID != "":
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync assess status --report-id %s --config-out ./recommended_config.json", report.ReportID),
+				Description: "Write the placeholder recommended migration configuration JSON (0600 permissions, preserving recorded source capacity and options).",
+			})
+		default:
+			capPath := strings.TrimSpace(report.CapturePath)
+			if capPath == "" {
+				capPath = "<workload_capture.json>"
+			}
+			actions = append(actions, compat.NextAction{
+				Command:     fmt.Sprintf("firesync assess status --input %s --config-out ./recommended_config.json", capPath),
+				Description: "Write the placeholder recommended migration configuration JSON (0600 permissions).",
+			})
+		}
 	}
 	return actions
 }

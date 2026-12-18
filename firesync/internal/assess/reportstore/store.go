@@ -47,6 +47,7 @@ type Summary struct {
 	ReportPath           string    `json:"report_path"`
 	CompatibilityChecked bool      `json:"compatibility_checked"`
 	CompatibilityStatus  string    `json:"compatibility_status,omitempty"`
+	ConfigRecommended    bool      `json:"config_recommended,omitempty"`
 	Blockers             int       `json:"blockers,omitempty"`
 	Warnings             int       `json:"warnings,omitempty"`
 }
@@ -234,6 +235,7 @@ func (s *Store) List() ([]Summary, error) {
 			GeneratedAt:          rep.GeneratedAt,
 			ReportPath:           p,
 			CompatibilityChecked: rep.CompatibilityChecked,
+			ConfigRecommended:    rep.ConfigRecommended,
 		}
 		if rep.Compatibility != nil {
 			sum.CompatibilityStatus = rep.Compatibility.Summary.Status

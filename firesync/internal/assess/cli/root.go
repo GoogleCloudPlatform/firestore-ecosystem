@@ -31,6 +31,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/collector"
 	assessconfig "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/hostenv"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
@@ -106,14 +107,15 @@ func ExitCode(err error) int {
 // RuntimeOptions holds host-CLI streams and inherited global persistent options
 // (--json, --log-level, --state-dir).
 type RuntimeOptions struct {
-	Stdout        io.Writer
-	Stderr        io.Writer
-	Getenv        func(string) string
-	JSONOutput    bool
-	LogLevel      string
-	StateDir      string
-	CollectorFunc func(ctx context.Context, opts collector.Options) (*schema.WorkloadCapture, error)
-	NowFunc       func() time.Time
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Getenv         func(string) string
+	JSONOutput     bool
+	LogLevel       string
+	StateDir       string
+	CollectorFunc  func(ctx context.Context, opts collector.Options) (*schema.WorkloadCapture, error)
+	DetectHostFunc func(dir string) hostenv.HostProfile
+	NowFunc        func() time.Time
 }
 
 func normalizeRuntime(rt RuntimeOptions) RuntimeOptions {
@@ -128,6 +130,9 @@ func normalizeRuntime(rt RuntimeOptions) RuntimeOptions {
 	}
 	if rt.CollectorFunc == nil {
 		rt.CollectorFunc = collector.Run
+	}
+	if rt.DetectHostFunc == nil {
+		rt.DetectHostFunc = hostenv.Detect
 	}
 	if rt.NowFunc == nil {
 		rt.NowFunc = time.Now
@@ -260,11 +265,15 @@ EXAMPLES:
   # Fast zero-PII Firestore Enterprise compatibility & prerequisite check (defaults to --duration 0s)
   firesync assess start --compatibility --config ./assess_config.json
 
+  # Recommend VM- & workload-tuned migration config defaults and write a 0600 placeholder JSON file
+  firesync assess start --recommend-config --config-out ./recommended_config.json
+
   # Combined 24h workload capture + Firestore compatibility report + optional source code scan
   firesync assess start --compatibility --duration 24h --source-dir ./app --out ./workload_capture.json
 
-  # View the latest saved assessment report from ./.firesync/reports/
+  # View the latest saved assessment report from ./.firesync/reports/ (or tune for this VM offline)
   firesync assess status
+  firesync assess status --input ./workload_capture.json --assess-migration-vm
 
   # Generate a synthetic sample capture for dry runs
   firesync assess dry-run --duration-hours 24 --out ./sample_capture.json`, mongoclient.CurrentDriverInfo().Summary())

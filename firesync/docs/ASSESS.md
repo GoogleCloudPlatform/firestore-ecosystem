@@ -1,6 +1,6 @@
 # Pre-Migration Assessment and Workload Telemetry (`firesync assess`)
 
-`firesync assess` is a read-only, zero-PII subcommand built into FireSync that verifies source MongoDB readiness, collects workload telemetry (storage, indexes, document shapes, operation counters, query plans, oplog retention, and Change Stream metadata), and optionally runs Firestore with MongoDB compatibility checks (`--compatibility`).
+`firesync assess` is a read-only, zero-PII subcommand built into FireSync that verifies source MongoDB readiness, collects workload telemetry (storage, indexes, document shapes, operation counters, query plans, oplog retention, and Change Stream metadata), optionally runs Firestore with MongoDB compatibility checks (`--compatibility`), and optionally recommends FireSync migration configuration defaults sized to your VM, source MongoDB capacity, and workload (`--recommend-config`).
 
 Each `firesync assess start` run writes:
 
@@ -16,7 +16,8 @@ You can monitor an active run, review saved reports, or audit any capture file o
 - Optional Name Anonymization: Pass `--anonymize-names` to deterministically SHA-256 hash database, collection, index, field, replica-set, and host names before anything is written to disk.
 - Read-Only by Default: Connects with `readPreference=secondaryPreferred`. Never modifies database configuration unless you explicitly opt in to `--enable-profiler` (which records the prior profiler configuration and restores it automatically on exit, `SIGINT`/`SIGTERM`, or the next `firesync assess start` if a prior run crashed).
 - Automatic Checkpointing & Additive Resume: Every `firesync assess start` run automatically maintains a crash-safe append-only `.checkpoint.jsonl` sidecar next to `--out` (cleaned up automatically once `--out` is written). Re-running `firesync assess start` with the same `--out` path automatically resumes from an interrupted checkpoint or an existing capture file, subtracts already-captured time from `--duration` (reflected in `firesync assess status` progress % and time remaining), and additively merges snapshots, Change Stream bursts, query profiles, and observed operation counters into the output.
-- Strict Feature Gating (`--compatibility`): Compatibility evaluation and extra compatibility inspection run only when `--compatibility` is passed. With `--compatibility` omitted, `firesync assess` executes only baseline workload telemetry collection and source prerequisite verification.
+- Strict Feature Gating (`--compatibility`, `--recommend-config`, and `--assess-migration-vm`): Compatibility evaluation and extra compatibility inspection run only when `--compatibility` is passed. Source cluster capacity probing (`serverStatus` capacity headroom and best-effort `admin.hostInfo`) and migration host + config recommendations run only when `--recommend-config` (or `--config-out` / `--assess-migration-vm`) is passed. Local running-VM hardware inspection is off by default and runs only when `--assess-migration-vm` is explicitly passed. With these flags omitted, `firesync assess` executes only baseline workload telemetry collection and source prerequisite verification.
+- Credential-Safe Placeholder Config Output: Assessment reports, `--json` output, and `--config-out` placeholder JSON files never contain real database passwords or host credentials (they emit TLS 1.2+ `source_connection` placeholders and write new files with `0600` permissions, refusing to overwrite existing files unless `--overwrite` is passed).
 - Transport Security (TLS 1.2+ by Default): Enforces `tls.VersionTLS12` minimum on TLS connections and rejects plaintext `mongodb://` URIs and URIs disabling certificate or hostname verification (`tlsInsecure=true`, `tlsAllowInvalidCertificates=true`, `tlsAllowInvalidHostnames=true`) unless `--allow-insecure-transport` (or `"allowInsecureTransport": true` in a `--config` file) is explicitly set for local or debug environments. See the [VPC Networking and Security Guide](NETWORKING_SECURITY.md) for private VPC and TLS setup.
 - Strictly Optional Source Scanning: Application source-code scanning (`--source-dir` / `firesync assess scan-source`) is off by default and runs only when explicitly requested.
 - Zero Outbound Network Calls: Connects only to the source MongoDB URI you specify and writes only to local disk (`0600` file permissions).
@@ -55,7 +56,12 @@ If you prefer a config file instead of CLI flags, pass `--config` with a dedicat
   "poll_interval": "30s",
   "compatibility": true,
   "anonymize_names": true,
-  "out": "./workload_capture.json"
+  "out": "./workload_capture.json",
+  "recommend_config": {
+    "enabled": true,
+    "source_impact": "balanced",
+    "config_out": "./recommended_config.json"
+  }
 }
 ```
 
@@ -97,14 +103,34 @@ Add `--compatibility` and an explicit `--duration 24h` (and optionally `--source
 ./firesync assess status --input ./workload_capture.json --compatibility
 ```
 
-### 4. Dry-Run Simulation (No MongoDB Cluster Required)
+### 4. Recommend Migration Configuration Defaults
+
+Pass `--recommend-config` to size FireSync backfill, CDC, connection pool, ramp-up, retry, index, and data-transform settings for your migration VM, source MongoDB capacity, and observed workload. Like `--compatibility`, omitting `--duration` defaults to `0s` for an immediate metadata and `$sample` recommendation (pass `--duration 24h` or `--expected-write-qps <N>` for peak CDC write-rate sizing):
+
+```bash
+# Inspect recommendations and write a 0600 placeholder JSON file with source_connection placeholders
+./firesync assess start \
+  --compatibility \
+  --recommend-config \
+  --config-out ./recommended_config.json
+
+# Tune offline against a saved capture for the current migration VM (opt-in local VM assessment)
+./firesync assess status \
+  --input ./workload_capture.json \
+  --assess-migration-vm \
+  --expected-write-qps 5000 \
+  --source-impact low \
+  --config-out ./recommended_for_this_vm.json
+```
+
+### 5. Dry-Run Simulation (No MongoDB Cluster Required)
 
 ```bash
 ./firesync assess dry-run --duration-hours 24 --out ./sample_capture.json
-./firesync assess status --input ./sample_capture.json --compatibility
+./firesync assess status --input ./sample_capture.json --compatibility --recommend-config
 ```
 
-### 5. Optional Source Code Operator and Command Inventory
+### 6. Optional Source Code Operator and Command Inventory
 
 ```bash
 # Baseline $-operator inventory
@@ -127,6 +153,31 @@ When `--compatibility` is enabled, `firesync assess` collects additional anonymo
   - Unsupported BSON values (`JavaScript`, `JavaScriptWithScope`, `Symbol`, `Undefined`, `DBPointer`, and `DBRef`), out-of-range BSON Dates (outside `0001-01-01` to `9999-12-31`), and invalid BSON Regex option flags (outside unique sorted `i, m, s, u, x`).
 - Observed commands, options, and operators (from profiler, slow-query logs, `$currentOp`, and optional `--source-dir` scans): unsupported/partial `$`-operators, unsupported MongoDB commands (such as `mapReduce`, `renameCollection`, `reIndex`, `dropDatabase`), and unsupported command options (such as `find.collation`, `find.tailable`, `find.allowDiskUse`, `aggregate.let`, `create.validator`).
 - Source migration prerequisites (always checked on `start` and `status`): MongoDB version (`4.0.21+`, `4.2.10+`, `4.4.2+`, `5.0-8.0`, `6.0+` when `fullDocumentMode` is `whenAvailable`/`required`), replica set or sharded cluster topology, oplog retention window (< 24h warning), and `changeStreamPreAndPostImages`.
+
+## Migration Configuration Recommendations (`--recommend-config`)
+
+When `--recommend-config`, `--assess-migration-vm`, or `--config-out` is passed on `assess start` or `assess status`, FireSync evaluates:
+
+- Recommended migration host to provision (default): recommends a migration VM tier (vCPUs, RAM, disk headroom, and example GCE machine type) sized to the MongoDB workload, source MongoDB host capacity, and connection/impact headroom — without inspecting the machine where `firesync assess` happens to be running — and tunes migration parameters for that recommended host.
+- Optional migration VM assessment (`--assess-migration-vm`): if you choose to run FireSync on an existing or differently sized VM instead of provisioning the recommended host, pass `--assess-migration-vm` on that migration VM to inspect its vCPUs, RAM (respecting Linux cgroup v1/v2 limits), free disk space, and `RLIMIT_NOFILE` limits (recording only numeric capacities and OS/architecture, never hostnames or IPs) and tune the migration config specifically to that VM.
+- Source MongoDB capacity and topology: during `assess start --recommend-config`, collects aggregate zero-PII capacity headroom (`serverStatus` connection headroom, WiredTiger cache ceiling, and best-effort `admin.hostInfo` core/RAM counts) strictly in memory and persists it inside `AssessReport` (`ReportStore`) without altering the `mongo-capture/1.0` file schema. Re-sizing a saved report via `assess status --report-id <id>` reuses that recorded source capacity; re-sizing directly from a standalone `workload_capture.json` via `assess status --input <capture.json>` falls back to topology- and node-count-based source caps. Adjust source read/stream aggressiveness with `--source-impact` (`low`, `balanced`, or `high`).
+- Workload profile and compatibility signals: database and collection inventory (excluding views, time-series, capped collections, GridFS, and non-simple collations; flagging reserved collection names for rename), heavy-tail effective document size (`max(weightedAvg, 0.5 * P95)`), primary-only write QPS and peak burst rate (or `--expected-write-qps` override), `_id` and field-name transform requirements, and secondary index inventory.
+
+Safety guarantees built into the recommendation engine:
+
+- Memory-bounded concurrency: models FireSync's backfill reader/writer buffers and concurrent multi-database CDC worker channel allocations to prevent out-of-memory failures on smaller VMs.
+- Source and file-descriptor caps: bounds backfill read cursors and CDC stream partitions within FireSync's per-pair source connection pool and available source connection headroom, and bounds `targetMaxPoolSize` within the host's `RLIMIT_NOFILE` limit.
+- Safe index and transform defaults: serializes `indexConcurrency: 1`, disables `syncAllIndexes` when unique indexes, unsupported indexes, or large databases (>= 1M docs or >= 5 GiB) are present, enables adaptive `backfillRampUp`, and monotonically enables compatibility transforms (`dropEmptyFieldNames`, `convertLongFieldNamesInNestedDocs`, `retryConfig.convertInvalidIds`) when sampled violations exist.
+- Placeholder JSON output: `--config-out` writes a temporary `0600` placeholder JSON file (`"schema_status": "placeholder"`) containing a shared `source_connection` placeholder and computed sizing parameters until the finalized FireSync migration config schema is locked.
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--recommend-config` | `false` | Recommend a migration host size to provision based on MongoDB workload, host size, and headroom, plus tuned FireSync configuration defaults and parameter rationales (does not inspect the local running VM). |
+| `--assess-migration-vm` | `false` | Opt-in: inspect the current running VM (vCPUs, RAM, disk, `RLIMIT_NOFILE`) and tune recommended migration parameters to this VM instead of the recommended host to provision (implies `--recommend-config`). |
+| `--config-out <path>` | _(empty)_ | Write a `0600` placeholder JSON file containing recommended sizing parameters and a shared `source_connection` placeholder (implies `--recommend-config`; refuses overwrite unless `--overwrite` is passed). |
+| `--overwrite` | `false` | Allow `--config-out` to replace an existing file. |
+| `--expected-write-qps <N>` | _(observed)_ | Override or supply expected peak CDC write ops/sec (useful for instant `--duration 0s` captures; requires `--recommend-config`). |
+| `--source-impact <level>` | `balanced` | Source MongoDB aggressiveness: `low` (protect busy production), `balanced`, or `high` (fastest backfill/CDC). |
 
 ## Structured JSON Output and Exit Codes
 
@@ -155,7 +206,7 @@ Semantic exit codes:
 
 | Workload Pattern | Recommended Approach | CLI Pattern |
 | :--- | :--- | :--- |
-| Fast compatibility audit | Instant metadata + `$sample` check | `--compatibility` (defaults to `--duration 0s`) |
+| Fast compatibility or config recommendation audit | Instant metadata + `$sample` check | `--compatibility` or `--recommend-config` (defaults to `--duration 0s`; add `--expected-write-qps` if peak write rate is known) |
 | Steady 24/7 OLTP traffic | 24 hours continuous | `--duration 24h --poll-interval 30s` |
 | Strong weekday vs. weekend or day/night swings | 7 days continuous with automatic crash-safe checkpointing | `--duration 168h --poll-interval 60s --out ./week.json` |
 | Known peak + off-peak + nightly batch windows | Stratified multi-window captures with `--window-weight-hours` | Run 3 captures (`peak`, `offpeak`, `batch`) whose weights sum to `168` hours/week using the same `--anonymize-salt` |
@@ -166,7 +217,7 @@ Avoid sampling only a few minutes of quiet traffic when collecting workload sizi
 
 Create a dedicated read-only user with the minimum privileges needed for the options you enable:
 
-- Baseline read-only roles (all deployments): Built-in `readAnyDatabase` and `clusterMonitor` roles on `admin`. Covers database, collection, and index inventory (`listDatabases`, `listCollections`, `listIndexes`, `$indexStats`, `$collStats`, `$listSearchIndexes`), document sampling (`$sample` / `find`), Change Stream bursts, pre-existing `system.profile` reads, `serverStatus`, `top`, `$currentOp`, `listShards`, and `getClusterParameter`.
+- Baseline read-only roles (all deployments): Built-in `readAnyDatabase` and `clusterMonitor` roles on `admin`. Covers database, collection, and index inventory (`listDatabases`, `listCollections`, `listIndexes`, `$indexStats`, `$collStats`, `$listSearchIndexes`), document sampling (`$sample` / `find`), Change Stream bursts, pre-existing `system.profile` reads, `serverStatus`, best-effort `hostInfo` (when `--recommend-config` is enabled), `top`, `$currentOp`, `listShards`, and `getClusterParameter`. On deployments where `hostInfo` is restricted (such as Atlas Shared tiers), `firesync assess` gracefully omits host core/RAM counts and falls back to `serverStatus` headroom.
 - Oplog retention inspection (optional, recommended for live migration planning): `read` on `local`, or a custom privilege with `find` on `local.oplog.rs`. Built-in `readAnyDatabase` and `clusterMonitor` exclude `local`; without it, `firesync assess` logs a warning and omits `oplog_window_seconds`.
 - Live sampled profiling (`--enable-profiler`, optional on MongoDB 3.6+): A custom role granting `enableProfiler` on each target database (or `dbAdminAnyDatabase`). Without it, `firesync assess` logs a warning and continues in passive mode.
 
@@ -208,7 +259,7 @@ The generated capture JSON preserves backwards compatibility with `mongo-capture
 - `cluster`: Topology type (`standalone`, `replicaset`, `sharded`), MongoDB version, Atlas flag, discovered nodes, scanned databases, `oplog_window_seconds`, and MongoDB 6.0+ `pre_and_post_images_expire_after_seconds`.
 - `compatibility_collected` (optional): `true` when collected with `--compatibility` enabled.
 - `collections`: `collStats` logical and compressed sizes, `has_pre_and_post_images`, index specifications, `$indexStats` usage counts, `top` per-collection read/write counts, and anonymous per-document `doc_samples` (`BSONShapeMetrics` + `IndexEntrySample`). When `--compatibility` is enabled, also populates additive collection/index option flags (`has_validator`, `has_collation`, `is_clustered`, index `has_collation`, `has_storage_engine`, `has_drop_dups`) and anonymous violation counters (`dbref_hits`, `nested_long_field_name_hits`, `reserved_field_name_hits`, `invalid_composite_id_hits`, `out_of_range_date_hits`, `invalid_regex_option_hits`).
-- `snapshots`: Periodic per-node `serverStatus` counter time-series (`opcounters`, `metrics.document`, `metrics.queryExecutor`, `metrics.ttl`, `network.bytesOut`, `uptime`).
+- `snapshots`: Periodic per-node `serverStatus` counter time-series (`opcounters`, `metrics.document`, `metrics.queryExecutor`, `metrics.ttl`, `network.bytesOut`, `uptime`). Note: source capacity headroom collected by `--recommend-config` is stored only in `AssessReport` (`ReportStore`), keeping `mongo-capture/1.0` capture files strictly unchanged.
 - `query_profile`: Execution plan breakdown (`IDHACK`, `IXSCAN`, `COLLSCAN`, `TEXT`, `GEO_NEAR`, `count`), bounded anonymous `query_samples`, DML `nMatched`/`nModified`/`nDeleted` counters, observed `$`-operators and commands, and (when `--compatibility` is enabled) allowlisted `command_options_seen`.
 - `change_stream_bursts`: Duty-cycled Change Stream event mix (`insert`/`update`/`replace`/`delete`), diff sizes, removed-field shrink counts, transaction event counts, and index-field modification frequencies.
 - `change_stream_usage`: Zero-PII summary of existing customer Change Stream consumers (`max_concurrent_consumers`, `uses_default_mode`, `uses_update_lookup`, `uses_historical_pre_post_images`, `namespaces_observed`, `detection_sources`).

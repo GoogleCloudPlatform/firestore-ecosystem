@@ -29,6 +29,11 @@ import (
 )
 
 func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, role string) (schema.NodeCounterSnapshot, error) {
+	snap, _, err := sampleServerStatusWithOptions(ctx, client, nodeID, role, false)
+	return snap, err
+}
+
+func sampleServerStatusWithOptions(ctx context.Context, client mongoclient.Client, nodeID, role string, collectCapacity bool) (schema.NodeCounterSnapshot, *nodeCapacitySample, error) {
 	sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
@@ -40,6 +45,22 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 			LegacyIsMaster bool   `bson:"ismaster"`
 			Secondary      bool   `bson:"secondary"`
 		} `bson:"repl"`
+		Connections struct {
+			Current   int64  `bson:"current,truncate"`
+			Available *int64 `bson:"available,truncate"`
+		} `bson:"connections"`
+		WiredTiger *struct {
+			Cache struct {
+				MaxBytesConfigured  int64 `bson:"maximum bytes configured,truncate"`
+				BytesCurrentlyIn    int64 `bson:"bytes currently in the cache,truncate"`
+				TrackedDirtyBytesIn int64 `bson:"tracked dirty bytes in the cache,truncate"`
+			} `bson:"cache"`
+			ConcurrentTransactions struct {
+				Read struct {
+					Available *int64 `bson:"available,truncate"`
+				} `bson:"read"`
+			} `bson:"concurrentTransactions"`
+		} `bson:"wiredTiger"`
 		Opcounters struct {
 			Insert  int64 `bson:"insert,truncate"`
 			Query   int64 `bson:"query,truncate"`
@@ -78,11 +99,11 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 	if err != nil {
 		raw, err = client.RunCommandRaw(sctx, "admin", []mongoclient.KV{{Key: "serverStatus", Value: 1}})
 		if err != nil {
-			return schema.NodeCounterSnapshot{}, err
+			return schema.NodeCounterSnapshot{}, nil, err
 		}
 	}
 	if err := bson.Unmarshal(raw, &ss); err != nil {
-		return schema.NodeCounterSnapshot{}, err
+		return schema.NodeCounterSnapshot{}, nil, err
 	}
 
 	// Subtract MongoDB 4.4+ internal secondary mirrored reads (cache-warming traffic mirrored
@@ -135,7 +156,36 @@ func sampleServerStatus(ctx context.Context, client mongoclient.Client, nodeID, 
 		TTLDeletedDocuments: ss.Metrics.TTL.DeletedDocuments,
 		NetworkBytesOut:     ss.Network.BytesOut,
 	}
-	return snap, nil
+	var capSample *nodeCapacitySample
+	if collectCapacity {
+		s := nodeCapacitySample{}
+		if ss.Connections.Current > 0 {
+			s.ConnectionsCurrent = ss.Connections.Current
+		}
+		if ss.Connections.Available != nil {
+			s.HasConnectionsAvailable = true
+			s.ConnectionsAvailable = max(int64(0), *ss.Connections.Available)
+		}
+		if ss.WiredTiger != nil {
+			if ss.WiredTiger.Cache.MaxBytesConfigured > 0 {
+				s.WiredTigerCacheMaxBytes = ss.WiredTiger.Cache.MaxBytesConfigured
+			}
+			if ss.WiredTiger.Cache.BytesCurrentlyIn > 0 {
+				s.WiredTigerCacheUsedBytes = ss.WiredTiger.Cache.BytesCurrentlyIn
+			}
+			if ss.WiredTiger.Cache.TrackedDirtyBytesIn > 0 {
+				s.WiredTigerCacheDirtyBytes = ss.WiredTiger.Cache.TrackedDirtyBytesIn
+			}
+			if ss.WiredTiger.ConcurrentTransactions.Read.Available != nil {
+				s.HasReadTicketsAvailable = true
+				s.ReadTicketsAvailable = max(int64(0), *ss.WiredTiger.ConcurrentTransactions.Read.Available)
+			}
+		}
+		if s.ConnectionsCurrent > 0 || s.HasConnectionsAvailable || s.WiredTigerCacheMaxBytes > 0 || s.HasReadTicketsAvailable {
+			capSample = &s
+		}
+	}
+	return snap, capSample, nil
 }
 
 type topCollCounts struct {

@@ -37,7 +37,12 @@ func TestLoad_AssessJSONConfigWithInlineSourceConnection(t *testing.T) {
   "compatibility": true,
   "sample_docs": 100,
   "anonymize_names": true,
-  "out": "./capture.json"
+  "out": "./capture.json",
+  "recommend_config": {
+    "enabled": true,
+    "assess_migration_vm": true,
+    "source_impact": "low"
+  }
 }`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -57,6 +62,9 @@ func TestLoad_AssessJSONConfigWithInlineSourceConnection(t *testing.T) {
 	}
 	if loaded.Durations.PollInterval == nil || *loaded.Durations.PollInterval != 15*time.Second {
 		t.Errorf("PollInterval = %v, want 15s", loaded.Durations.PollInterval)
+	}
+	if loaded.Assess == nil || loaded.Assess.RecommendConfig == nil || loaded.Assess.RecommendConfig.SourceImpact != "low" {
+		t.Errorf("RecommendConfig = %+v", loaded.Assess)
 	}
 }
 
