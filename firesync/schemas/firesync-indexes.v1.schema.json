@@ -27,7 +27,7 @@
         "afterBackfill",
         "manual"
       ],
-      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly)."
+      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly). When backfill.mode is \"disabled\", only \"manual\" is valid."
     },
     "indexKeyField": {
       "type": "object",

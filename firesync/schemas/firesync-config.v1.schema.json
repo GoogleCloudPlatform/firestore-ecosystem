@@ -203,6 +203,19 @@
                     "rename"
                   ]
                 }
+              },
+              "indexes": {
+                "properties": {
+                  "include": {
+                    "items": {
+                      "properties": {
+                        "buildTiming": {
+                          "const": "manual"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -272,7 +285,7 @@
             "file": {
               "type": "string",
               "minLength": 1,
-              "description": "Path (relative to this config file) or gs:// URI to a JSON file matching firesync-collections.v1.schema.json."
+              "description": "Path (relative to this config file) or gs:// URI to a YAML (or JSON) file matching firesync-collections.v1.schema.json."
             }
           }
         },
@@ -321,7 +334,7 @@
         "afterBackfill",
         "manual"
       ],
-      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly)."
+      "description": "When an index should be built: beforeBackfill (before bulk copy, e.g., to enforce uniqueness during load), afterBackfill (after bulk copy completes), or manual (skipped unless targeted explicitly). When backfill.mode is \"disabled\", only \"manual\" is valid."
     },
     "indexKeyField": {
       "type": "object",
@@ -418,7 +431,7 @@
             "file": {
               "type": "string",
               "minLength": 1,
-              "description": "Path (relative to this config file) or gs:// URI to a JSON file matching firesync-indexes.v1.schema.json."
+              "description": "Path (relative to this config file) or gs:// URI to a YAML (or JSON) file matching firesync-indexes.v1.schema.json."
             }
           }
         },
@@ -560,7 +573,7 @@
             },
             "byType": {
               "type": "object",
-              "description": "Optional per-BSON-type remediation overrides keyed by MongoDB $type alias (e.g., hash_sha256 for array, dlq for null).",
+              "description": "Optional per-BSON-type remediation overrides keyed by MongoDB $type alias (e.g., hash_sha256 for array, dlq for \"null\"; quote \"null\" in YAML so it is parsed as a string key).",
               "propertyNames": {
                 "$ref": "#/$defs/bsonIdType"
               },

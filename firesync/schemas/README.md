@@ -1,17 +1,24 @@
-# FireSync v1 JSON Configuration Schemas
+# FireSync v1 Configuration Schemas
 
-This directory defines the Draft 2020-12 JSON Schemas for FireSync's versioned configuration format (`schemaVersion: 1`).
+This directory defines the Draft 2020-12 JSON Schemas for FireSync's versioned configuration format (`schemaVersion: 1`). FireSync uses **YAML** as its canonical human-authored configuration format (`sync_config.yaml`), while also accepting explicit `.json` config and catalog files validated against the same schemas.
 
 ## Schema Files
 
 | File | Purpose |
 | :--- | :--- |
-| [`firesync-config.v1.schema.json`](firesync-config.v1.schema.json) | Main FireSync configuration (`firesync_config.json`) |
-| [`firesync-collections.v1.schema.json`](firesync-collections.v1.schema.json) | Standalone schema for external files referenced via `collections.file` |
-| [`firesync-indexes.v1.schema.json`](firesync-indexes.v1.schema.json) | Standalone schema for external files referenced via `indexes.file` |
-| [`example_config.jsonc`](example_config.jsonc) | Complete, validated v1 configuration with inline comments explaining every field |
+| [`firesync-config.v1.schema.json`](firesync-config.v1.schema.json) | Main FireSync configuration (`sync_config.yaml`) |
+| [`firesync-collections.v1.schema.json`](firesync-collections.v1.schema.json) | Standalone schema for external YAML (or JSON) files referenced via `collections.file` |
+| [`firesync-indexes.v1.schema.json`](firesync-indexes.v1.schema.json) | Standalone schema for external YAML (or JSON) files referenced via `indexes.file` |
+| [`example_config.yaml`](example_config.yaml) | Complete, validated v1 YAML configuration with inline comments explaining every field |
 
-Point `"$schema"` at the relative path (or raw GitHub URL) in any config file to enable editor autocomplete, hover descriptions, and strict validation (`additionalProperties: false`).
+For editor autocomplete, hover descriptions, and strict validation (`additionalProperties: false`), add a `# yaml-language-server: $schema=./firesync-config.v1.schema.json` comment header (or raw GitHub URL) to YAML configs, or set `"$schema"` in explicit `.json` configs.
+
+### YAML Subset Rules
+
+To keep configs deterministic and avoid common YAML pitfalls:
+- **Quote YAML-sensitive strings:** quote `"null"` when used as a map key in `schema.transforms.documentId.byType`, quote prefixes ending in `:` (`"_converted:"`, `"_sha256:"`, `"_esc:"`), quote RFC-3339 timestamps (`"2026-09-01T00:00:00Z"`), and quote special strings such as `"(default)"`.
+- **No YAML anchors, aliases, merge keys, or custom tags:** `&anchor`, `*alias`, `<<:`, duplicate map keys, and non-string map keys are rejected by the loader.
+- **Machine-owned files stay JSON/JSONL:** runtime snapshots (`schema_snapshot.json`), resume tokens, DLQ ledgers, reports, telemetry snapshots, and CLI `--json` output remain strict JSON/JSONL.
 
 ## Design Overview
 
@@ -31,18 +38,18 @@ Point `"$schema"` at the relative path (or raw GitHub URL) in any config file to
 
 Each migration stage supports `mode`: `"automatic"`, `"manual"`, or `"disabled"`:
 
-- **`backfill.mode`** (default `"automatic"`): `"automatic"` starts backfill after resume-token capture; `"manual"` waits for explicit `firesync backfill start`; `"disabled"` selects **CDC-only mode** (lifts the backfill-complete gate on CDC, bypasses `target.requireEmpty`, and disallows `collections.rename`).
+- **`backfill.mode`** (default `"automatic"`): `"automatic"` starts backfill after resume-token capture; `"manual"` waits for explicit `firesync backfill start`; `"disabled"` selects **CDC-only mode** (lifts the backfill-complete gate on CDC, bypasses `target.requireEmpty`, disallows `collections.rename`, and requires any `schema.indexes.include[]` entry to use `buildTiming: "manual"`).
 - **`cdc.mode`** (default `"automatic"`): `"automatic"` starts CDC automatically once backfill reaches `COMPLETED` (or immediately when `backfill.mode == "disabled"`); `"manual"` waits for `firesync cdc start` (still blocked until backfill completes unless `backfill.mode == "disabled"`); `"disabled"` selects **backfill-only mode** (skips resume-token capture).
-- **`cdc.startAt`** (CDC-only): optional starting position (`{"type": "now"}`, `{"type": "timestamp", "value": "<RFC-3339 with offset>"}`, or `{"type": "resumeTokenFile", "value": "<path>"}`). Rejected unless `backfill.mode == "disabled"` and `cdc.mode != "disabled"`; fail-closed on invalid timestamps or unreadable token files.
+- **`cdc.startAt`** (CDC-only): optional starting position (`type: now`, `type: timestamp` with RFC-3339 offset `value`, or `type: resumeTokenFile` with path `value`). Rejected unless `backfill.mode == "disabled"` and `cdc.mode != "disabled"`; fail-closed on invalid timestamps or unreadable token files.
 - **`cdc.fullDocumentMode`**: `"updateLookup"` (default; MongoDB 4.0+) or `"postImage"` (MongoDB 6.0+ post-images; maps to MongoDB driver `fullDocument: "required"` and fails fast if pre/post-images are disabled on any migrated collection). Modes that can emit null `fullDocument` payloads on updates are intentionally excluded.
 - **`indexes.mode`** (default `"manual"`): `"manual"` expects explicit `firesync index apply --phase ...`; `"automatic"` runs `beforeBackfill`/`afterBackfill` phases around backfill (only valid when `backfill.mode == "automatic"`; indexes with `buildTiming: "manual"` are still skipped); `"disabled"` skips index sync.
 
 ### 3. Symmetric `collections` and `indexes` Catalogs
 
-Both `collections` and `indexes` support concise inline rules or an optional external `"file"` (local relative path or `gs://...` URI) using the identical schema:
+Both `collections` and `indexes` support concise inline rules or an optional external `file` (local relative path or `gs://...` URI, in YAML or JSON) using the identical schema:
 
-- **`collections`:** either `{ "file": "..." }` **or** inline `{ include?, exclude?, rename? }`. Omitting `include` migrates all non-excluded collections. `rename` is only supported when backfilling (`backfill.mode != "disabled"`). All other references (`indexes`, DLQ, `verify`) use source collection names.
-- **`indexes`:** either `{ "file": "..." }` **or** inline `{ "include": [ ... ] }` with ordered `key` arrays (`[{"field": "...", "order": 1}]`) so compound index field order survives Go decoding and canonical hashing. Use `indexes.file` for large index catalogs (50–1,000+ indexes).
+- **`collections`:** either `file: ...` **or** inline `include` / `exclude` / `rename`. Omitting `include` migrates all non-excluded collections. `rename` is only supported when backfilling (`backfill.mode != "disabled"`). All other references (`indexes`, DLQ, `verify`) use source collection names.
+- **`indexes`:** either `file: ...` **or** inline `include: [...]` with ordered `key` arrays (`- field: ...` / `order: 1`) so compound index field order survives Go decoding and canonical hashing. Use `indexes.file` for large index catalogs (50–1,000+ indexes).
 
 ### 4. Deterministic `_id` and Field Transforms, DLQ, and Verify
 
@@ -53,28 +60,33 @@ Both `collections` and `indexes` support concise inline rules or an optional ext
 
 ## Example & Alternate Mode Snippets
 
-See [`example_config.jsonc`](example_config.jsonc) for the complete, inline-commented v1 configuration (validated directly in `schema_test.go` after stripping JSONC comments).
+See [`example_config.yaml`](example_config.yaml) for the complete, inline-commented v1 configuration (validated directly in `schema_test.go`).
 
 ### External catalog files (`collections.file` / `indexes.file`)
-```jsonc
-"collections": { "file": "./collections.json" },
-"indexes": { "file": "./indexes.json" }
+```yaml
+schema:
+  collections:
+    file: ./collections.yaml   # YAML or JSON matching firesync-collections.v1.schema.json
+  indexes:
+    file: ./indexes.yaml       # YAML or JSON matching firesync-indexes.v1.schema.json
 ```
 
 ### Backfill-only vs. CDC-only orchestration modes
-```jsonc
-// Backfill-only (skips resume-token capture and CDC):
-"backfill": { "mode": "automatic" },
-"cdc":      { "mode": "disabled" }
+```yaml
+# Backfill-only (skips resume-token capture and CDC):
+backfill:
+  mode: automatic
+cdc:
+  mode: disabled
 
-// CDC-only (skips backfill, lifts the backfill == COMPLETED gate on CDC,
-// bypasses target.requireEmpty, and disallows schema.collections.rename):
-"backfill": { "mode": "disabled" },
-"cdc": {
-  "mode": "automatic",
-  "startAt": {
-    "type": "timestamp",
-    "value": "2026-09-01T00:00:00Z"
-  }
-}
+# CDC-only (skips backfill, lifts the backfill == COMPLETED gate on CDC,
+# bypasses target.requireEmpty, disallows schema.collections.rename, and
+# requires any schema.indexes.include[] entry to use buildTiming: manual):
+backfill:
+  mode: disabled
+cdc:
+  mode: automatic
+  startAt:
+    type: timestamp
+    value: "2026-09-01T00:00:00Z"
 ```

@@ -22,20 +22,23 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v4"
 )
 
-const draft202012 = "https://json-schema.org/draft/2020-12/schema"
+const (
+	draft202012            = "https://json-schema.org/draft/2020-12/schema"
+	yamlSchemaHeaderPrefix = "# yaml-language-server: $schema="
+)
 
 func loadJSON(t *testing.T, path string) any {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
-	}
-	if strings.HasSuffix(path, ".jsonc") {
-		raw = stripJSONCComments(raw)
 	}
 	var doc any
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -46,52 +49,132 @@ func loadJSON(t *testing.T, path string) any {
 	return doc
 }
 
-// stripJSONCComments strips // line comments and /* */ block comments outside
-// JSON string literals so commented JSONC examples validate cleanly with stdlib encoding/json.
-func stripJSONCComments(src []byte) []byte {
-	out := make([]byte, 0, len(src))
-	inString := false
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if inString {
-			out = append(out, c)
-			if c == '\\' && i+1 < len(src) {
-				i++
-				out = append(out, src[i])
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			out = append(out, c)
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
-			i += 2
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			if i < len(src) && src[i] == '\n' {
-				out = append(out, '\n')
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
-			i += 2
-			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
-				if src[i] == '\n' {
-					out = append(out, '\n')
-				}
-				i++
-			}
-			i++
-			continue
-		}
-		out = append(out, c)
+func loadYAML(t *testing.T, path string) (any, string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
 	}
-	return out
+	var schemaRel string
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, yamlSchemaHeaderPrefix) {
+			schemaRel = strings.TrimSpace(strings.TrimPrefix(trimmed, yamlSchemaHeaderPrefix))
+			break
+		}
+	}
+	doc, err := parseYAMLBytes(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return doc, schemaRel
+}
+
+// parseYAMLBytes parses a single YAML document into JSON-compatible Go values
+// while enforcing FireSync's strict YAML subset rules (no anchors/aliases,
+// no merge keys, no explicit tags, no implicit timestamps, no duplicate keys,
+// and string-only map keys so unquoted `null:` fails closed).
+func parseYAMLBytes(raw []byte) (any, error) {
+	var root yaml.Node
+	if err := yaml.Load(raw, &root, yaml.WithUniqueKeys()); err != nil {
+		return nil, err
+	}
+	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
+		return nil, fmt.Errorf("expected a single YAML document")
+	}
+	return yamlNodeToValue(root.Content[0], "$")
+}
+
+func yamlNodeToValue(n *yaml.Node, path string) (any, error) {
+	if n.Anchor != "" {
+		return nil, fmt.Errorf("%s (line %d): YAML anchors (&%s) are not allowed", path, n.Line, n.Anchor)
+	}
+	if n.Style&yaml.TaggedStyle != 0 {
+		return nil, fmt.Errorf("%s (line %d): explicit YAML tags (%s) are not allowed", path, n.Line, n.Tag)
+	}
+	switch n.Kind {
+	case yaml.AliasNode:
+		return nil, fmt.Errorf("%s (line %d): YAML aliases (*%s) are not allowed", path, n.Line, n.Value)
+	case yaml.MappingNode:
+		m := make(map[string]any, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			v := n.Content[i+1]
+			if k.Anchor != "" {
+				return nil, fmt.Errorf("%s (line %d): YAML anchors (&%s) are not allowed", path, k.Line, k.Anchor)
+			}
+			if k.Style&yaml.TaggedStyle != 0 {
+				return nil, fmt.Errorf("%s (line %d): explicit YAML tags (%s) are not allowed", path, k.Line, k.Tag)
+			}
+			if k.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("%s (line %d): mapping keys must be strings", path, k.Line)
+			}
+			tag := k.ShortTag()
+			if tag == "!!merge" {
+				return nil, fmt.Errorf("%s (line %d): YAML merge keys (<<) are not allowed", path, k.Line)
+			}
+			if tag != "!!str" {
+				return nil, fmt.Errorf("%s (line %d): mapping key %q resolved as %s, want string (quote keys like \"null\" in YAML)", path, k.Line, k.Value, tag)
+			}
+			if _, exists := m[k.Value]; exists {
+				return nil, fmt.Errorf("%s.%s (line %d): duplicate mapping key", path, k.Value, k.Line)
+			}
+			val, err := yamlNodeToValue(v, path+"."+k.Value)
+			if err != nil {
+				return nil, err
+			}
+			m[k.Value] = val
+		}
+		return m, nil
+	case yaml.SequenceNode:
+		out := make([]any, 0, len(n.Content))
+		for i, item := range n.Content {
+			val, err := yamlNodeToValue(item, fmt.Sprintf("%s[%d]", path, i))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, val)
+		}
+		return out, nil
+	case yaml.ScalarNode:
+		switch tag := n.ShortTag(); tag {
+		case "!!str":
+			return n.Value, nil
+		case "!!bool":
+			var b bool
+			if err := n.Decode(&b); err != nil {
+				return nil, fmt.Errorf("%s (line %d): invalid bool %q: %w", path, n.Line, n.Value, err)
+			}
+			return b, nil
+		case "!!int":
+			var iv int64
+			if err := n.Decode(&iv); err == nil {
+				return json.Number(strconv.FormatInt(iv, 10)), nil
+			}
+			var uv uint64
+			if err := n.Decode(&uv); err == nil {
+				return json.Number(strconv.FormatUint(uv, 10)), nil
+			}
+			return nil, fmt.Errorf("%s (line %d): invalid integer %q", path, n.Line, n.Value)
+		case "!!float":
+			var fv float64
+			if err := n.Decode(&fv); err != nil {
+				return nil, fmt.Errorf("%s (line %d): invalid float %q: %w", path, n.Line, n.Value, err)
+			}
+			if math.IsNaN(fv) || math.IsInf(fv, 0) {
+				return nil, fmt.Errorf("%s (line %d): non-finite float %q is not allowed", path, n.Line, n.Value)
+			}
+			return json.Number(strconv.FormatFloat(fv, 'g', -1, 64)), nil
+		case "!!null":
+			return nil, nil
+		case "!!timestamp":
+			return nil, fmt.Errorf("%s (line %d): unquoted timestamp %q is not allowed; quote RFC-3339 strings in YAML", path, n.Line, n.Value)
+		default:
+			return nil, fmt.Errorf("%s (line %d): unsupported YAML scalar tag %s", path, n.Line, tag)
+		}
+	default:
+		return nil, fmt.Errorf("%s (line %d): unsupported YAML node kind %v", path, n.Line, n.Kind)
+	}
 }
 
 func parseJSONString(t *testing.T, raw string) any {
@@ -101,6 +184,15 @@ func parseJSONString(t *testing.T, raw string) any {
 	dec.UseNumber()
 	if err := dec.Decode(&doc); err != nil {
 		t.Fatalf("parse test JSON: %v", err)
+	}
+	return doc
+}
+
+func parseYAMLString(t *testing.T, raw string) any {
+	t.Helper()
+	doc, err := parseYAMLBytes([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse test YAML: %v", err)
 	}
 	return doc
 }
@@ -177,31 +269,75 @@ func TestSchemaStructuralIntegrity(t *testing.T) {
 }
 
 func TestExampleConfigValidatesAgainstSchema(t *testing.T) {
-	// Ensure JSONC comment stripping preserves URLs and escaped quotes inside strings.
-	stripped := stripJSONCComments([]byte("{\n  // line comment\n  \"uri\": \"gs://bucket/prefix\",\n  \"escaped\": \"a \\\" // not a comment\"\n  /* block */\n}\n"))
-	var parsed map[string]string
-	if err := json.Unmarshal(stripped, &parsed); err != nil {
-		t.Fatalf("stripJSONCComments produced invalid JSON: %v", err)
+	doc, schemaRel := loadYAML(t, "example_config.yaml")
+	if _, ok := doc.(map[string]any); !ok {
+		t.Fatal("example_config.yaml: expected YAML mapping object")
 	}
-	if parsed["uri"] != "gs://bucket/prefix" || parsed["escaped"] != `a " // not a comment` {
-		t.Fatalf("stripJSONCComments corrupted string values: %#v", parsed)
-	}
-
-	doc := loadJSON(t, "example_config.jsonc")
-	obj, ok := doc.(map[string]any)
-	if !ok {
-		t.Fatal("example_config.jsonc: expected JSON object")
-	}
-	schemaRel, _ := obj["$schema"].(string)
 	if schemaRel == "" {
-		t.Fatal("example_config.jsonc: missing $schema pointer")
+		t.Fatal("example_config.yaml: missing # yaml-language-server: $schema=... header")
 	}
 	schema, ok := loadJSON(t, schemaRel).(map[string]any)
 	if !ok {
 		t.Fatalf("%s: schema must be a JSON object", schemaRel)
 	}
 	if errs := validate(schema, schema, doc, "$"); len(errs) > 0 {
-		t.Errorf("example_config.jsonc failed validation against %s:\n  %s", schemaRel, strings.Join(errs, "\n  "))
+		t.Errorf("example_config.yaml failed validation against %s:\n  %s", schemaRel, strings.Join(errs, "\n  "))
+	}
+
+	// Verify YAML-native variants (external YAML catalogs, CDC-only with quoted timestamp, quoted "null" key).
+	validYAMLVariants := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "yaml_external_catalog_files",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: "(default)"
+  collections:
+    file: ./collections.yaml
+  indexes:
+    file: ./indexes.yaml
+`,
+		},
+		{
+			name: "yaml_cdc_only_with_quoted_timestamp_and_null_by_type",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: orders-db
+  transforms:
+    documentId:
+      byType:
+        "null":
+          action: dlq
+backfill:
+  mode: disabled
+cdc:
+  mode: automatic
+  startAt:
+    type: timestamp
+    value: "2026-09-01T00:00:00Z"
+`,
+		},
+	}
+	for _, tc := range validYAMLVariants {
+		t.Run(tc.name, func(t *testing.T) {
+			if errs := validate(schema, schema, parseYAMLString(t, tc.raw), "$"); len(errs) > 0 {
+				t.Errorf("%s failed validation: %v", tc.name, errs)
+			}
+		})
 	}
 
 	// Also verify external file catalog and stage orchestration variants.
@@ -323,11 +459,143 @@ func TestExampleConfigValidatesAgainstSchema(t *testing.T) {
 			  "verify": {"enabled": true, "samplePercent": 10, "maxMismatches": 100}
 			}`,
 		},
+		{
+			name: "cdc_only_with_manual_index_timing",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"},
+			    "indexes": {
+			      "include": [{"collection": "customers", "name": "email_1", "key": [{"field": "email", "order": 1}], "buildTiming": "manual"}]
+			    }
+			  },
+			  "backfill": {"mode": "disabled"},
+			  "cdc": {"mode": "automatic"}
+			}`,
+		},
 	}
 	for _, tc := range validVariants {
 		t.Run(tc.name, func(t *testing.T) {
 			if errs := validate(schema, schema, parseJSONString(t, tc.raw), "$"); len(errs) > 0 {
-				t.Errorf("%s failed validation: %v", tc.name, errs)
+				t.Errorf("%s failed JSON validation: %v", tc.name, errs)
+			}
+			// Valid JSON configs must also parse identically through the YAML loader.
+			if errs := validate(schema, schema, parseYAMLString(t, tc.raw), "$"); len(errs) > 0 {
+				t.Errorf("%s failed YAML-superset validation: %v", tc.name, errs)
+			}
+		})
+	}
+}
+
+func TestYAMLGuardrailsRejectUnsafeConstructs(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unquoted_null_map_key_in_by_type",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: orders-db
+  transforms:
+    documentId:
+      byType:
+        null:
+          action: dlq
+`,
+		},
+		{
+			name: "duplicate_mapping_keys",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: /run/secrets/src
+    database: orders
+    database: orders2
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: orders-db
+`,
+		},
+		{
+			name: "yaml_anchor_and_alias",
+			raw: `
+schemaVersion: 1
+schema:
+  source: &src
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target: *src
+`,
+		},
+		{
+			name: "yaml_merge_key",
+			raw: `
+schemaVersion: 1
+schema:
+  source: &src
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target:
+    <<: *src
+    database: orders-db
+`,
+		},
+		{
+			name: "unquoted_rfc3339_timestamp",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: /run/secrets/src
+    database: orders
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: orders-db
+backfill:
+  mode: disabled
+cdc:
+  mode: automatic
+  startAt:
+    type: timestamp
+    value: 2026-09-01T00:00:00Z
+`,
+		},
+		{
+			name: "explicit_custom_yaml_tag",
+			raw: `
+schemaVersion: 1
+schema:
+  source:
+    connectionStringFile: !!str /run/secrets/src
+    database: orders
+  target:
+    connectionStringFile: /run/secrets/dst
+    database: orders-db
+`,
+		},
+		{
+			name: "multiple_yaml_documents",
+			raw: `
+schemaVersion: 1
+---
+schemaVersion: 1
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseYAMLBytes([]byte(tc.raw)); err == nil {
+				t.Errorf("expected YAML parser to reject %s, but it succeeded", tc.name)
 			}
 		})
 	}
@@ -488,6 +756,36 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
 			    "collections": {"rename": {"customers": "app_customers"}}
+			  },
+			  "backfill": {"mode": "disabled"},
+			  "cdc": {"mode": "automatic"}
+			}`,
+		},
+		{
+			name: "index_before_backfill_rejected_in_cdc_only",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
+			    "indexes": {
+			      "include": [{"collection": "customers", "name": "email_1", "key": [{"field": "email", "order": 1}], "buildTiming": "beforeBackfill"}]
+			    }
+			  },
+			  "backfill": {"mode": "disabled"},
+			  "cdc": {"mode": "automatic"}
+			}`,
+		},
+		{
+			name: "index_after_backfill_rejected_in_cdc_only",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
+			    "indexes": {
+			      "include": [{"collection": "orders", "name": "tags_1", "key": [{"field": "tags", "order": 1}], "multikey": true, "buildTiming": "afterBackfill"}]
+			    }
 			  },
 			  "backfill": {"mode": "disabled"},
 			  "cdc": {"mode": "automatic"}
@@ -1088,15 +1386,39 @@ func TestStandaloneCatalogSchemas(t *testing.T) {
 	collSchema := loadJSON(t, "firesync-collections.v1.schema.json").(map[string]any)
 	idxSchema := loadJSON(t, "firesync-indexes.v1.schema.json").(map[string]any)
 
-	validColl := parseJSONString(t, `{"$schema": "./firesync-collections.v1.schema.json", "include": ["customers", "orders"], "rename": {"customers": "app_customers"}}`)
-	if errs := validate(collSchema, collSchema, validColl, "$"); len(errs) > 0 {
-		t.Errorf("expected valid collections file to pass, got: %v", errs)
+	validCollYAML := parseYAMLString(t, `
+include:
+  - customers
+  - orders
+rename:
+  customers: app_customers
+`)
+	if errs := validate(collSchema, collSchema, validCollYAML, "$"); len(errs) > 0 {
+		t.Errorf("expected valid YAML collections file to pass, got: %v", errs)
 	}
 
-	// Valid explicit include catalog must pass.
+	validColl := parseJSONString(t, `{"$schema": "./firesync-collections.v1.schema.json", "include": ["customers", "orders"], "rename": {"customers": "app_customers"}}`)
+	if errs := validate(collSchema, collSchema, validColl, "$"); len(errs) > 0 {
+		t.Errorf("expected valid JSON collections file to pass, got: %v", errs)
+	}
+
+	validExplicitYAML := parseYAMLString(t, `
+include:
+  - collection: c
+    name: n
+    key:
+      - field: a
+        order: 1
+    buildTiming: afterBackfill
+`)
+	if errs := validate(idxSchema, idxSchema, validExplicitYAML, "$"); len(errs) > 0 {
+		t.Errorf("expected explicit YAML include catalog to pass, got: %v", errs)
+	}
+
+	// Valid explicit JSON include catalog must also pass.
 	validExplicit := parseJSONString(t, `{"$schema": "./firesync-indexes.v1.schema.json", "include": [{"collection": "c", "name": "n", "key": [{"field": "a", "order": 1}], "buildTiming": "afterBackfill"}]}`)
 	if errs := validate(idxSchema, idxSchema, validExplicit, "$"); len(errs) > 0 {
-		t.Errorf("expected explicit include catalog to pass, got: %v", errs)
+		t.Errorf("expected explicit JSON include catalog to pass, got: %v", errs)
 	}
 
 	if errs := validate(collSchema, collSchema, parseJSONString(t, `{"unknown": []}`), "$"); len(errs) == 0 {
@@ -1108,7 +1430,7 @@ func TestStandaloneCatalogSchemas(t *testing.T) {
 }
 
 // validate evaluates the Draft 2020-12 JSON Schema keywords used by FireSync's
-// schemas without adding external dependencies to firesync/go.mod.
+// schemas directly in tests without adding a JSON Schema validator dependency.
 func validate(root, schema map[string]any, val any, path string) []string {
 	var errs []string
 
