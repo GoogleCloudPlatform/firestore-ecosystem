@@ -1,6 +1,6 @@
 # FireSync End-to-End Migration Runbook
 
-This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firesync-${FIRESYNC_VERSION}/firesync` (set in Step 3) so state files stay in one place.
+This runbook covers Firestore setup, Compute Engine provisioning, pre-flight checks, decoupled backfill, live change data capture (CDC), cutover, and cleanup. Rejected document writes go to a dead letter queue (DLQ) so you can resolve and replay them before CDC and cutover. Once on the migration VM, run every FireSync command from `~/firesync-${FIRESYNC_VERSION}/firesync` (set in Step 3) so state files stay in `.firesync/`.
 
 ## Order of Execution
 
@@ -12,7 +12,7 @@ This runbook covers Firestore setup, Compute Engine provisioning, pre-flight che
 | [4. Run Pre-Flight Checks](#4-run-pre-flight-checks) | Migration VM + Workstation | Dry-run backfill and CDC sizing, check source oplog window | Connectivity OK, read rate >= 4x change rate, oplog exceeds backfill time |
 | [5.1 Capture the CDC Resume Token](#51-capture-the-cdc-resume-token) | Migration VM | Clear stale state files for a new migration, run `-mode=capture-resume-token` | Exit code 0 and resume token saved |
 | [5.2 Run the Backfill](#52-run-the-backfill) | Migration VM | Run `-mode=backfill-only` inside tmux | Exit code 0 and zero DLQ failures (otherwise run Step 5.3) |
-| [5.3 Clear the Backfill DLQ](#53-clear-the-backfill-dlq) *(if needed)* | Migration VM | Inspect `dlq-*.jsonl`, fix target or config transforms, run `-mode=retry-dlq` | Exit code 0 and `failed 0` |
+| [5.3 Clear the Backfill DLQ](#53-clear-the-backfill-dlq) *(if needed)* | Migration VM | Inspect `.firesync/dlq-*.jsonl`, fix target or config transforms, run `-mode=retry-dlq` | Exit code 0 and `failed 0` |
 | [5.4 Stream Live CDC](#54-stream-live-cdc) | Migration VM | Run `-mode=cdc-only` until lag stabilizes near zero | Low steady lag and zero active DLQ failures |
 | [6. Cut Over and Verify](#6-cut-over-and-verify) | Migration VM + Workstation | Pause writes, verify drain, stop CDC, run final `-mode=retry-dlq`, check counts, switch traffic | Stream drained, final replay shows `failed 0`, counts match |
 | [7. Clean Up](#7-clean-up) | Workstation | Delete migration VM after validation, remove temporary IAM binding and SCRAM user if separate | Temporary VM and unused migration credentials removed |
@@ -240,14 +240,14 @@ mongosh "$SOURCE_URI" --quiet --eval 'const e = db.getSiblingDB("<SOURCE_DATABAS
 
 ## 5. Run the Migration
 
-Run every command in this section on the **Migration VM** from `~/firesync-${FIRESYNC_VERSION}/firesync`. See [State Files](ARCHITECTURE.md#state-files) for details. Before a brand-new migration only, remove leftover state files, and never run this command once a migration starts:
+Run every command in this section on the **Migration VM** from `~/firesync-${FIRESYNC_VERSION}/firesync`. See [State Files](ARCHITECTURE.md#state-files) for details. Before a brand-new migration only, remove leftover state directories, and never run this command once a migration starts (stop FireSync first):
 
 ```bash
-rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
+rm -rf .firesync
 ```
 
 > [!NOTE]
-> Non-dry-run modes acquire an advisory OS lock on `firesync.lock` in the working directory so only one FireSync process can run per directory (`-dry-run` does not acquire or create `firesync.lock`). The OS releases the lock automatically on exit or crash, while the 0-byte `firesync.lock` file remains on disk. Never delete `firesync.lock` while FireSync is active.
+> Non-dry-run modes acquire an advisory OS lock on `firesync.lock` inside the configured state directory (`.firesync/firesync.lock` by default) so only one FireSync process can run per state directory (`-dry-run` does not acquire the lock or create `.firesync/`). The OS releases the lock automatically on exit or crash, while the 0-byte `firesync.lock` file remains in `.firesync/`. Never delete `firesync.lock` while FireSync is active.
 
 ### 5.1 Capture the CDC Resume Token
 
@@ -259,7 +259,7 @@ Do not skip this step. Save the current change stream position so Step 5.4 repla
 
 ### 5.2 Run the Backfill
 
-Copy existing documents with backfill mode. The `-telemetry-addr` and `-metrics-file` flags are optional. If indexes are configured, FireSync creates and waits on them before copying data:
+Copy existing documents with backfill mode. The `-telemetry-addr` and `-metrics-file` flags are optional (non-dry-run runs write `.firesync/metrics.json` automatically unless overridden by `telemetry.metricsFile` or `-metrics-file`). If indexes are configured, FireSync creates and waits on them before copying data:
 
 ```bash
 ./firesync -mode=backfill-only -log-file=backfill.log \
@@ -271,8 +271,8 @@ Before continuing, check **both** the exit code and the summary line near the en
 | Exit Code | Summary Log Line | Meaning & Action |
 | :--- | :--- | :--- |
 | Non-zero (1) | `Backfill finished with failures in ...` | Fatal database-pair, collection, connection, or DLQ I/O error. Fix the cause in the log and re-run backfill to resume. |
-| 0 | `Backfill finished; N document(s) from this run were written to the dead letter queue (...)` | All collections finished, but rejected documents were queued in `dlq-*.jsonl`. Proceed to Step 5.3. |
-| 0 | `Backfill completed successfully` | Every collection finished with zero new DLQ writes. If resumed, confirm no earlier failures remain in `dlq-*.jsonl`, then proceed to Step 5.4. |
+| 0 | `Backfill finished; N document(s) from this run were written to the dead letter queue (...)` | All collections finished, but rejected documents were queued in `.firesync/dlq-*.jsonl`. Proceed to Step 5.3. |
+| 0 | `Backfill completed successfully` | Every collection finished with zero new DLQ writes. If resumed, confirm no earlier failures remain in `.firesync/dlq-*.jsonl`, then proceed to Step 5.4. |
 
 ### 5.3 Clear the Backfill DLQ
 
@@ -293,7 +293,7 @@ Start continuous replication from Step 5.1's saved position until you press Ctrl
   -telemetry-addr=127.0.0.1:9090 -metrics-file=/tmp/firesync-metrics.json
 ```
 
-See [Real-Time Queryable Telemetry](README_STATS.md#3-real-time-queryable-telemetry) for all fields. Monitor progress and lag from a second tmux pane or SSH shell on the **Migration VM**:
+See [Real-Time Queryable Telemetry](README_STATS.md#3-real-time-queryable-telemetry) for all fields (if you omit `-metrics-file` and `telemetry.metricsFile`, live runs still write `.firesync/metrics.json`). Monitor progress and lag from a second tmux pane or SSH shell on the **Migration VM**:
 
 ```bash
 curl -fsS http://127.0.0.1:9090/status | jq '{phase, cdc_10s_eps: .rates.window_10s.cdc_applied_events_per_sec, cdc_e2e_lag_ms: .cdc.lag.end_to_end_ms, samples: .cdc.lag.samples, in_flight: .cdc.in_flight_events, errors: .errors_total, dlq: .dlq_count}'
@@ -362,7 +362,7 @@ gcloud firestore user-creds delete "$FIRESTORE_USER" --database="$DATABASE_ID" -
 
 ## Working with the Dead Letter Queue
 
-When a document still cannot be written to Firestore after retries, FireSync saves it with its failure reason in a DLQ file. Single-pair configs write to `dlq-global.jsonl`, while multi-pair configs write to `dlq-pair0.jsonl` and up.
+When a document still cannot be written to Firestore after retries, FireSync saves it with its failure reason in a DLQ file inside `.firesync/`. Single-pair configs write to `.firesync/dlq-global.jsonl`, while multi-pair configs write to `.firesync/dlq-pair0.jsonl` and up.
 
 - **Safety guarantees**: FireSync stops immediately if it cannot write to the DLQ file. Resuming an interrupted backfill or replay preserves earlier queued failures. A later successful CDC update or delete automatically clears an earlier failure for that document.
 - **Key rules**: Always stop CDC with Ctrl+C before running DLQ replay, and never start CDC or cut over until replay reports `failed 0`. Fatal replay errors exit with code 1, while individual document rejections exit with code 0.
@@ -373,14 +373,14 @@ Inspect the failure reason in the DLQ file on the **Migration VM**. Because `-mo
 | :--- | :--- |
 | Transient or transformable errors | Fix the target issue or enable [Field and `_id` Transformations](CONFIGURATION.md#field-and-_id-transformations). Then run DLQ replay until the summary shows `failed 0`. |
 | Non-transformable errors during CDC | Update or delete the document in source MongoDB. CDC replicates the fix and automatically clears the earlier failure. |
-| Non-transformable errors after backfill | Run DLQ replay first to clear retryable items. Write the remaining fixed documents directly to Firestore and move `dlq-*.jsonl` aside before starting CDC. Move the file aside without manual writes only if you intentionally skip those documents. |
+| Non-transformable errors after backfill | Run DLQ replay first to clear retryable items. Write the remaining fixed documents directly to Firestore and move `.firesync/dlq-*.jsonl` aside before starting CDC. Move the file aside without manual writes only if you intentionally skip those documents. |
 
 > [!CAUTION]
-> Never delete `dlq-*.jsonl` during a live migration unless you accept permanent data loss for those queued documents.
+> Never delete `.firesync/dlq-*.jsonl` during a live migration unless you accept permanent data loss for those queued documents.
 
 ## Recovery and Tuning
 
-- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position.
-- **Expired oplog**: On `ChangeStreamHistoryLost`, CDC stops immediately with exit code 1 rather than skipping changes. Because backfill skips existing documents and does not remove deleted ones, empty the target Firestore collections or switch to a fresh database. Then clear local state files with `rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*` and restart from Step 5.1 through Step 5.4.
+- **Interruptions**: After Ctrl+C, a crash, or a reboot, re-run the exact same command from `~/firesync-${FIRESYNC_VERSION}/firesync` without deleting state files (including `.firesync/firesync.lock`; the OS releases the lock automatically on exit or crash). If you opened a new shell, re-export `FIRESYNC_VERSION` or substitute the downloaded version first. Backfill resumes from saved progress and preserves existing DLQ records. CDC resumes from its last saved position. On non-dry-run startup, FireSync checks the working directory for legacy `firesync/v0.1.0` state files and fails fast before creating `.firesync/` if any remain while the configured `stateDir` is uninitialized. Operators upgrading mid-migration from `firesync/v0.1.0` must **stop FireSync first**, then move existing root state files into `.firesync/` (`mkdir -m 0700 -p .firesync && chmod 700 .firesync && for f in resumeToken-*.json* initialMigrationState-*.json* backfillCheckpoint-*.json* dlq-*.jsonl*; do if [ -e "$f" ]; then mv -- "$f" .firesync/; fi; done`; `chmod 700 .firesync` ensures owner-only permissions if `.firesync` already existed) or set `"stateDir": "."` in your config file to finish the in-progress migration.
+- **Expired oplog**: On `ChangeStreamHistoryLost`, CDC stops immediately with exit code 1 rather than skipping changes. Because backfill skips existing documents and does not remove deleted ones, empty the target Firestore collections or switch to a fresh database. Then clear local state files with `rm -rf .firesync` and restart from Step 5.1 through Step 5.4.
 - **Backfill tuning between restarts**: You can adjust backfill parallelism settings between backfill runs. See [Parallel Backfill](CONFIGURATION.md#parallel-backfill-for-large-collections) for options.
 - **CDC partition tuning**: Settle `incrementalStreamPartitions` during Step 4. Changing it between CDC restarts forces replay from the oldest saved partition position, which must still be inside the source oplog window. See [Configuration Reference](CONFIGURATION.md) and [Telemetry & Statistics Guide](README_STATS.md).

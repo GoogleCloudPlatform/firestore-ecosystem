@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
 // Status enum constants for Initial Migration State
@@ -53,30 +55,29 @@ func LoadInitialMigrationState(filePath string) (*InitialMigrationState, error) 
 		return nil, fmt.Errorf("failed to read initial migration state file: %w", err)
 	}
 
-	var state InitialMigrationState
-	if err := json.Unmarshal(data, &state); err != nil {
+	var migState InitialMigrationState
+	if err := json.Unmarshal(data, &migState); err != nil {
 		return nil, fmt.Errorf("failed to parse initial migration state: %w", err)
 	}
 
-	return &state, nil
+	return &migState, nil
 }
 
 // SaveInitialMigrationState saves the initial migration state to a file
 func SaveInitialMigrationState(filePath string, status string, failedCount int64) error {
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	if err := state.EnsureDir(filepath.Dir(filePath)); err != nil {
+		return err
 	}
 
-	state := InitialMigrationState{
+	migState := InitialMigrationState{
 		Status:      status,
 		FailedCount: failedCount,
 	}
 	if status == StatusCompleted || status == StatusCompletedWithFailures {
-		state.CompletedAt = time.Now()
+		migState.CompletedAt = time.Now()
 	}
 
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.MarshalIndent(migState, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal initial migration state: %w", err)
 	}

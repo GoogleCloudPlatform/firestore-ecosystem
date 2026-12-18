@@ -20,15 +20,17 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
-// DirLockFileName is the advisory lock file created in the working directory.
+// DirLockFileName is the advisory lock file created in the state directory.
 const DirLockFileName = "firesync.lock"
 
 // ErrDirLockHeld indicates another FireSync process already holds the directory lock.
-var ErrDirLockHeld = errors.New("working directory is already locked by another firesync process")
+var ErrDirLockHeld = errors.New("state directory is already locked by another firesync process")
 
-// DirLock represents an acquired exclusive advisory OS lock on a working directory.
+// DirLock represents an acquired exclusive advisory OS lock on a state directory.
 type DirLock struct {
 	mu       sync.Mutex
 	path     string
@@ -36,19 +38,23 @@ type DirLock struct {
 	released bool
 }
 
-// AcquireDirLock opens (or creates with 0600 permissions) firesync.lock inside dir
-// and acquires a non-blocking exclusive advisory OS file lock.
+// AcquireDirLock ensures dir exists (creating it with 0700 permissions if needed),
+// opens (or creates with 0600 permissions) firesync.lock inside dir, and acquires
+// a non-blocking exclusive advisory OS file lock.
 // If another holder already owns the lock, it returns an error wrapping ErrDirLockHeld.
 // An empty dir defaults to "." (the current working directory).
 func AcquireDirLock(dir string) (*DirLock, error) {
 	if dir == "" {
 		dir = "."
 	}
+	if err := state.EnsureDir(dir); err != nil {
+		return nil, fmt.Errorf("failed to prepare lock directory: %w", err)
+	}
 	lockPath := filepath.Join(dir, DirLockFileName)
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open working directory lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("failed to open state directory lock %s: %w", lockPath, err)
 	}
 
 	if err := lockDirFile(f); err != nil {
@@ -56,7 +62,7 @@ func AcquireDirLock(dir string) (*DirLock, error) {
 		if errors.Is(err, ErrDirLockHeld) {
 			return nil, fmt.Errorf("%w: %s", ErrDirLockHeld, lockPath)
 		}
-		return nil, fmt.Errorf("failed to acquire working directory lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("failed to acquire state directory lock %s: %w", lockPath, err)
 	}
 
 	return &DirLock{
@@ -96,12 +102,12 @@ func (l *DirLock) Release() error {
 
 	var unlockErr error
 	if err := unlockDirFile(f); err != nil {
-		unlockErr = fmt.Errorf("failed to unlock working directory lock %s: %w", l.path, err)
+		unlockErr = fmt.Errorf("failed to unlock state directory lock %s: %w", l.path, err)
 	}
 
 	var closeErr error
 	if err := f.Close(); err != nil {
-		closeErr = fmt.Errorf("failed to close working directory lock %s: %w", l.path, err)
+		closeErr = fmt.Errorf("failed to close state directory lock %s: %w", l.path, err)
 	}
 
 	return errors.Join(unlockErr, closeErr)

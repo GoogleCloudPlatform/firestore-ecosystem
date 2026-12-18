@@ -98,7 +98,7 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	telemetryAddr := fs.String(flagTelemetryAddr, "", "Listen address (host:port) for telemetry HTTP server (/status)")
 	telemetryAllowNonLoopback := fs.Bool(flagTelemetryAllowNonLoopback, false, "Allow -telemetry-addr to bind to non-loopback interfaces")
 	allowInsecureTransport := fs.Bool(flagAllowInsecureTransport, false, "Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)")
-	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots")
+	metricsFile := fs.String(flagMetricsFile, "", "Path to periodically write atomic JSON telemetry status snapshots (defaults to <stateDir>/metrics.json on non-dry-run runs; skipped on -dry-run unless explicitly configured; overrides telemetry.metricsFile)")
 	help := fs.Bool(flagHelp, false, "Display help information")
 
 	if err := fs.Parse(args); err != nil {
@@ -261,7 +261,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  -%s\n", flagAllowInsecureTransport)
 	fmt.Fprintf(w, "        Allow plaintext or weakened-TLS MongoDB connection strings (for local/debug use only)\n")
 	fmt.Fprintf(w, "  -%s string\n", flagMetricsFile)
-	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots\n")
+	fmt.Fprintf(w, "        Path to periodically write atomic JSON telemetry status snapshots (defaults to\n")
+	fmt.Fprintf(w, "        <stateDir>/metrics.json on non-dry-run runs; skipped on -%s unless explicitly\n", flagDryRun)
+	fmt.Fprintf(w, "        configured; overrides telemetry.metricsFile)\n")
 	fmt.Fprintf(w, "  -%s\n", flagHelp)
 	fmt.Fprintf(w, "        Display this help information\n")
 	fmt.Fprintf(w, "Examples:\n")

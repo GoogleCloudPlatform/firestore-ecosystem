@@ -176,17 +176,18 @@ func runParallelPartitioningMatrixSubtest(t *testing.T, env *backfillE2EEnv) {
 	}
 
 	t.Run("CheckpointSplitsAndTypes", func(t *testing.T) {
-		assertParallelSingleTypeCheckpoints(t, workDir, env.srcDBName, collOIDBurst, migration.BSONTypeObjectID)
-		assertParallelSingleTypeCheckpoints(t, workDir, env.srcDBName, collNumeric, migration.BSONTypeNumber)
-		assertParallelSingleTypeCheckpoints(t, workDir, env.srcDBName, collStringUUID, migration.BSONTypeString)
+		stateDir := defaultStateDir(workDir)
+		assertParallelSingleTypeCheckpoints(t, stateDir, env.srcDBName, collOIDBurst, migration.BSONTypeObjectID)
+		assertParallelSingleTypeCheckpoints(t, stateDir, env.srcDBName, collNumeric, migration.BSONTypeNumber)
+		assertParallelSingleTypeCheckpoints(t, stateDir, env.srcDBName, collStringUUID, migration.BSONTypeString)
 
-		seqCPs := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collSeq)
+		seqCPs := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collSeq)
 		if len(seqCPs) != 1 || seqCPs[0].TotalSplits != 1 || !seqCPs[0].Completed {
 			t.Fatalf("subthreshold %q checkpoints = %d (first=%+v), want 1 completed split with TotalSplits=1",
 				collSeq, len(seqCPs), firstCheckpointOrNil(seqCPs))
 		}
 
-		mixedCPs := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collMixed)
+		mixedCPs := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collMixed)
 		if len(mixedCPs) < len(migration.CandidateBSONTypes) {
 			t.Fatalf("loadCollectionCheckpointsFromDir(%q) len = %d, want >= %d", collMixed, len(mixedCPs), len(migration.CandidateBSONTypes))
 		}
@@ -272,7 +273,7 @@ func runPartialSamplingSubtest(t *testing.T, env *backfillE2EEnv) {
 		t.Fatalf("%s\nfiresync output:\n%s", diff, redactedOut)
 	}
 
-	cps := assertParallelSingleTypeCheckpoints(t, workDir, env.srcDBName, collPartialOID, migration.BSONTypeObjectID)
+	cps := assertParallelSingleTypeCheckpoints(t, defaultStateDir(workDir), env.srcDBName, collPartialOID, migration.BSONTypeObjectID)
 	if len(cps) != 8 {
 		t.Fatalf("partial sampling checkpoints for %q len = %d, want 8", collPartialOID, len(cps))
 	}
@@ -347,7 +348,7 @@ func runSingleAndSameSecondOIDSubtest(t *testing.T, env *backfillE2EEnv) {
 		}
 	}
 
-	sameSecCPs := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collSameSec)
+	sameSecCPs := loadCollectionCheckpointsFromDir(t, defaultStateDir(workDir), env.srcDBName, collSameSec)
 	if len(sameSecCPs) < 4 {
 		t.Fatalf("loadCollectionCheckpointsFromDir(%q) len = %d, want >= 4", collSameSec, len(sameSecCPs))
 	}
@@ -428,7 +429,8 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 			t.Fatalf("DirectResume Phase 1 parity check failed (err=%v):\n%s\nfiresync output:\n%s", err, diff, out1)
 		}
 
-		cps := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collDirect)
+		stateDir := defaultStateDir(workDir)
+		cps := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collDirect)
 		if len(cps) < 4 {
 			t.Fatalf("loadCollectionCheckpointsFromDir(%q) len = %d, want >= 4", collDirect, len(cps))
 		}
@@ -455,7 +457,7 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 		if lastB := cps[lastIdx].TypeProgress[migration.BSONTypeString]; lastB != nil {
 			lastB.SavedLastID = nil
 		}
-		saveCollectionCheckpointsToDir(t, workDir, cps)
+		saveCollectionCheckpointsToDir(t, stateDir, cps)
 
 		if _, err := dstColl.DeleteMany(subCtx, bson.M{"_id": bson.M{"$gte": watermarkID}}); err != nil {
 			t.Fatalf("DeleteMany(target >= %q): %v", watermarkID, firestore.RedactURI(err.Error()))
@@ -480,7 +482,7 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 			t.Fatalf("DirectResume parity check failed (err=%v):\n%s\nfiresync output:\n%s", err, diff, out2)
 		}
 
-		cpsAfter := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collDirect)
+		cpsAfter := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collDirect)
 		if len(cpsAfter) != len(cps) {
 			t.Fatalf("DirectResume post-run checkpoints len = %d, want %d", len(cpsAfter), len(cps))
 		}
@@ -510,7 +512,8 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 			t.Fatalf("RepartitionGlobalMinResume Phase 1 parity check failed (err=%v):\n%s\nfiresync output:\n%s", err, diff, out1)
 		}
 
-		cpsPhase1 := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collRepart)
+		stateDir := defaultStateDir(workDir)
+		cpsPhase1 := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collRepart)
 		if len(cpsPhase1) < 4 {
 			t.Fatalf("loadCollectionCheckpointsFromDir(%q) len = %d, want >= 4", collRepart, len(cpsPhase1))
 		}
@@ -527,7 +530,7 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 
 		cpsPhase1[lastIdx].Completed = false
 		lastBoundary.SavedLastID = watermarkID
-		saveCollectionCheckpointsToDir(t, workDir, cpsPhase1)
+		saveCollectionCheckpointsToDir(t, stateDir, cpsPhase1)
 
 		if _, err := dstColl.DeleteMany(subCtx, bson.M{"_id": bson.M{"$gte": watermarkID}}); err != nil {
 			t.Fatalf("DeleteMany(target >= %q): %v", watermarkID, firestore.RedactURI(err.Error()))
@@ -548,7 +551,7 @@ func runCheckpointResumptionSubtests(t *testing.T, env *backfillE2EEnv) {
 			t.Fatalf("RepartitionGlobalMinResume parity check failed (err=%v):\n%s\nfiresync output:\n%s", err, diff, out2)
 		}
 
-		cpsAfter := loadCollectionCheckpointsFromDir(t, workDir, env.srcDBName, collRepart)
+		cpsAfter := loadCollectionCheckpointsFromDir(t, stateDir, env.srcDBName, collRepart)
 		if len(cpsAfter) <= len(cpsPhase1) {
 			t.Fatalf("repartitioned checkpoint count = %d, want > %d", len(cpsAfter), len(cpsPhase1))
 		}

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1131,4 +1132,101 @@ func TestHasCDCAdvancedErrorAndRecovery(t *testing.T) {
 			t.Errorf("expected (false, \"\"), got (%v, %q)", adv, reason)
 		}
 	})
+}
+
+func TestSaveResumeTokenWithSource_CreatesMissingDirOwnerOnly(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+	tokenPath := filepath.Join(stateDir, "resumeToken-global.json")
+
+	if err := SaveResumeTokenWithSource(tokenPath, map[string]interface{}{"_data": "tok-1"}, ResumeTokenSourceInitialCapture); err != nil {
+		t.Fatalf("SaveResumeTokenWithSource(%q) error = %v", tokenPath, err)
+	}
+
+	info, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := info.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+	}
+
+	got, err := LoadResumeTokenReadOnly(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadResumeTokenReadOnly(%q) error = %v", tokenPath, err)
+	}
+	tokMap, ok := got.(map[string]interface{})
+	if !ok || tokMap["_data"] != "tok-1" {
+		t.Errorf("LoadResumeTokenReadOnly(%q) = %#v, want _data=\"tok-1\"", tokenPath, got)
+	}
+}
+
+func TestLoadResumeToken_MissingFileInMissingDir_CreatesDirOwnerOnlyAndEmptyFile(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+	tokenPath := filepath.Join(stateDir, "resumeToken-global.json")
+
+	got, err := LoadResumeToken(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadResumeToken(%q) error = %v, want nil", tokenPath, err)
+	}
+	if got != nil {
+		t.Fatalf("LoadResumeToken(%q) = %#v, want nil", tokenPath, got)
+	}
+
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !dirInfo.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := dirInfo.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+	}
+
+	fileInfo, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v, want empty token file created", tokenPath, err)
+	}
+	if fileInfo.IsDir() {
+		t.Fatalf("%q is a directory, want regular file", tokenPath)
+	}
+}
+
+func TestIsPartitionResumeTokenPath_IgnoresParentDirName(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{
+			name: "global token inside dir containing -partition",
+			path: filepath.Join("job-partition-1", "resumeToken-global.json"),
+			want: false,
+		},
+		{
+			name: "pair token inside nested dir containing -partition-",
+			path: filepath.Join("runs", "my-partition-state", "resumeToken-pair0.json"),
+			want: false,
+		},
+		{
+			name: "partitioned token inside dir containing -partition",
+			path: filepath.Join("job-partition-1", "resumeToken-global-partition-1-of-2.json"),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPartitionResumeTokenPath(tc.path); got != tc.want {
+				t.Errorf("IsPartitionResumeTokenPath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
 }

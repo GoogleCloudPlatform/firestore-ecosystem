@@ -254,6 +254,9 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 		}
 	}
 
+	defaultGlobalDLQ := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+	defaultPair1DLQ := filepath.Join(DefaultStateDir, "dlq-pair1.jsonl")
+
 	tests := []struct {
 		name      string
 		pairs     int
@@ -263,22 +266,22 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 		wantErr   []string                         // substrings of the refusal; nil when cdc-only may start
 	}{
 		{name: "no queue file", pairs: 1},
-		{name: "queue without records", pairs: 1, queueFile: "dlq-global.jsonl"},
+		{name: "queue without records", pairs: 1, queueFile: defaultGlobalDLQ},
 		{
 			name:      "backfill failure",
 			pairs:     1,
-			queueFile: "dlq-global.jsonl",
+			queueFile: defaultGlobalDLQ,
 			fill:      writeBackfillFailure,
 			wantErr: []string{
 				"cannot start cdc-only",
-				"1 document(s) failed during the backfill and are still in dlq-global.jsonl",
+				fmt.Sprintf("1 document(s) failed during the backfill and are still in %s", defaultGlobalDLQ),
 				"Run -mode=retry-dlq to retry them",
 			},
 		},
 		{
 			name:      "backfill failure resolved later",
 			pairs:     1,
-			queueFile: "dlq-global.jsonl",
+			queueFile: defaultGlobalDLQ,
 			fill: func(t *testing.T, w *DLQWriter) {
 				writeBackfillFailure(t, w)
 				if err := w.WriteResolved("src", "items", "doc-1", "initial", time.Now()); err != nil {
@@ -289,7 +292,7 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 		{
 			name:      "CDC failure only",
 			pairs:     1,
-			queueFile: "dlq-global.jsonl",
+			queueFile: defaultGlobalDLQ,
 			fill: func(t *testing.T, w *DLQWriter) {
 				if err := w.WriteFailed("src", "items", "doc-1", errors.New("rejected"), "incremental", "update", doc, time.Now()); err != nil {
 					t.Fatalf("WriteFailed() failed: %v", err)
@@ -299,25 +302,28 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 		{
 			name:      "backfill failure of the second database pair",
 			pairs:     2,
-			queueFile: "dlq-pair1.jsonl",
+			queueFile: defaultPair1DLQ,
 			fill:      writeBackfillFailure,
-			wantErr:   []string{"cannot start cdc-only", "still in dlq-pair1.jsonl"},
+			wantErr:   []string{"cannot start cdc-only", fmt.Sprintf("still in %s", defaultPair1DLQ)},
 		},
 		{
 			name:      "queue that cannot be read",
 			pairs:     1,
-			queueFile: "dlq-global.jsonl",
+			queueFile: defaultGlobalDLQ,
 			raw:       "{\"dlqVersion\":\"v999\"}\n",
-			wantErr:   []string{"cannot start cdc-only", "cannot read dead letter queue dlq-global.jsonl"},
+			wantErr:   []string{"cannot start cdc-only", fmt.Sprintf("cannot read dead letter queue %s", defaultGlobalDLQ)},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Queue files are looked up in the working directory.
+			// Queue files are looked up inside DefaultStateDir under the working directory.
 			t.Chdir(t.TempDir())
 			log := newDiscardLogger()
 			switch {
 			case tc.raw != "":
+				if err := os.MkdirAll(filepath.Dir(tc.queueFile), 0o700); err != nil {
+					t.Fatalf("os.MkdirAll(%q) failed: %v", filepath.Dir(tc.queueFile), err)
+				}
 				if err := os.WriteFile(tc.queueFile, []byte(tc.raw), 0o644); err != nil {
 					t.Fatalf("os.WriteFile(%q) failed: %v", tc.queueFile, err)
 				}
@@ -354,9 +360,9 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 
 	t.Run("Start refuses before connecting", func(t *testing.T) {
 		t.Chdir(t.TempDir())
-		w, err := NewDLQWriter("dlq-global.jsonl", newDiscardLogger())
+		w, err := NewDLQWriter(defaultGlobalDLQ, newDiscardLogger())
 		if err != nil {
-			t.Fatalf("NewDLQWriter(%q) failed: %v", "dlq-global.jsonl", err)
+			t.Fatalf("NewDLQWriter(%q) failed: %v", defaultGlobalDLQ, err)
 		}
 		writeBackfillFailure(t, w)
 		w.Close()
@@ -381,6 +387,46 @@ func TestCDCOnlyRefusesQueuedBackfillFailures(t *testing.T) {
 		}
 		if want := "Connecting to source MongoDB"; !strings.Contains(logOutput.String(), want) {
 			t.Errorf("Migrator.Start(%q) log output missing %q:\n%s", config.ModeBackfillOnly, want, logOutput.String())
+		}
+	})
+
+	t.Run("Start ignores legacy root dlq", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		w := mustNewDLQWriter(t, "dlq-global.jsonl", newDiscardLogger())
+		writeBackfillFailure(t, w)
+		w.Close()
+
+		log := logger.New()
+		var logOutput bytes.Buffer
+		log.SetOutput(&logOutput)
+		m := NewMigrator(&config.Config{DatabasePairs: []config.DatabasePair{pair}}, log)
+
+		err := m.Start(context.Background(), config.ModeCDCOnly)
+		if err == nil || !strings.Contains(err.Error(), "failed to connect to source MongoDB") {
+			t.Fatalf("Migrator.Start(%q) error = %v, want connection error (root dlq ignored)", config.ModeCDCOnly, err)
+		}
+	})
+
+	t.Run("Start respects custom CheckpointDir", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		customDir := filepath.Join(t.TempDir(), "custom-state")
+		customDLQ := filepath.Join(customDir, "dlq-global.jsonl")
+		w := mustNewDLQWriter(t, customDLQ, newDiscardLogger())
+		writeBackfillFailure(t, w)
+		w.Close()
+
+		log := logger.New()
+		var logOutput bytes.Buffer
+		log.SetOutput(&logOutput)
+		m := NewMigrator(&config.Config{DatabasePairs: []config.DatabasePair{pair}}, log)
+		m.CheckpointDir = customDir
+
+		err := m.Start(context.Background(), config.ModeCDCOnly)
+		if err == nil || !strings.Contains(err.Error(), "failed during the backfill") || !strings.Contains(err.Error(), customDLQ) {
+			t.Fatalf("Migrator.Start(%q) error = %v, want refusal naming %q", config.ModeCDCOnly, err, customDLQ)
+		}
+		if unwanted := "Connecting to source MongoDB"; strings.Contains(logOutput.String(), unwanted) {
+			t.Errorf("Migrator.Start(%q) log output contains %q, want refusal before connecting:\n%s", config.ModeCDCOnly, unwanted, logOutput.String())
 		}
 	})
 }

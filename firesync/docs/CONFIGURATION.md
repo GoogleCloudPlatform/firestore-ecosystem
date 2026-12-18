@@ -176,11 +176,12 @@ A complete file that sets every top-level option is in [`sample_config.json`](..
 
 ## Checkpointing
 
-FireSync saves its progress to files in the working directory so it can resume after an interruption. A checkpoint is saved when **either** condition is met, whichever comes first.
+FireSync saves its progress to files inside a hidden `.firesync/` state directory (configurable via `stateDir`, resolved relative to the working directory) so it can resume after an interruption. A checkpoint is saved when **either** condition is met, whichever comes first.
 
 | Key | Default | Description |
 |---|---|---|
-| `saveThreshold` | `100` | Save a checkpoint after this many acknowledged writes. During CDC this counts change events (resume token). During backfill it counts written batches (`backfillCheckpoint-*.json`). |
+| `stateDir` | `".firesync"` | Directory for runtime state files (checkpoints, resume tokens, initial migration state, DLQ, advisory lock, and default telemetry metrics snapshot). Relative paths resolve relative to the working directory. Set `"."` to resume a `v0.1.0` root-directory migration in place. |
+| `saveThreshold` | `100` | Save a checkpoint after this many acknowledged writes. During CDC this counts change events (resume token). During backfill it counts written batches (`.firesync/backfillCheckpoint-*.json`). |
 | `checkpointIntervalMinutes` | `5` | Save a checkpoint at least this often, in minutes, regardless of `saveThreshold`. Lower values mean less work is repeated after a crash. |
 
 ## Initial backfill
@@ -310,13 +311,13 @@ Examples:
 
 ## Telemetry
 
-Telemetry is disabled by default (zero open sockets and zero status files written). See [Telemetry & Statistics Guide](README_STATS.md#3-real-time-queryable-telemetry) for the `GET /status` JSON schema, atomic `-metrics-file` semantics, and `curl`/`jq` operational recipes.
+HTTP telemetry (`/status`) is opt-in and disabled by default (zero open sockets). On non-dry-run runs, the atomic JSON status file defaults to `<stateDir>/metrics.json` (`.firesync/metrics.json` by default); `-dry-run` skips the default status file unless `telemetry.metricsFile` or `-metrics-file` is explicitly configured. See [Telemetry & Statistics Guide](README_STATS.md#3-real-time-queryable-telemetry) for the `GET /status` JSON schema, atomic `-metrics-file` semantics, and `curl`/`jq` operational recipes.
 
 | Key | CLI Flag | Type | Default | Description |
 |---|---|---|---|---|
 | `telemetry.httpAddr` | `-telemetry-addr` | `string` | `""` (off) | TCP `host:port` for the HTTP server serving `/status` (for example `127.0.0.1:9090`, `127.0.0.1:0`, `localhost:9090`, `[::1]:9090`, `[::ffff:127.0.0.1]:9090`). |
 | `telemetry.allowNonLoopback` | `-telemetry-allow-non-loopback` | `bool` | `false` | Explicit opt-in required to bind non-loopback hosts (`0.0.0.0`, `[::]`, empty host `:9090` / `:0`, LAN IPs, non-`localhost` hostnames). |
-| `telemetry.metricsFile` | `-metrics-file` | `string` | `""` (off) | Local file path for atomic `1s` JSON status snapshots (plus an immediate `STARTING` snapshot on startup and a terminal snapshot on exit, interrupt, or error). |
+| `telemetry.metricsFile` | `-metrics-file` | `string` | `<stateDir>/metrics.json` on non-dry-run runs; `""` (off) on `-dry-run` | Local file path for atomic `1s` JSON status snapshots (plus an immediate `STARTING` snapshot on startup and a terminal snapshot on exit, interrupt, or error). Explicit config or CLI paths override the default verbatim relative to the working directory (never prefixed with `stateDir`). |
 
 ### Loopback security model and listen address rules
 
@@ -330,8 +331,9 @@ FireSync validates telemetry settings fail-fast before opening any MongoDB or Fi
 
 1. **Step 1 — CLI parsing (`parseCLI`):** Validates `-telemetry-addr` syntax and port unconditionally (deferring the loopback host check unless `-telemetry-allow-non-loopback=false` was explicitly passed on the CLI) and rejects whitespace-only `-metrics-file`.
 2. **Step 2 — Strict per-file config validation (`config.LoadConfig`):** Enforces `DisallowUnknownFields()` (rejecting any unrecognized key under `"telemetry"`), rejects whitespace-only `telemetry.metricsFile`, and validates non-empty `telemetry.httpAddr` against `telemetry.allowNonLoopback` **before CLI merge**. Passing `-telemetry-allow-non-loopback` on the CLI **cannot rescue** a config file that sets `"httpAddr": "0.0.0.0:9090"` without `"allowNonLoopback": true`.
-3. **Step 3 — Post-merge validation (`mergeTelemetryConfig` + `TelemetryConfig.Validate`):** Merges CLI flags over config values, then validates the effective `(httpAddr, allowNonLoopback)` pair and `metricsFile`:
-   - `-telemetry-addr` and `-metrics-file` override the config file only when non-empty (omitting them or passing `""` preserves the config value).
+3. **Step 3 — Post-merge validation (`mergeTelemetryConfig` + `TelemetryConfig.Validate`):** Merges CLI flags over config values, defaults `metricsFile` to `<stateDir>/metrics.json` when unconfigured on non-dry-run runs, and validates the effective `(httpAddr, allowNonLoopback)` pair and `metricsFile`:
+   - `-telemetry-addr` and `-metrics-file` override the config file only when non-empty (omitting them or passing `""` preserves the config value, or falls back to `<stateDir>/metrics.json` for `metricsFile` on non-dry-run runs).
+   - Explicit `telemetry.metricsFile` or `-metrics-file` paths stay verbatim relative to the working directory (never prefixed with `stateDir`), including during `-dry-run`. On `-dry-run` with neither set, `metricsFile` remains `""` so dry runs write no status files.
    - `-telemetry-allow-non-loopback` overrides the config file whenever explicitly passed on the CLI, including `-telemetry-allow-non-loopback=false` overriding `"allowNonLoopback": true`.
 
 ```json

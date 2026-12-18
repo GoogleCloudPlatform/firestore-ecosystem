@@ -24,6 +24,49 @@ import (
 	"testing"
 )
 
+func TestDirLock_MissingDir_CreatesWithOwnerOnlyPerms(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+
+	lock, err := AcquireDirLock(stateDir)
+	if err != nil {
+		t.Fatalf("AcquireDirLock(%q) error = %v, want nil", stateDir, err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	info, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := info.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+	}
+
+	wantPath := filepath.Join(stateDir, DirLockFileName)
+	if got := lock.Path(); got != wantPath {
+		t.Errorf("lock.Path() = %q, want %q", got, wantPath)
+	}
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", wantPath, err)
+	}
+
+	t.Run("holds exclusive lock", func(t *testing.T) {
+		requireAdvisoryDirLockSupport(t)
+		contender, err := AcquireDirLock(stateDir)
+		if contender != nil {
+			_ = contender.Release()
+			t.Fatalf("AcquireDirLock(%q) returned non-nil lock while held", stateDir)
+		}
+		if !errors.Is(err, ErrDirLockHeld) {
+			t.Errorf("AcquireDirLock(%q) error = %v, want ErrDirLockHeld", stateDir, err)
+		}
+	})
+}
+
 func requireAdvisoryDirLockSupport(t *testing.T) {
 	t.Helper()
 	switch runtime.GOOS {
@@ -85,6 +128,12 @@ func TestDirLock_SameDirContention_ReturnsErrDirLockHeld(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), first.Path()) {
 			t.Errorf("attempt %d: error %q does not contain lock path %q", i+1, err.Error(), first.Path())
+		}
+		if !strings.Contains(err.Error(), "state directory") {
+			t.Errorf("attempt %d: error %q does not contain \"state directory\"", i+1, err.Error())
+		}
+		if strings.Contains(err.Error(), "working directory") {
+			t.Errorf("attempt %d: error %q incorrectly contains \"working directory\"", i+1, err.Error())
 		}
 	}
 
@@ -297,7 +346,6 @@ func TestDirLock_EmptyDir_DefaultsToCurrentWorkingDir(t *testing.T) {
 
 func TestDirLock_InvalidDir_ReturnsNonContentionError(t *testing.T) {
 	tmpDir := t.TempDir()
-	nonExistentDir := filepath.Join(tmpDir, "missing")
 	regularFile := filepath.Join(tmpDir, "not-a-dir")
 	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
 		t.Fatalf("os.WriteFile(%q) error = %v", regularFile, err)
@@ -307,8 +355,8 @@ func TestDirLock_InvalidDir_ReturnsNonContentionError(t *testing.T) {
 		name string
 		dir  string
 	}{
-		{name: "nonexistent directory", dir: nonExistentDir},
 		{name: "regular file as dir", dir: regularFile},
+		{name: "child under regular file", dir: filepath.Join(regularFile, "child")},
 	}
 
 	for _, tc := range cases {
