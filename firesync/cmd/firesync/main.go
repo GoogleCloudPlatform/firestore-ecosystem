@@ -54,11 +54,8 @@ func defaultRunDeps() runDeps {
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
 		},
-		runVerifier: func(ctx context.Context, cfg *config.Config, opts cliOptions, log *logger.Logger) error {
+		runVerifier: func(ctx context.Context, cfg *config.Config, _ cliOptions, log *logger.Logger) error {
 			vOpts := verifier.OptionsFromConfig(cfg)
-			if opts.VerifyRunID != "" {
-				vOpts.RunID = opts.VerifyRunID
-			}
 			v := verifier.New(cfg, vOpts, log)
 			summary, err := v.Run(ctx)
 			if err != nil {

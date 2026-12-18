@@ -16,7 +16,10 @@ package verifier
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -39,25 +42,26 @@ type CollectionPair struct {
 
 // Options holds runtime parameters for a verification run.
 type Options struct {
-	RunID                  string
-	Workers                int
-	BatchSize              int
-	MaxSplitsPerCollection int
-	TargetChunkSize        int
-	SampleSize             int
-	Comparator             SliceComparator // Optional custom slice comparison algorithm (defaults to BatchInIDComparator)
+	RunID                      string
+	Workers                    int
+	BatchSize                  int
+	MaxPartitionsPerCollection int
+	MinDocsPerPartition        int
+	SampleSize                 int
+	MaxMismatches              int
+	Comparator                 SliceComparator // Optional custom slice comparison algorithm (defaults to BatchInIDComparator)
 }
 
 // OptionsFromConfig constructs verifier Options from FireSync's Config.Verify settings.
 func OptionsFromConfig(cfg *config.Config) Options {
 	v := cfg.Verify
 	return Options{
-		RunID:                  v.RunID,
-		Workers:                v.Workers,
-		BatchSize:              v.BatchSize,
-		MaxSplitsPerCollection: v.MaxSplitsPerCollection,
-		TargetChunkSize:        v.TargetChunkSize,
-		SampleSize:             v.SampleSize,
+		Workers:                    v.Workers,
+		BatchSize:                  v.BatchSize,
+		MaxPartitionsPerCollection: v.MaxPartitionsPerCollection,
+		MinDocsPerPartition:        v.MinDocsPerPartition,
+		SampleSize:                 cfg.SampleSize,
+		MaxMismatches:              v.MaxMismatches,
 	}
 }
 
@@ -83,17 +87,17 @@ func New(cfg *config.Config, opts Options, log *logger.Logger) *Verifier {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 1000
 	}
-	if opts.MaxSplitsPerCollection <= 0 {
-		opts.MaxSplitsPerCollection = 512
+	if opts.MaxPartitionsPerCollection <= 0 {
+		opts.MaxPartitionsPerCollection = 512
 	}
-	if opts.TargetChunkSize <= 0 {
-		opts.TargetChunkSize = 25000
+	if opts.MinDocsPerPartition <= 0 {
+		opts.MinDocsPerPartition = 25000
 	}
 	if opts.SampleSize <= 0 {
 		opts.SampleSize = 1000
 	}
 	if opts.RunID == "" {
-		opts.RunID = "verify-" + time.Now().UTC().Format("20060102-1504")
+		opts.RunID = generateRunID(time.Now().UTC(), rand.Reader)
 	}
 	comp := opts.Comparator
 	if comp == nil {
@@ -222,8 +226,8 @@ func (v *Verifier) verifyCollection(
 	partitioner := migration.NewCollectionPartitioner(
 		srcColl,
 		v.log,
-		v.opts.MaxSplitsPerCollection,
-		v.opts.TargetChunkSize,
+		v.opts.MaxPartitionsPerCollection,
+		v.opts.MinDocsPerPartition,
 		v.opts.SampleSize,
 		"auto",
 	)
@@ -395,4 +399,14 @@ func resolveCollections(ctx context.Context, sourceDB *mongo.Database, configure
 	}
 	sort.Slice(pairs, func(i, j int) bool { return pairs[i].Source < pairs[j].Source })
 	return pairs, nil
+}
+
+// generateRunID returns a collision-free run ID formatted as
+// "verify-YYYYMMDD-HHMMSS-<8 lowercase hex chars>".
+func generateRunID(now time.Time, rng io.Reader) string {
+	var suffix [4]byte
+	if _, err := io.ReadFull(rng, suffix[:]); err != nil {
+		return "verify-" + now.UTC().Format("20060102-150405.000000000")
+	}
+	return fmt.Sprintf("verify-%s-%s", now.UTC().Format("20060102-150405"), hex.EncodeToString(suffix[:]))
 }

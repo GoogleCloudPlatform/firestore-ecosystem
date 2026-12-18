@@ -15,9 +15,11 @@
 package verifier
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -201,18 +203,35 @@ func TestCompareBatchInIDStream(t *testing.T) {
 
 func TestOptionsFromConfig(t *testing.T) {
 	cfg := &config.Config{
+		SampleSize: 2000,
 		Verify: config.VerifyConfig{
-			RunID:     "run-1",
-			BatchSize: 500,
+			Workers:                    16,
+			BatchSize:                  500,
+			MaxPartitionsPerCollection: 128,
+			MinDocsPerPartition:        10000,
+			MaxMismatches:              50,
 		},
 	}
 	opts := OptionsFromConfig(cfg)
-	if opts.RunID != "run-1" || opts.BatchSize != 500 {
+	if opts.Workers != 16 || opts.BatchSize != 500 || opts.MaxPartitionsPerCollection != 128 || opts.MinDocsPerPartition != 10000 || opts.SampleSize != 2000 || opts.MaxMismatches != 50 {
 		t.Fatalf("unexpected OptionsFromConfig result: %+v", opts)
 	}
 
 	v := New(cfg, opts, nil)
 	if _, ok := v.comparator.(*BatchInIDComparator); !ok {
 		t.Fatalf("expected default comparator to be *BatchInIDComparator, got %T", v.comparator)
+	}
+	pattern := regexp.MustCompile(`^verify-\d{8}-\d{6}-[0-9a-f]{8}$`)
+	if !pattern.MatchString(v.opts.RunID) {
+		t.Fatalf("auto-generated RunID = %q, want match for %s", v.opts.RunID, pattern)
+	}
+}
+
+func TestGenerateRunID_Deterministic(t *testing.T) {
+	ts := time.Date(2026, 12, 18, 8, 45, 38, 0, time.UTC)
+	got := generateRunID(ts, bytes.NewReader([]byte{0xde, 0xad, 0xbe, 0xef}))
+	want := "verify-20261218-084538-deadbeef"
+	if got != want {
+		t.Fatalf("generateRunID() = %q, want %q", got, want)
 	}
 }

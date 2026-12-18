@@ -65,31 +65,33 @@ func (c *BatchInIDComparator) CompareSlice(
 	defer srcCur.Close(ctx)
 
 	srcStream := &mongoIDStream{ctx: ctx, cur: srcCur, side: "source"}
-	lookupTargetIDs := func(ctx context.Context, ids []any) (map[string]struct{}, error) {
-		inFilter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}
-		tgtOpts := options.Find().
-			SetBatchSize(int32(len(ids)))
-		tgtCur, err := tgtColl.Find(ctx, inFilter, tgtOpts)
-		if err != nil {
-			return nil, fmt.Errorf("target $in query failed: %w", err)
-		}
-		defer tgtCur.Close(ctx)
+	return compareBatchInIDStream(ctx, srcStream, batchSize, func(ctx context.Context, ids []any) (map[string]struct{}, error) {
+		return lookupTargetIDs(ctx, tgtColl, ids)
+	})
+}
 
-		found := make(map[string]struct{}, len(ids))
-		for tgtCur.Next(ctx) {
-			rawID, err := tgtCur.Current.LookupErr("_id")
-			if err != nil {
-				return nil, fmt.Errorf("target document missing _id field")
-			}
-			found[bsonIDKey(rawID)] = struct{}{}
-		}
-		if err := tgtCur.Err(); err != nil {
-			return nil, fmt.Errorf("target cursor error: %w", err)
-		}
-		return found, nil
+func lookupTargetIDs(ctx context.Context, tgtColl *mongo.Collection, ids []any) (map[string]struct{}, error) {
+	inFilter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}
+	tgtOpts := options.Find().
+		SetBatchSize(int32(len(ids)))
+	tgtCur, err := tgtColl.Find(ctx, inFilter, tgtOpts)
+	if err != nil {
+		return nil, fmt.Errorf("target $in query failed: %w", err)
 	}
+	defer tgtCur.Close(ctx)
 
-	return compareBatchInIDStream(ctx, srcStream, batchSize, lookupTargetIDs)
+	found := make(map[string]struct{}, len(ids))
+	for tgtCur.Next(ctx) {
+		rawID, err := tgtCur.Current.LookupErr("_id")
+		if err != nil {
+			return nil, fmt.Errorf("target document missing _id field")
+		}
+		found[bsonIDKey(rawID)] = struct{}{}
+	}
+	if err := tgtCur.Err(); err != nil {
+		return nil, fmt.Errorf("target cursor error: %w", err)
+	}
+	return found, nil
 }
 
 func compareBatchInIDStream(
