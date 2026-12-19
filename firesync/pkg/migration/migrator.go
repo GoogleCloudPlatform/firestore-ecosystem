@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,11 +87,22 @@ func validateReplicationMethod(method string) error {
 	}
 }
 
+var supportedMigratorModes = []config.Mode{
+	config.ModeCaptureResumeToken,
+	config.ModeBackfillOnly,
+	config.ModeRetryDLQ,
+	config.ModeBackfillAndCDC,
+	config.ModeCDCOnly,
+}
+
 // Start starts the migration or replication process
 func (m *Migrator) Start(ctx context.Context, mode config.Mode) error {
 	// Validate mode: a caller can still build an arbitrary Mode from a string
 	if _, err := config.ParseMode(string(mode)); err != nil {
 		return err
+	}
+	if !slices.Contains(supportedMigratorModes, mode) {
+		return fmt.Errorf("mode %q is not supported by Migrator", mode)
 	}
 	if mode == config.ModeRetryDLQ && m.DryRun {
 		return fmt.Errorf("-dry-run is not supported when -mode is '%s'", config.ModeRetryDLQ)
@@ -132,16 +144,17 @@ func (m *Migrator) Start(ctx context.Context, mode config.Mode) error {
 		}
 	}
 
-	if mode == config.ModeBackfillOnly {
+	switch mode {
+	case config.ModeBackfillOnly:
 		return m.runBackfillOnly(ctx)
-	}
-
-	if mode == config.ModeRetryDLQ {
+	case config.ModeRetryDLQ:
 		return m.runRetryDLQ(ctx)
+	case config.ModeBackfillAndCDC, config.ModeCDCOnly:
+		// backfill-and-cdc and cdc-only: process all database pairs concurrently
+		return m.runLiveReplication(ctx, mode)
+	default:
+		return fmt.Errorf("mode %q is not supported by Migrator", mode)
 	}
-
-	// backfill-and-cdc and cdc-only: process all database pairs concurrently
-	return m.runLiveReplication(ctx, mode)
 }
 
 func (m *Migrator) runRetryDLQ(ctx context.Context) error {
@@ -367,6 +380,8 @@ func (m *Migrator) processDatabasePair(ctx context.Context, pair config.Database
 		m.registerPairStats(pairIndex, nil, incrementalStatsManager)
 	case config.ModeBackfillAndCDC:
 		m.registerPairStats(pairIndex, backfillStatsManager, incrementalStatsManager)
+	default:
+		return fmt.Errorf("mode %q is not supported by Migrator", mode)
 	}
 
 	// Connect to source MongoDB (modern driver)
@@ -422,23 +437,22 @@ func (m *Migrator) processDatabasePair(ctx context.Context, pair config.Database
 		}
 	}
 
-	// Backfill-only: copy existing data (and indexes, if configured), then return
-	if mode == config.ModeBackfillOnly {
+	switch mode {
+	case config.ModeBackfillOnly:
 		// backfillDatabasePair owns closing sourceDB and targetDB via its defer.
 		closeSource = false
 		closeTarget = false
 		return m.backfillDatabasePair(ctx, sourceDB, targetDB, pair, pairIndex, collections, backfillStatsManager)
-	}
-
-	// Use client-level change stream for live replication (index sync is handled during initial migration)
-	if mode == config.ModeBackfillAndCDC || mode == config.ModeCDCOnly {
+	case config.ModeBackfillAndCDC, config.ModeCDCOnly:
+		// Use client-level change stream for live replication (index sync is handled during initial migration)
 		if err := m.startClientLevelReplication(ctx, sourceDB, targetDB, pair.Source.Database, pair.Target.Database, collections, pair, pairIndex, liveOnly, incrementalStatsManager, backfillStatsManager); err != nil {
 			// We don't need to check for context.Canceled here anymore as it's handled in the lower layers
 			return fmt.Errorf("error starting client-level replication: %w", err)
 		}
+		return nil
+	default:
+		return fmt.Errorf("mode %q is not supported by Migrator", mode)
 	}
-
-	return nil
 }
 
 func closeMongoDB(log *logger.Logger, role string, conn *db.MongoDB) {

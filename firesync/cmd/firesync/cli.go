@@ -53,6 +53,13 @@ const (
 	// help text; it runs only when this variable is set to enableBackfillAndCDCValue.
 	enableBackfillAndCDCEnv   = "FIRESYNC_ENABLE_BACKFILL_AND_CDC"
 	enableBackfillAndCDCValue = "1"
+
+	// enableVerifyEnv names the environment variable that switches the verify mode on.
+	// The mode is disabled by default and left out of the help text until the
+	// verification implementation lands; it runs only when this variable is set to
+	// enableVerifyValue.
+	enableVerifyEnv   = "FIRESYNC_ENABLE_VERIFY"
+	enableVerifyValue = "1"
 )
 
 var (
@@ -134,8 +141,8 @@ func parseCLI(args []string, getenv func(string) string) (cliOptions, bool, erro
 	if err := checkModeEnabled(mode, getenv); err != nil {
 		return cliOptions{}, false, err
 	}
-	if *dryRun && mode == config.ModeRetryDLQ {
-		return cliOptions{}, false, fmt.Errorf("-%s is not supported when -%s is '%s'", flagDryRun, flagMode, config.ModeRetryDLQ)
+	if *dryRun && (mode == config.ModeRetryDLQ || mode == config.ModeVerify) {
+		return cliOptions{}, false, fmt.Errorf("-%s is not supported when -%s is '%s'", flagDryRun, flagMode, mode)
 	}
 
 	logLevel, err := parseLogLevel(*logLevelFlag)
@@ -282,19 +289,27 @@ func printUsage(w io.Writer) {
 
 // checkModeEnabled returns an error if mode is disabled by default and has not been switched on.
 func checkModeEnabled(mode config.Mode, getenv func(string) string) error {
-	if mode != config.ModeBackfillAndCDC {
-		return nil
-	}
-	var enabled string
-	if getenv != nil {
-		enabled = getenv(enableBackfillAndCDCEnv)
-	}
-	if enabled != enableBackfillAndCDCValue {
-		return fmt.Errorf("mode '%s' is disabled. Run these three commands in order instead: %s -%s=%s, %s -%s=%s, %s -%s=%s",
-			mode,
-			programName, flagMode, config.ModeCaptureResumeToken,
-			programName, flagMode, config.ModeBackfillOnly,
-			programName, flagMode, config.ModeCDCOnly)
+	switch mode {
+	case config.ModeBackfillAndCDC:
+		var enabled string
+		if getenv != nil {
+			enabled = getenv(enableBackfillAndCDCEnv)
+		}
+		if enabled != enableBackfillAndCDCValue {
+			return fmt.Errorf("mode '%s' is disabled. Run these three commands in order instead: %s -%s=%s, %s -%s=%s, %s -%s=%s",
+				mode,
+				programName, flagMode, config.ModeCaptureResumeToken,
+				programName, flagMode, config.ModeBackfillOnly,
+				programName, flagMode, config.ModeCDCOnly)
+		}
+	case config.ModeVerify:
+		var enabled string
+		if getenv != nil {
+			enabled = getenv(enableVerifyEnv)
+		}
+		if enabled != enableVerifyValue {
+			return fmt.Errorf("mode '%s' is disabled", mode)
+		}
 	}
 	return nil
 }

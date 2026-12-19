@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/verifier"
 )
 
 const (
@@ -41,6 +42,7 @@ type runDeps struct {
 	openLogFile     func(*logger.Logger, string) (*os.File, error)
 	acquireDirLock  func(string) (*migration.DirLock, error)
 	runMigrator     func(ctx context.Context, m *migration.Migrator, cfg *config.Config, opts cliOptions, log *logger.Logger) error
+	runVerifier     func(ctx context.Context, cfg *config.Config, opts cliOptions, log *logger.Logger) error
 }
 
 func defaultRunDeps() runDeps {
@@ -51,6 +53,19 @@ func defaultRunDeps() runDeps {
 		acquireDirLock:  migration.AcquireDirLock,
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
+		},
+		runVerifier: func(ctx context.Context, cfg *config.Config, _ cliOptions, log *logger.Logger) error {
+			vOpts := verifier.OptionsFromConfig(cfg)
+			v := verifier.New(cfg, vOpts, log)
+			summary, err := v.Run(ctx)
+			if err != nil {
+				return err
+			}
+			if summary.Status != verifier.StatusMatch {
+				return fmt.Errorf("verification completed with status %s (missing_in_target=%d, extra_in_target=%d)",
+					summary.Status, summary.TotalMissingInTarget, summary.TotalExtraInTarget)
+			}
+			return nil
 		},
 	}
 }
@@ -96,6 +111,9 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 	}
 	if deps.runMigrator == nil {
 		deps.runMigrator = defaults.runMigrator
+	}
+	if deps.runVerifier == nil {
+		deps.runVerifier = defaults.runVerifier
 	}
 
 	opts, helpRequested, err := parseCLI(args, getenv)
@@ -149,7 +167,8 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 		return err
 	}
 
-	if !opts.DryRun {
+	// Skip the directory lock for dry runs and verify mode (neither mutates migration checkpoints or DLQ files).
+	if !opts.DryRun && opts.Mode != config.ModeVerify {
 		dirLock, err := deps.acquireDirLock(".")
 		if err != nil {
 			log.Errorf("Failed to acquire working directory lock: %v", err)
@@ -178,6 +197,9 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 
 	startTime := time.Now()
 	completed, err := runWithGracefulShutdown(ctx, opts.Mode, deps.shutdownTimeout, log, m.MarkDraining, func(runCtx context.Context) error {
+		if opts.Mode == config.ModeVerify {
+			return deps.runVerifier(runCtx, cfg, opts, log)
+		}
 		return deps.runMigrator(runCtx, m, cfg, opts, log)
 	})
 
@@ -260,7 +282,7 @@ func newMigrator(cfg *config.Config, opts cliOptions, log *logger.Logger) *migra
 }
 
 func isBoundedMode(mode config.Mode) bool {
-	return mode == config.ModeBackfillOnly || mode == config.ModeRetryDLQ || mode == config.ModeCaptureResumeToken
+	return mode == config.ModeBackfillOnly || mode == config.ModeRetryDLQ || mode == config.ModeCaptureResumeToken || mode == config.ModeVerify
 }
 
 func mergeTelemetryConfig(base config.TelemetryConfig, opts cliOptions) config.TelemetryConfig {

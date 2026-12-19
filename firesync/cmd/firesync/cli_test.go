@@ -176,6 +176,27 @@ func TestParseCLI(t *testing.T) {
 				},
 			},
 			{
+				name:   "gated verify enabled defaults",
+				args:   []string{"-mode=verify"},
+				getenv: envWith(enableVerifyEnv, enableVerifyValue),
+				wantOpts: cliOptions{
+					ConfigPath: config.DefaultConfigPath,
+					Mode:       config.ModeVerify,
+					LogLevel:   defaultLogLevel,
+				},
+			},
+			{
+				name:   "gated verify enabled with explicit dry-run=false",
+				args:   []string{"-mode=verify", "-dry-run=false"},
+				getenv: envWith(enableVerifyEnv, enableVerifyValue),
+				wantOpts: cliOptions{
+					ConfigPath: config.DefaultConfigPath,
+					Mode:       config.ModeVerify,
+					LogLevel:   defaultLogLevel,
+					DryRun:     false,
+				},
+			},
+			{
 				name:   "gated backfill-and-cdc enabled",
 				args:   []string{"-mode=backfill-and-cdc"},
 				getenv: envWith(enableBackfillAndCDCEnv, enableBackfillAndCDCValue),
@@ -499,6 +520,35 @@ func TestParseCLI(t *testing.T) {
 				wantErrSub: "-cdc-start-timestamp can only be specified when -mode is 'cdc-only'",
 			},
 			{
+				name:       "gated verify rejected when env unset",
+				args:       []string{"-mode=verify"},
+				wantErrSub: "mode 'verify' is disabled",
+			},
+			{
+				name:       "gated verify rejected when env not 1",
+				args:       []string{"-mode=verify"},
+				getenv:     envWith(enableVerifyEnv, "true"),
+				wantErrSub: "mode 'verify' is disabled",
+			},
+			{
+				name:       "cdc-start-timestamp rejected in enabled verify",
+				args:       []string{"-mode=verify", "-cdc-start-timestamp=1716234000"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-cdc-start-timestamp can only be specified when -mode is 'cdc-only'",
+			},
+			{
+				name:       "dry-run rejected in enabled verify",
+				args:       []string{"-mode=verify", "-dry-run"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-dry-run is not supported when -mode is 'verify'",
+			},
+			{
+				name:       "dry-run=true rejected in enabled verify",
+				args:       []string{"-mode=verify", "-dry-run=true"},
+				getenv:     envWith(enableVerifyEnv, enableVerifyValue),
+				wantErrSub: "-dry-run is not supported when -mode is 'verify'",
+			},
+			{
 				name:       "invalid cdc-start-timestamp format in cdc-only",
 				args:       []string{"-mode=cdc-only", "-cdc-start-timestamp=not-a-timestamp"},
 				wantErrAll: []string{"failed to parse -cdc-start-timestamp", "invalid timestamp format"},
@@ -818,6 +868,35 @@ func TestCheckModeEnabled(t *testing.T) {
 		assertBackfillAndCDCDisabledError(t, err)
 	}
 
+	// verify runs only when FIRESYNC_ENABLE_VERIFY is exactly "1".
+	verifyEnv := func(value string) func(string) string {
+		return func(name string) string {
+			if name == enableVerifyEnv {
+				return value
+			}
+			return ""
+		}
+	}
+	for _, value := range []string{"", "0", "true", "yes", " 1", "11"} {
+		err := checkModeEnabled(config.ModeVerify, verifyEnv(value))
+		if err == nil {
+			t.Errorf("checkModeEnabled(%q) with %s=%q = nil, want an error", config.ModeVerify, enableVerifyEnv, value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "'verify' is disabled") {
+			t.Errorf("checkModeEnabled(%q) error = %q, want it to contain %q", config.ModeVerify, err, "'verify' is disabled")
+		}
+		if strings.Contains(err.Error(), enableVerifyEnv) {
+			t.Errorf("checkModeEnabled(%q) error = %q, want it not to name %s", config.ModeVerify, err, enableVerifyEnv)
+		}
+	}
+	if err := checkModeEnabled(config.ModeVerify, verifyEnv(enableVerifyValue)); err != nil {
+		t.Errorf("checkModeEnabled(%q) with %s=%s = %v, want nil", config.ModeVerify, enableVerifyEnv, enableVerifyValue, err)
+	}
+	if err := checkModeEnabled(config.ModeVerify, nil); err == nil {
+		t.Errorf("checkModeEnabled(%q) with nil getenv = nil, want an error", config.ModeVerify)
+	}
+
 	// Every other mode runs whether or not the variable is set.
 	for _, mode := range []config.Mode{config.ModeBackfillOnly, config.ModeCDCOnly, config.ModeRetryDLQ, config.ModeCaptureResumeToken} {
 		for _, value := range []string{"", enableBackfillAndCDCValue} {
@@ -869,6 +948,10 @@ func TestPrintUsage(t *testing.T) {
 	forbidden := []string{
 		string(config.ModeBackfillAndCDC),
 		enableBackfillAndCDCEnv,
+		"verify:",
+		"'verify'",
+		"-verify-run-id",
+		enableVerifyEnv,
 	}
 	for _, bad := range forbidden {
 		if strings.Contains(out, bad) {
