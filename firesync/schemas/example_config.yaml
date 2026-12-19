@@ -24,20 +24,11 @@ schemaVersion: 1
 # --- IMMUTABLE MIGRATION CONTRACT ---
 # FireSync resolves and hashes this block (plus cdc.streamPartitions) into
 # <stateDir>/schema_snapshot.json at run start and fails closed if it drifts on restart.
-# Excluded from schemaHash: credential values/paths, URI query params, catalog file paths,
-# target.requireEmpty (preflight-only), and stateDir — so credentials can rotate and
-# files/state can move without false drift.
+# Excluded from schemaHash: credential values/paths, URI query params, and stateDir —
+# so credentials can rotate and local state can move without false drift.
 schema:
-  # Optional stable migration identifier (lowercase alphanumeric + hyphens, with timestamp,
-  # e.g., "orders-prod-20260412-143000z" — valid for GCS prefixes and job names).
-  # If omitted, FireSync auto-generates "<database>-<YYYYMMDD-HHMMSSz>-<short-uuid>" on first
-  # run and freezes it in schema_snapshot.json. Used in logs, telemetry labels, and to scope
-  # state under <stateDir>/<migrationId>/ when multiple migrations share a bucket.
-  migrationId: orders-prod-20260412-143000z
-
-  # Local directory (default "./.firesync") or Cloud Storage URI ("gs://bucket/prefix")
-  # storing schema_snapshot.json, stage statuses, resume checkpoints, DLQ ledgers, and reports.
-  # Excluded from schemaHash so state can be relocated (e.g., local -> GCS).
+  # Local directory (default "./.firesync") storing schema_snapshot.json, checkpoints,
+  # resume tokens, and DLQ ledgers.
   stateDir: ./.firesync
 
   # Source MongoDB connection and database.
@@ -45,228 +36,60 @@ schema:
   # TLS 1.2+ is enforced by default (use CLI --allow-insecure-transport for local dev only).
   source:
     # Required: path to a 0600 file containing the MongoDB URI (supports rotation on reconnect;
-    # can omit the DB path so one cluster URI file can be shared across multiple DB configs).
-    # TLS/mTLS options go in standard URI query params (?tls=true&tlsCAFile=...&tlsCertificateKeyFile=...).
+    # TLS/mTLS options go in standard URI query params).
     connectionStringFile: /run/secrets/source_mongo_uri
     # Required: source MongoDB database name (v1 migrates one database per config).
     database: orders
 
-  # Target Firestore (with MongoDB compatibility) connection and database.
+  # Target Cloud Firestore (with MongoDB compatibility) connection and database.
   target:
     # Required: path to a 0600 file containing the target Firestore connection URI.
     connectionStringFile: /run/secrets/target_firestore_uri
     # Required: target Firestore database ID (e.g., "(default)" or "orders-db").
     database: orders-db
-    # Startup preflight guard (default: true).
-    #   true  (default) — on a FRESH backfill start (no schema_snapshot.json in stateDir yet),
-    #                     fail closed if any target collection already contains documents.
-    #                     Once started (including crash/resume and backfill -> CDC overlap),
-    #                     FireSync always upserts on _id duplicates (schema_snapshot.json is
-    #                     written BEFORE the first write, so killing mid-backfill and restarting
-    #                     with the same stateDir bypasses this check and resumes via upsert).
-    #   false           — allow starting fresh over an already-populated target DB and upsert
-    #                     matching _id values.
-    # Also bypassed in CDC-only mode (backfill.mode == "disabled").
-    # Note: unique secondary-index E11000 collisions cannot be resolved by _id upsert and route
-    # to dlq/permanent/.
-    requireEmpty: true
 
-  # Collection selection & optional renaming.
-  # Alternative: `file: ./collections.yaml` (or `.json` / `gs://...`) using the same schema,
-  # strictly mutually exclusive with inline include/exclude/rename.
+  # Optional collection allowlist and rename map.
+  # Omit `collections` (or omit `include`) to migrate all collections in the source database.
   collections:
-    # Optional allowlist of source collection names:
-    #   include: [customers, orders]
-    # Omitting `include` migrates all collections in the source DB except those in `exclude`.
-
-    # Optional denylist of source collection names (always wins over `include`).
-    # Useful for excluding unsupported collection types (time series, capped, views).
-    exclude:
-      - telemetry_events
-      - recent_logs
-      - active_customers_view
-
+    include:
+      - customers
+      - orders
     # Optional source -> target rename map (omit for same-name copy).
-    # ONLY valid when backfilling (backfill.mode != "disabled"); rejected in CDC-only mode.
-    # All other config/index/DLQ/verify references ALWAYS use source collection names.
     # Renaming two source collections to the same target name is rejected.
     rename:
       customers: app_customers
 
-  # Target index catalog. Pick EXACTLY ONE mode:
-  #   1. `include: [...]`            — explicit index specs (shown below)
-  #   2. `file: ./indexes.yaml`      — external YAML/JSON file (local or gs://) for 50–1,000+ indexes
-  indexes:
-    include:
-      - # Source collection name (even though "customers" is renamed to "app_customers").
-        collection: customers
-        name: email_1
-        # Ordered array of key fields — NOT a map — so compound field order survives
-        # Go map decoding and alphabetical canonical hashing.
-        # `order` values: 1 (ascending), -1 (descending), "text", or "2dsphere".
-        key:
-          - field: email
-            order: 1
-        # Enforce unique values across indexed fields (missing fields are treated as null).
-        unique: true
-        # When to build this index (honored by CLI index apply --phase):
-        #   beforeBackfill — build before bulk copy (only valid when backfill.mode != "disabled")
-        #   afterBackfill  — build after bulk copy completes (only valid when backfill.mode != "disabled")
-        #   manual         — skip unless targeted explicitly on CLI (only valid timing when backfill is disabled)
-        buildTiming: beforeBackfill
-      - collection: orders
-        name: tags_1
-        key:
-          - field: tags
-            order: 1
-        # REQUIRED explicitly in Firestore with MongoDB compatibility when indexing array fields:
-        # regular indexes reject array values and never auto-convert to multikey on write.
-        multikey: true
-        buildTiming: afterBackfill
-      # Optional flags also supported in the schema:
-      #   sparse: true                 — omit documents missing all indexed fields
-      #   expireAfterSeconds: 7776000  — single-field TTL policy (not used for query planning)
-
-  # Deterministic transforms shared across backfill, CDC, DLQ replay, and verify.
-  # _id pipeline evaluation order: unsupportedType / byType -> reserved -> oversized
-  # (so a stringified or prefixed _id that grows past maxBytes automatically chains into oversized).
-  transforms:
-    documentId:
-      # Optional field name storing the original typed BSON _id ONLY when _id is rewritten.
-      # Default: "" (disabled — no extra field injected into documents).
-      # Schema rejects "_id" and Firestore-reserved patterns (__fs_.*__, __.{1,3}:.*__, __esc.*__);
-      # if enabling, use a namespaced field such as "_firesync_source_id".
-      preserveOriginalField: ""
-
-      # What to do if a source document already contains preserveOriginalField:
-      #   dlq (default) | fail
-      onPreserveFieldCollision: dlq
-
-      # Optional subset of the 8 Firestore-supported BSON _id types passed through as-is.
-      # Unsupported types (e.g., array, date) are rejected here; resolved sorted list is frozen
-      # in schema_snapshot.json so mid-migration upgrades cannot change _id behavior.
-      supportedTypes:
-        - objectId
-        - string
-        - int
-        - long
-        - double
-        - binData
-        - object
-        - bool
-
-      # Default remediation for any _id whose BSON type is NOT in supportedTypes
-      # (e.g., array, date, timestamp, decimal, regex, null, minKey, maxKey, javascript, symbol):
-      #   stringify   — deterministic readable string (chains into oversized if > maxBytes)
-      #   hash_sha256 — fixed-length SHA-256 hex digest (always fits within 1,500 bytes)
-      #   dlq         — skip write, log to permanent DLQ, and continue
-      #   fail        — abort run immediately
-      unsupportedType:
-        action: stringify
-        # Prepended to rewritten string _id values (ignored for dlq / fail).
-        # Quote prefixes ending in ":" in YAML.
-        prefix: "_converted:"
-
-      # Optional per-BSON-type overrides keyed by official MongoDB $type alias.
-      # Lets you handle specific types differently from unsupportedType (or normalize a supported type).
-      byType:
-        array:
-          action: hash_sha256
-          prefix: "_sha256:"
-        # Quote "null" in YAML so it is parsed as the string key "null" instead of a null scalar.
-        "null":
-          action: dlq
-
-      # Applies to ANY _id value (String, Binary, Object, or post-rewrite string) exceeding maxBytes.
-      # Firestore enforces a hard 1,500-byte encoded _id limit (maxBytes: 1..1500).
-      oversized:
-        maxBytes: 1500
-        # Options: hash_sha256 (default) | dlq | fail
-        action: hash_sha256
-        prefix: "_sha256:"
-
-      # Applies to reserved top-level string _id values (matching __.*__) and Object _id keys
-      # starting with "$" or matching __.*__.
-      reserved:
-        # Options: prefix (default) | hash_sha256 | dlq | fail
-        action: prefix
-        prefix: "_esc:"
-
-    # Empty field names ("") are natively supported by Firestore with MongoDB compatibility
-    # and are always preserved.
-    fields:
-      # Field names (root or nested) or flattened field paths exceeding maxBytes UTF-8 bytes
-      # (1..1500; Firestore hard limit is 1,500 UTF-8 bytes).
-      # Options: stringify_parent (serialize enclosing object to JSON string) | dlq | fail
-      longFieldName:
-        maxBytes: 1500
-        action: stringify_parent
-
 # --- MUTABLE RUNTIME TUNING ---
 # Everything below is optional (uses sane defaults) and safe to adjust across restarts,
 # EXCEPT: (1) cdc.streamPartitions (immutable mid-run; hashed in schemaHash), and
-# (2) backfill.local.maxReadPartitions (do not change mid-backfill resume).
-
-# Orchestration mode for index builds (concurrency is fixed at 1 internally for Firestore).
-indexes:
-  # How beforeBackfill / afterBackfill index phases are triggered:
-  #   manual    (default) — operator runs `firesync index apply --phase ...` explicitly
-  #   automatic           — orchestrator runs beforeBackfill/afterBackfill phases around backfill
-  #                         (ONLY valid when backfill.mode == "automatic"; enforced by JSON Schema;
-  #                         indexes with buildTiming: manual are still skipped)
-  #   disabled            — skip index synchronization completely
-  mode: manual
+# (2) backfill.maxReadPartitions (do not change mid-backfill resume).
+# Operation mode (backfill-only, cdc-only, retry-dlq, capture-resume-token) and
+# cdc-only start timestamp are selected via CLI flags.
 
 # Initial bulk copy settings.
 backfill:
-  # Orchestrator run mode for backfill:
-  #   automatic (default) — orchestrator starts backfill automatically after resume token capture
-  #   manual              — wait for explicit `firesync backfill start`
-  #   disabled            — skip backfill (CDC-only mode: lifts the backfill-complete gate on CDC)
-  mode: automatic
-  # Execution backend. v1.0 supports "local".
-  runner: local
-  local:
-    # Worker goroutines writing bulk batches to target (default: 16).
-    workers: 16
-    # Documents written per target BulkWrite batch (1..500; default: 128).
-    # Lower for large documents to avoid RPC payload limits.
-    writeBatchSize: 128
-    # Max concurrent _id-range reader cursors per collection (default: 8).
-    # Work-stealing splits are derived internally. Do NOT change mid-backfill resume.
-    maxReadPartitions: 8
-    # Cluster-wide cap on total concurrent open source cursors across all collections
-    # (default: 32; 0 = uncapped). Prevents cursor exhaustion on wide DBs with 50+ collections.
-    maxConcurrentReads: 32
+  # Worker goroutines writing bulk batches to target (default: 5).
+  workers: 16
+  # Documents written per target BulkWrite batch (1..500; default: 128).
+  # Lower for large documents to avoid RPC payload limits.
+  writeBatchSize: 128
+  # Max concurrent _id-range reader cursors per collection (default: 8).
+  # Work-stealing splits are derived internally. Do NOT change mid-backfill resume.
+  maxReadPartitions: 8
+  # Max collections migrated concurrently during backfill (default: 4).
+  concurrentCollections: 4
 
-    # Optional adaptive write-QPS ramp-up throttler to warm up Firestore autoscaling smoothly
-    # while automatically backing off on latency spikes or errors.
-    rampUp:
-      enabled: true
-      # Initial global write-QPS ceiling when backfill begins (>= 1; default: 2000).
-      startQps: 2000
-      # Hard upper global write-QPS ceiling (0 = uncapped; when > 0, must be >= startQps).
-      maxQps: 50000
-      # Base global QPS increase per minute while healthy (default: 10000).
-      rampRatePerMin: 10000
+  # Optional write-QPS ramp-up throttler to warm up Firestore autoscaling smoothly.
+  rampUp:
+    enabled: true
+    # Initial global write-QPS ceiling when backfill begins (>= 1; default: 2000).
+    startQps: 2000
+    # Global QPS increase per minute during ramp-up (default: 10000).
+    rampRatePerMin: 10000
 
 # Live Change Data Capture (change stream) settings.
-# Gate rule: when backfill.mode is "automatic" or "manual", CDC MUST NOT start until
-# backfill reaches COMPLETED state (enforced by both automatic orchestrator and manual `cdc start`).
 # Batch ordering, distinct-_id grouping, flush intervals, and checkpointing are managed internally.
 cdc:
-  # Orchestrator run mode for CDC:
-  #   automatic (default) — orchestrator starts CDC automatically once backfill is COMPLETED
-  #                         (or immediately if backfill.mode == "disabled")
-  #   manual              — wait for explicit `firesync cdc start`
-  #                         (still blocked until backfill is COMPLETED unless backfill.mode == "disabled")
-  #   disabled            — skip CDC and skip resume-token capture (backfill-only mode)
-  mode: automatic
-  # Optional starting position — ONLY valid when backfill.mode == "disabled" (CDC-only);
-  # rejected if set alongside active backfill (which always uses the pre-backfill token):
-  #   startAt: { type: now }                                          # default in CDC-only
-  #   startAt: { type: timestamp, value: "2026-09-01T00:00:00Z" }     # quoted RFC-3339 w/ offset; fail-closed
-  #   startAt: { type: resumeTokenFile, value: "./token.json" }       # saved resume token file
   # Number of parallel source change-stream partitions (default: 1).
   # IMMUTABLE mid-run in v1.0 (included in schemaHash): changing the partition modulus
   # mid-stream drops or duplicates events.
@@ -283,19 +106,8 @@ cdc:
 
 # Transient write failure retry policy (exponential backoff & batch splitting are always on).
 retry:
-  # Max retries for retryable target write errors before routing failed docs to dlq/retryable/ (default: 5).
+  # Max retries for retryable target write errors before routing failed docs to DLQ (default: 5).
   maxRetries: 5
-
-# Dead-Letter Queue (DLQ) policy.
-# FireSync splits DLQ records under <stateDir>/dlq/ into two ledgers:
-#   - retryable/ : transient failures (timeouts, 429/contention after retry.maxRetries)
-#                  replayed by `firesync retry-dlq`
-#   - permanent/ : deterministic failures (transforms routed to dlq, unique secondary-index
-#                  E11000 collisions, oversized docs) — skipped by blind retry
-dlq:
-  # Circuit breaker: abort the run if total DLQ'd documents exceed this count (default: 10000;
-  # 0 = unlimited). Prevents silently DLQ-ing an entire DB due to a misconfiguration.
-  maxErrors: 10000
 
 # Logging and periodic progress summaries.
 logging:
@@ -303,29 +115,14 @@ logging:
   level: info
   # Optional log file path; "" logs to stdout/stderr only.
   file: ""
-  # Interval (minutes) for periodic throughput, lag, and unsupported-_id remediation stats (default: 5).
+  # Interval (minutes) for periodic throughput and lag stats logs (default: 5).
   statsIntervalMinutes: 5
 
 # Optional HTTP and JSON-file telemetry export.
 telemetry:
-  # Optional HTTP server bind address for live metrics (e.g., "127.0.0.1:9090"; "" disables).
+  # Optional HTTP server bind address for live /status metrics (e.g., "127.0.0.1:9090"; "" disables).
   httpAddr: ""
   # Safety guard: must explicitly set true to bind telemetry.httpAddr to a non-loopback interface.
   allowNonLoopback: false
-  # Optional file path for periodic JSON metrics snapshots ("" disables).
+  # Optional file path for periodic atomic JSON telemetry status snapshots ("" disables).
   metricsFile: ""
-
-# Post-migration verification (colocated here so verify shares endpoints, renames, and transforms).
-verify:
-  enabled: true
-  # Percentage of documents to compare per collection (0..100):
-  #   100 = full collection comparison
-  #   0   = document count check only (no content reads)
-  samplePercent: 5
-  # How verify behaves when unresolved DLQ records exist in stateDir:
-  #   exclude_and_warn (default) — skip known DLQ'd _id values from mismatch errors,
-  #                                report DLQ count in verify summary, and emit a warning
-  #   fail                       — strict cutover gate: fail verify until DLQ is empty
-  onUnresolvedDlq: exclude_and_warn
-  # Optional early-stop threshold also supported by the schema (0 = unlimited):
-  #   maxMismatches: 0

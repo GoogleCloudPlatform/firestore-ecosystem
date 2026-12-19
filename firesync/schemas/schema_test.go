@@ -200,8 +200,6 @@ func parseYAMLString(t *testing.T, raw string) any {
 func TestSchemaStructuralIntegrity(t *testing.T) {
 	schemaFiles := []string{
 		"firesync-config.v1.schema.json",
-		"firesync-collections.v1.schema.json",
-		"firesync-indexes.v1.schema.json",
 	}
 
 	for _, name := range schemaFiles {
@@ -284,13 +282,12 @@ func TestExampleConfigValidatesAgainstSchema(t *testing.T) {
 		t.Errorf("example_config.yaml failed validation against %s:\n  %s", schemaRel, strings.Join(errs, "\n  "))
 	}
 
-	// Verify YAML-native variants (external YAML catalogs, CDC-only with quoted timestamp, quoted "null" key).
 	validYAMLVariants := []struct {
 		name string
 		raw  string
 	}{
 		{
-			name: "yaml_external_catalog_files",
+			name: "yaml_minimal_quickstart",
 			raw: `
 schemaVersion: 1
 schema:
@@ -300,35 +297,29 @@ schema:
   target:
     connectionStringFile: /run/secrets/dst
     database: "(default)"
-  collections:
-    file: ./collections.yaml
-  indexes:
-    file: ./indexes.yaml
 `,
 		},
 		{
-			name: "yaml_cdc_only_with_quoted_timestamp_and_null_by_type",
+			name: "yaml_cdc_post_image_and_telemetry",
 			raw: `
 schemaVersion: 1
 schema:
+  stateDir: /var/lib/firesync
   source:
     connectionStringFile: /run/secrets/src
     database: orders
   target:
     connectionStringFile: /run/secrets/dst
     database: orders-db
-  transforms:
-    documentId:
-      byType:
-        "null":
-          action: dlq
-backfill:
-  mode: disabled
+  collections:
+    rename:
+      orders: orders_v2
 cdc:
-  mode: automatic
-  startAt:
-    type: timestamp
-    value: "2026-09-01T00:00:00Z"
+  streamPartitions: 4
+  fullDocumentMode: postImage
+telemetry:
+  httpAddr: "127.0.0.1:9090"
+  metricsFile: ./status.json
 `,
 		},
 	}
@@ -340,142 +331,54 @@ cdc:
 		})
 	}
 
-	// Also verify external file catalog and stage orchestration variants.
-	validVariants := []struct {
+	validJSONVariants := []struct {
 		name string
 		raw  string
 	}{
 		{
-			name: "external_catalog_files",
+			name: "json_minimal_with_schema_pointer",
 			raw: `{
+			  "$schema": "./firesync-config.v1.schema.json",
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"},
-			    "collections": {"file": "./collections.json"},
-			    "indexes": {"file": "./indexes.json"}
+			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"}
 			  }
 			}`,
 		},
 		{
-			name: "backfill_only_mode",
+			name: "json_full_runtime_tuning",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db", "requireEmpty": false},
-			    "collections": {"rename": {"orders": "orders_v2"}}
-			  },
-			  "backfill": {"mode": "automatic"},
-			  "cdc": {"mode": "disabled"}
-			}`,
-		},
-		{
-			name: "cdc_only_mode_with_timestamp",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "migrationId": "orders-cdc-20260412-143000z",
+			    "stateDir": "./.firesync",
 			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"},
-			    "collections": {"exclude": ["tmp_logs"]}
-			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {
-			    "mode": "automatic",
-			    "startAt": {"type": "timestamp", "value": "2026-09-01T00:00:00Z"}
-			  },
-			  "dlq": {"maxErrors": 0}
-			}`,
-		},
-		{
-			name: "cdc_only_mode_with_now_and_resume_token",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {
-			    "mode": "manual",
-			    "startAt": {"type": "resumeTokenFile", "value": "./.firesync/resume_token.json"}
-			  }
-			}`,
-		},
-		{
-			name: "cdc_only_mode_with_start_at_now",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {
-			    "mode": "automatic",
-			    "startAt": {"type": "now"}
-			  }
-			}`,
-		},
-		{
-			name: "automatic_indexes_with_default_backfill",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"}
-			  },
-			  "indexes": {"mode": "automatic"}
-			}`,
-		},
-		{
-			name: "automatic_indexes_with_explicit_automatic_backfill",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"}
-			  },
-			  "indexes": {"mode": "automatic"},
-			  "backfill": {"mode": "automatic"}
-			}`,
-		},
-		{
-			name: "cdc_post_image_mode_and_preserve_field_and_verify_max_mismatches",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {
-			        "preserveOriginalField": "_firesync_source_id",
-			        "supportedTypes": ["objectId", "string"]
-			      }
+			    "collections": {
+			      "include": ["customers", "orders"],
+			      "rename": {"customers": "app_customers"}
 			    }
 			  },
-			  "cdc": {"fullDocumentMode": "postImage"},
-			  "verify": {"enabled": true, "samplePercent": 10, "maxMismatches": 100}
-			}`,
-		},
-		{
-			name: "cdc_only_with_manual_index_timing",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/run/secrets/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/run/secrets/dst", "database": "orders-db"},
-			    "indexes": {
-			      "include": [{"collection": "customers", "name": "email_1", "key": [{"field": "email", "order": 1}], "buildTiming": "manual"}]
-			    }
+			  "backfill": {
+			    "workers": 16,
+			    "writeBatchSize": 256,
+			    "maxReadPartitions": 8,
+			    "concurrentCollections": 4,
+			    "rampUp": {"enabled": true, "startQps": 2000, "rampRatePerMin": 10000}
 			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "automatic"}
+			  "cdc": {
+			    "streamPartitions": 4,
+			    "workers": 8,
+			    "writeBatchSize": 128,
+			    "fullDocumentMode": "postImage"
+			  },
+			  "retry": {"maxRetries": 5},
+			  "logging": {"level": "debug", "file": "/tmp/firesync.log", "statsIntervalMinutes": 1},
+			  "telemetry": {"httpAddr": "127.0.0.1:9090", "allowNonLoopback": false, "metricsFile": "/tmp/metrics.json"}
 			}`,
 		},
 	}
-	for _, tc := range validVariants {
+	for _, tc := range validJSONVariants {
 		t.Run(tc.name, func(t *testing.T) {
 			if errs := validate(schema, schema, parseJSONString(t, tc.raw), "$"); len(errs) > 0 {
 				t.Errorf("%s failed JSON validation: %v", tc.name, errs)
@@ -494,7 +397,7 @@ func TestYAMLGuardrailsRejectUnsafeConstructs(t *testing.T) {
 		raw  string
 	}{
 		{
-			name: "unquoted_null_map_key_in_by_type",
+			name: "unquoted_null_map_key_in_rename",
 			raw: `
 schemaVersion: 1
 schema:
@@ -504,11 +407,9 @@ schema:
   target:
     connectionStringFile: /run/secrets/dst
     database: orders-db
-  transforms:
-    documentId:
-      byType:
-        null:
-          action: dlq
+  collections:
+    rename:
+      null: renamed_null
 `,
 		},
 		{
@@ -556,17 +457,10 @@ schemaVersion: 1
 schema:
   source:
     connectionStringFile: /run/secrets/src
-    database: orders
+    database: 2026-09-01T00:00:00Z
   target:
     connectionStringFile: /run/secrets/dst
     database: orders-db
-backfill:
-  mode: disabled
-cdc:
-  mode: automatic
-  startAt:
-    type: timestamp
-    value: 2026-09-01T00:00:00Z
 `,
 		},
 		{
@@ -693,106 +587,127 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 			}`,
 		},
 		{
-			name: "removed_on_duplicate_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db", "onDuplicate": "upsert"}
-			  }
-			}`,
-		},
-		{
-			name: "invalid_migration_id_uppercase",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "migrationId": "Orders-Prod-20260412",
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  }
-			}`,
-		},
-		{
-			name: "invalid_migration_id_leading_hyphen",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "migrationId": "-orders-20260412",
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  }
-			}`,
-		},
-		{
-			name: "automatic_indexes_rejected_when_backfill_manual",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "indexes": {"mode": "automatic"},
-			  "backfill": {"mode": "manual"}
-			}`,
-		},
-		{
-			name: "automatic_indexes_rejected_when_backfill_disabled",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "indexes": {"mode": "automatic"},
-			  "backfill": {"mode": "disabled"}
-			}`,
-		},
-		{
-			name: "collections_rename_rejected_in_cdc_only",
+			name: "unimplemented_collections_exclude_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "collections": {"rename": {"customers": "app_customers"}}
-			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "automatic"}
+			    "collections": {"exclude": ["tmp_logs"]}
+			  }
 			}`,
 		},
 		{
-			name: "index_before_backfill_rejected_in_cdc_only",
+			name: "unimplemented_collections_file_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {
-			      "include": [{"collection": "customers", "name": "email_1", "key": [{"field": "email", "order": 1}], "buildTiming": "beforeBackfill"}]
-			    }
-			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "automatic"}
+			    "collections": {"file": "./collections.yaml"}
+			  }
 			}`,
 		},
 		{
-			name: "index_after_backfill_rejected_in_cdc_only",
+			name: "unimplemented_schema_indexes_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {
-			      "include": [{"collection": "orders", "name": "tags_1", "key": [{"field": "tags", "order": 1}], "multikey": true, "buildTiming": "afterBackfill"}]
-			    }
+			    "indexes": {"include": []}
+			  }
+			}`,
+		},
+		{
+			name: "unimplemented_top_level_indexes_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"mode": "disabled"},
+			  "indexes": {"mode": "manual"}
+			}`,
+		},
+		{
+			name: "unimplemented_transforms_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
+			    "transforms": {"documentId": {"unsupportedType": {"action": "stringify"}}}
+			  }
+			}`,
+		},
+		{
+			name: "unimplemented_migration_id_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "migrationId": "orders-20260412",
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
+			  }
+			}`,
+		},
+		{
+			name: "unimplemented_target_require_empty_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db", "requireEmpty": true}
+			  }
+			}`,
+		},
+		{
+			name: "unimplemented_backfill_mode_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
+			  },
+			  "backfill": {"mode": "automatic"}
+			}`,
+		},
+		{
+			name: "unimplemented_backfill_runner_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
+			  },
+			  "backfill": {"runner": "local"}
+			}`,
+		},
+		{
+			name: "unimplemented_backfill_ramp_up_max_qps_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
+			  },
+			  "backfill": {"rampUp": {"enabled": true, "maxQps": 50000}}
+			}`,
+		},
+		{
+			name: "unimplemented_cdc_mode_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
+			  },
 			  "cdc": {"mode": "automatic"}
 			}`,
 		},
 		{
-			name: "cdc_start_at_rejected_when_backfill_omitted",
+			name: "unimplemented_cdc_start_at_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
@@ -803,384 +718,58 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 			}`,
 		},
 		{
-			name: "cdc_start_at_rejected_when_backfill_automatic",
+			name: "unimplemented_dlq_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"mode": "automatic"},
-			  "cdc": {"mode": "automatic", "startAt": {"type": "timestamp", "value": "2026-09-01T00:00:00Z"}}
+			  "dlq": {"maxErrors": 10000}
 			}`,
 		},
 		{
-			name: "cdc_start_at_rejected_when_cdc_disabled",
+			name: "unimplemented_verify_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "disabled", "startAt": {"type": "now"}}
+			  "verify": {"enabled": true}
 			}`,
 		},
 		{
-			name: "cdc_start_at_timestamp_missing_timezone_rejected",
+			name: "backfill_write_batch_size_exceeds_500",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "automatic", "startAt": {"type": "timestamp", "value": "2026-09-01T00:00:00"}}
+			  "backfill": {"writeBatchSize": 501}
 			}`,
 		},
 		{
-			name: "cdc_start_at_now_with_extra_value_rejected",
+			name: "backfill_ramp_up_zero_start_qps_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"mode": "disabled"},
-			  "cdc": {"mode": "automatic", "startAt": {"type": "now", "value": "2026-09-01T00:00:00Z"}}
+			  "backfill": {"rampUp": {"enabled": true, "startQps": 0}}
 			}`,
 		},
 		{
-			name: "removed_verify_min_sample_docs_rejected",
+			name: "backfill_zero_concurrent_collections_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "verify": {"enabled": true, "samplePercent": 5, "minSampleDocs": 1000}
-			}`,
-		},
-		{
-			name: "removed_verify_max_sample_docs_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "verify": {"enabled": true, "samplePercent": 5, "maxSampleDocs": 50000}
-			}`,
-		},
-		{
-			name: "negative_dlq_max_errors_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "dlq": {"maxErrors": -1}
-			}`,
-		},
-		{
-			name: "negative_max_concurrent_reads_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"maxConcurrentReads": -1}}
-			}`,
-		},
-		{
-			name: "collections_file_mixed_with_inline",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "collections": {"file": "./collections.json", "exclude": ["tmp"]}
-			  }
-			}`,
-		},
-		{
-			name: "indexes_sync_all_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {"syncAll": true}
-			  }
-			}`,
-		},
-		{
-			name: "indexes_file_mixed_with_include",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {
-			      "file": "./indexes.json",
-			      "include": [{"collection": "c", "name": "n", "key": [{"field": "a", "order": 1}], "buildTiming": "afterBackfill"}]
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "indexes_default_build_timing_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {"defaultBuildTiming": "afterBackfill"}
-			  }
-			}`,
-		},
-		{
-			name: "indexes_overrides_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {"overrides": [{"collection": "orders", "name": "idx1", "multikey": true}]}
-			  }
-			}`,
-		},
-		{
-			name: "index_key_as_object_instead_of_ordered_array",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {
-			      "include": [{"collection": "orders", "name": "idx", "key": {"a": 1, "b": -1}, "buildTiming": "afterBackfill"}]
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "index_expire_after_seconds_overflow",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "indexes": {
-			      "include": [{"collection": "orders", "name": "ttl", "key": [{"field": "exp", "order": 1}], "expireAfterSeconds": 2147483648, "buildTiming": "afterBackfill"}]
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "invalid_bson_id_type_alias",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"supportedTypes": ["objectId", "subdocument"]}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transform_missing_required_action",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "fields": {"longFieldName": {}}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_empty_field_name_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "fields": {"emptyFieldName": {"action": "drop"}}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_supported_types_rejects_firestore_unsupported_array",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"supportedTypes": ["objectId", "array"]}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_oversized_max_bytes_exceeds_1500",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"oversized": {"maxBytes": 1501, "action": "hash_sha256"}}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_long_field_name_max_bytes_exceeds_1500",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "fields": {"longFieldName": {"maxBytes": 1501, "action": "stringify_parent"}}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_preserve_original_field_id_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"preserveOriginalField": "_id"}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_preserve_original_field_reserved_fs_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"preserveOriginalField": "__fs_orig__"}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "transforms_preserve_original_field_reserved_esc_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
-			    "transforms": {
-			      "documentId": {"preserveOriginalField": "__esc_source__"}
-			    }
-			  }
-			}`,
-		},
-		{
-			name: "cdc_full_document_mode_default_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"fullDocumentMode": "default"}
-			}`,
-		},
-		{
-			name: "cdc_full_document_mode_when_available_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"fullDocumentMode": "whenAvailable"}
-			}`,
-		},
-		{
-			name: "cdc_full_document_mode_required_renamed_to_post_image",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"fullDocumentMode": "required"}
-			}`,
-		},
-		{
-			name: "cdc_force_ordered_operations_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"forceOrderedOperations": true}
-			}`,
-		},
-		{
-			name: "cdc_group_ops_by_distinct_id_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"groupOpsByDistinctId": true}
-			}`,
-		},
-		{
-			name: "cdc_flush_interval_ms_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"flushIntervalMs": 250}
-			}`,
-		},
-		{
-			name: "cdc_checkpoint_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"checkpoint": {"saveThreshold": 1000}}
-			}`,
-		},
-		{
-			name: "cdc_read_batch_size_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "cdc": {"readBatchSize": 8192}
+			  "backfill": {"concurrentCollections": 0}
 			}`,
 		},
 		{
@@ -1195,172 +784,29 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 			}`,
 		},
 		{
-			name: "backfill_id_type_for_partition_removed",
+			name: "cdc_full_document_mode_default_rejected",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"local": {"idTypeForPartition": "objectid"}}
+			  "cdc": {"fullDocumentMode": "default"}
 			}`,
 		},
 		{
-			name: "backfill_max_backfill_splits_removed",
+			name: "cdc_full_document_mode_required_renamed_to_post_image",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
 			    "source": {"connectionStringFile": "/src", "database": "orders"},
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
-			  "backfill": {"local": {"maxBackfillSplits": 128}}
+			  "cdc": {"fullDocumentMode": "required"}
 			}`,
 		},
 		{
-			name: "backfill_read_batch_size_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"readBatchSize": 8192}}
-			}`,
-		},
-		{
-			name: "backfill_write_batch_size_exceeds_500",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"writeBatchSize": 501}}
-			}`,
-		},
-		{
-			name: "backfill_ramp_up_update_interval_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"rampUp": {"enabled": true, "updateIntervalMs": 1000}}}
-			}`,
-		},
-		{
-			name: "backfill_ramp_up_strategy_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"rampUp": {"enabled": true, "strategy": "static"}}}
-			}`,
-		},
-		{
-			name: "backfill_ramp_up_zero_start_qps_rejected",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"local": {"rampUp": {"enabled": true, "startQps": 0}}}
-			}`,
-		},
-		{
-			name: "retry_enable_batch_splitting_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "retry": {"enableBatchSplitting": false}
-			}`,
-		},
-		{
-			name: "retry_min_batch_size_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "retry": {"minBatchSize": 10}
-			}`,
-		},
-		{
-			name: "retry_base_delay_ms_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "retry": {"baseDelayMs": 100}
-			}`,
-		},
-		{
-			name: "retry_max_delay_ms_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "retry": {"maxDelayMs": 5000}
-			}`,
-		},
-		{
-			name: "indexes_concurrency_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "indexes": {"concurrency": 2}
-			}`,
-		},
-		{
-			name: "verify_internal_workers_removed",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "verify": {"enabled": true, "workers": 4}
-			}`,
-		},
-		{
-			name: "unsupported_backfill_runner_in_v1",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "backfill": {"runner": "dataflow"}
-			}`,
-		},
-		{
-			name: "verify_sample_percent_out_of_range",
-			raw: `{
-			  "schemaVersion": 1,
-			  "schema": {
-			    "source": {"connectionStringFile": "/src", "database": "orders"},
-			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
-			  },
-			  "verify": {"enabled": true, "samplePercent": 101}
-			}`,
-		},
-		{
-			name: "legacy_field_rejected_in_v1",
+			name: "legacy_retry_field_rejected_in_v1",
 			raw: `{
 			  "schemaVersion": 1,
 			  "schema": {
@@ -1368,6 +814,17 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 			    "target": {"connectionStringFile": "/dst", "database": "orders-db"}
 			  },
 			  "retry": {"convertInvalidIds": false}
+			}`,
+		},
+		{
+			name: "duplicate_collections_include_rejected",
+			raw: `{
+			  "schemaVersion": 1,
+			  "schema": {
+			    "source": {"connectionStringFile": "/src", "database": "orders"},
+			    "target": {"connectionStringFile": "/dst", "database": "orders-db"},
+			    "collections": {"include": ["orders", "orders"]}
+			  }
 			}`,
 		},
 	}
@@ -1379,53 +836,6 @@ func TestMainSchemaRejectsInvalidConfigs(t *testing.T) {
 				t.Errorf("expected validation failure for %s, but config passed", tc.name)
 			}
 		})
-	}
-}
-
-func TestStandaloneCatalogSchemas(t *testing.T) {
-	collSchema := loadJSON(t, "firesync-collections.v1.schema.json").(map[string]any)
-	idxSchema := loadJSON(t, "firesync-indexes.v1.schema.json").(map[string]any)
-
-	validCollYAML := parseYAMLString(t, `
-include:
-  - customers
-  - orders
-rename:
-  customers: app_customers
-`)
-	if errs := validate(collSchema, collSchema, validCollYAML, "$"); len(errs) > 0 {
-		t.Errorf("expected valid YAML collections file to pass, got: %v", errs)
-	}
-
-	validColl := parseJSONString(t, `{"$schema": "./firesync-collections.v1.schema.json", "include": ["customers", "orders"], "rename": {"customers": "app_customers"}}`)
-	if errs := validate(collSchema, collSchema, validColl, "$"); len(errs) > 0 {
-		t.Errorf("expected valid JSON collections file to pass, got: %v", errs)
-	}
-
-	validExplicitYAML := parseYAMLString(t, `
-include:
-  - collection: c
-    name: n
-    key:
-      - field: a
-        order: 1
-    buildTiming: afterBackfill
-`)
-	if errs := validate(idxSchema, idxSchema, validExplicitYAML, "$"); len(errs) > 0 {
-		t.Errorf("expected explicit YAML include catalog to pass, got: %v", errs)
-	}
-
-	// Valid explicit JSON include catalog must also pass.
-	validExplicit := parseJSONString(t, `{"$schema": "./firesync-indexes.v1.schema.json", "include": [{"collection": "c", "name": "n", "key": [{"field": "a", "order": 1}], "buildTiming": "afterBackfill"}]}`)
-	if errs := validate(idxSchema, idxSchema, validExplicit, "$"); len(errs) > 0 {
-		t.Errorf("expected explicit JSON include catalog to pass, got: %v", errs)
-	}
-
-	if errs := validate(collSchema, collSchema, parseJSONString(t, `{"unknown": []}`), "$"); len(errs) == 0 {
-		t.Errorf("expected unknown key in collections schema to fail")
-	}
-	if errs := validate(idxSchema, idxSchema, parseJSONString(t, `{"syncAll": true}`), "$"); len(errs) == 0 {
-		t.Errorf("expected removed syncAll key in indexes schema to fail")
 	}
 }
 
