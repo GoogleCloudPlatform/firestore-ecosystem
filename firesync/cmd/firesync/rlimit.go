@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !v1cli
+
 package main
 
 const targetOpenFileLimit uint64 = 65536
