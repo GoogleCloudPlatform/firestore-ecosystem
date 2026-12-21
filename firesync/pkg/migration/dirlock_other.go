@@ -27,7 +27,7 @@ var dirLockUnsupportedOnce sync.Once
 
 func lockDirFile(f *os.File) error {
 	dirLockUnsupportedOnce.Do(func() {
-		fmt.Fprintf(os.Stderr, "firesync: warning: advisory working-directory file locking is not supported on %s; proceeding without lock (%s)\n", runtime.GOOS, f.Name())
+		fmt.Fprintf(os.Stderr, "firesync: warning: advisory state directory file locking is not supported on %s; proceeding without lock (%s)\n", runtime.GOOS, f.Name())
 	})
 	return nil
 }

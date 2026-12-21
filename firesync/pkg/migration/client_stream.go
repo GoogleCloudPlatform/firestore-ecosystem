@@ -364,7 +364,10 @@ func (r *ClientLevelReplicator) resolveStartupCheckpoints(globalResumeToken inte
 	dir := filepath.Dir(globalResumeTokenPath)
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read checkpoint directory %s: %w", dir, err)
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("failed to read checkpoint directory %s: %w", dir, err)
+		}
+		files = nil
 	}
 
 	diskCheckpoints := ScanPartitionCheckpoints(files, globalResumeTokenPath)
@@ -741,9 +744,11 @@ func (r *ClientLevelReplicator) handleChangeStreamHistoryLost(ctx context.Contex
 
 	r.log.Warn("Resume token is too old and no longer in the oplog. Deleting backfill checkpoints, resume token files, and migration state before starting fresh.")
 
-	checkpointDir := "."
+	checkpointDir := DefaultStateDir
 	if migrator != nil {
 		checkpointDir = migrator.getCheckpointDir()
+	} else if strings.TrimSpace(globalResumeTokenPath) != "" {
+		checkpointDir = filepath.Dir(globalResumeTokenPath)
 	}
 	sourceDBName := pair.Source.Database
 	if r.sourceDB != nil && r.sourceDB.GetDatabaseName() != "" {

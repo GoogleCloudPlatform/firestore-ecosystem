@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -79,6 +81,10 @@ type DLQWriter struct {
 // NewDLQWriter creates a new DLQ writer that appends to the given file path.
 // The file is created if it doesn't exist, or appended to if it does.
 func NewDLQWriter(filePath string, log *logger.Logger) (*DLQWriter, error) {
+	if err := state.EnsureDir(filepath.Dir(filePath)); err != nil {
+		return nil, fmt.Errorf("failed to prepare DLQ directory: %w", err)
+	}
+
 	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open DLQ file %s: %w", filePath, err)

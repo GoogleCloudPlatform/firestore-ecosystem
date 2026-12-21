@@ -1312,3 +1312,32 @@ func TestStartReplicationDryRunPreservesDiskState(t *testing.T) {
 		assertDirUnchanged(t, d.workDir, want)
 	})
 }
+
+func TestStartReplicationDryRunMissingStateDirDoesNotCreateIt(t *testing.T) {
+	d := newDryRunReplHarness(t, replHarnessOpts{partitions: 2})
+	stateDir := filepath.Join(d.workDir, DefaultStateDir)
+	globalResumeTokenPath := filepath.Join(stateDir, "resumeToken-global.json")
+	initStatePath := filepath.Join(stateDir, "initialMigrationState-global.json")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(done)
+		errCh <- d.repl.StartReplication(ctx, nil, globalResumeTokenPath, nil, initStatePath, d.pair, true, nil, d.migrator)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	d.waitCDCReady(t, errCh)
+	cancel()
+	if err := waitErr(t, errCh, "StartReplication"); err != nil {
+		t.Fatalf("StartReplication(dry-run, missing state dir) error = %v, want nil", err)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Errorf("expected state dir %q not to be created in dry-run, stat err = %v", stateDir, err)
+	}
+	assertDirUnchanged(t, d.workDir, map[string][]byte{})
+}

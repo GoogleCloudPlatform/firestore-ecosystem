@@ -17,6 +17,7 @@ package e2e_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,12 +76,13 @@ func TestFireSyncCaptureTokenBackfillThenCDCE2E(t *testing.T) {
 
 	// Step 1: save the CDC starting point.
 	runFireSyncCaptureResumeToken(ctx, t, firesyncBin, workDir, cfgPath)
-	tokenFiles, err := filepath.Glob(filepath.Join(workDir, "resumeToken*.json"))
+	stateDir := defaultStateDir(workDir)
+	tokenFiles, err := filepath.Glob(filepath.Join(stateDir, "resumeToken*.json"))
 	if err != nil {
 		t.Fatalf("filepath.Glob(resumeToken*.json): %v", err)
 	}
 	if len(tokenFiles) == 0 {
-		t.Fatal("firesync -mode=capture-resume-token saved no resumeToken*.json file in the working directory")
+		t.Fatalf("firesync -mode=capture-resume-token saved no resumeToken*.json file in %q", stateDir)
 	}
 
 	// Writes after the token is saved and before the backfill. The backfill copies
@@ -135,13 +137,28 @@ func TestFireSyncCaptureTokenBackfillThenCDCE2E(t *testing.T) {
 		t.Fatalf("%s\nfiresync output:\n%s", diff, cdcOut)
 	}
 
-	dlqPath := filepath.Join(workDir, "dlq-global.jsonl")
+	dlqPath := filepath.Join(stateDir, "dlq-global.jsonl")
+	if _, err := os.Stat(dlqPath); err != nil {
+		t.Fatalf("expected dead letter queue %q inside state directory: %v\nfiresync output:\n%s", dlqPath, err, cdcOut)
+	}
 	hasFailed, err := migration.HasActiveFailedRecords(dlqPath)
 	if err != nil {
 		t.Fatalf("HasActiveFailedRecords(%q): %v", dlqPath, err)
 	}
 	if hasFailed {
 		t.Errorf("dead letter queue %s has failed records after cdc-only\nfiresync output:\n%s", filepath.Base(dlqPath), cdcOut)
+	}
+
+	// Verify no FireSync runtime state files leaked into root workDir.
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q): %v", workDir, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "config.json" && name != migration.DefaultStateDir {
+			t.Errorf("unexpected file or directory %q leaked into root working directory %q", name, workDir)
+		}
 	}
 	t.Logf("Verified %d/%d documents match 1:1 in Firestore database %s after capture-resume-token, backfill-only and cdc-only (sharded=%v)",
 		len(wantDocs), len(wantDocs), targetDB.ID, cfg.sharded)

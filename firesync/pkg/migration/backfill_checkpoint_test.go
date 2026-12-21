@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -727,5 +728,42 @@ func TestBackfillCheckpoint_RegexAndMaxKeyExtJSONRoundTrip(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantFilter, filter); diff != "" {
 		t.Errorf("BuildPartitionFilterFromCheckpoint(loaded) mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSavePartitionCheckpoint_CreatesMissingParentDirOwnerOnly(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+	cpPath := GetPartitionCheckpointPath(stateDir, "src", "items", 0, 1)
+	cp := &PartitionCheckpoint{
+		Database:       "src",
+		Collection:     "items",
+		PartitionIndex: 0,
+		TotalSplits:    1,
+		Completed:      true,
+	}
+
+	if err := SavePartitionCheckpoint(cpPath, cp); err != nil {
+		t.Fatalf("SavePartitionCheckpoint(%q) error = %v", cpPath, err)
+	}
+
+	info, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := info.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+	}
+
+	loaded, err := LoadPartitionCheckpoint(cpPath)
+	if err != nil {
+		t.Fatalf("LoadPartitionCheckpoint(%q) error = %v", cpPath, err)
+	}
+	if loaded == nil || !loaded.Completed {
+		t.Errorf("LoadPartitionCheckpoint(%q) = %+v, want Completed=true", cpPath, loaded)
 	}
 }

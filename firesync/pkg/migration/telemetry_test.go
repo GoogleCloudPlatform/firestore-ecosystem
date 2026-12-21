@@ -1055,11 +1055,12 @@ func TestMigratorLiveReplicationDLQWiringAndCollections(t *testing.T) {
 
 func TestStartChangeStreamReplicationFailsFastOnDLQWriterError(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := SaveInitialMigrationState("initialMigrationState-global.json", StatusCompleted, 0); err != nil {
+	if err := SaveInitialMigrationState(filepath.Join(DefaultStateDir, "initialMigrationState-global.json"), StatusCompleted, 0); err != nil {
 		t.Fatalf("SaveInitialMigrationState() error = %v", err)
 	}
-	if err := os.Mkdir("dlq-global.jsonl", 0o700); err != nil {
-		t.Fatalf("os.Mkdir(dlq-global.jsonl) error = %v", err)
+	blockingDLQDir := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+	if err := os.MkdirAll(blockingDLQDir, 0o700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) error = %v", blockingDLQDir, err)
 	}
 
 	cfg := newBaseTestConfig(1)

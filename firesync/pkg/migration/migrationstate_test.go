@@ -17,6 +17,7 @@ package migration
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -160,5 +161,35 @@ func TestDeleteExistingMigrationStateFile(t *testing.T) {
 	}
 	if _, err := os.Stat(stateFilePath); !os.IsNotExist(err) {
 		t.Errorf("expected state file to be deleted from disk, but it still exists")
+	}
+}
+
+func TestSaveInitialMigrationState_CreatesMissingParentDirOwnerOnly(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+	stateFilePath := filepath.Join(stateDir, "initialMigrationState-global.json")
+
+	if err := SaveInitialMigrationState(stateFilePath, StatusCompleted, 0); err != nil {
+		t.Fatalf("SaveInitialMigrationState(%q) error = %v", stateFilePath, err)
+	}
+
+	info, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := info.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+	}
+
+	state, err := LoadInitialMigrationState(stateFilePath)
+	if err != nil {
+		t.Fatalf("LoadInitialMigrationState(%q) error = %v", stateFilePath, err)
+	}
+	if state == nil || state.Status != StatusCompleted {
+		t.Errorf("LoadInitialMigrationState(%q) = %+v, want status %q", stateFilePath, state, StatusCompleted)
 	}
 }

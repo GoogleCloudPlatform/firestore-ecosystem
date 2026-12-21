@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/test-infra/firestore"
 	"github.com/google/go-cmp/cmp"
 	"go.mongodb.org/mongo-driver/bson"
@@ -510,13 +511,22 @@ func runFireSyncUntilStopped(ctx context.Context, t *testing.T, firesyncBin, wor
 	}
 }
 
+// defaultStateDir returns the default FireSync runtime state directory inside workDir.
+func defaultStateDir(workDir string) string {
+	return filepath.Join(workDir, migration.DefaultStateDir)
+}
+
 // resetLivePhaseCheckpoints removes initialMigrationState and resumeToken files in
-// workDir so a subsequent -mode=backfill-and-cdc run re-enters initial backfill (while
-// preserving per-partition backfill checkpoints for resumption tests).
+// defaultStateDir(workDir) so a subsequent -mode=backfill-and-cdc run re-enters initial
+// backfill (while preserving per-partition backfill checkpoints for resumption tests).
 func resetLivePhaseCheckpoints(t *testing.T, workDir string) {
 	t.Helper()
+	stateDir := defaultStateDir(workDir)
+	if _, err := os.Stat(stateDir); os.IsNotExist(err) {
+		return
+	}
 	for _, pattern := range []string{"initialMigrationState-*.json", "resumeToken*.json"} {
-		matches, err := filepath.Glob(filepath.Join(workDir, pattern))
+		matches, err := filepath.Glob(filepath.Join(stateDir, pattern))
 		if err != nil {
 			t.Fatalf("filepath.Glob(%q): %v", pattern, err)
 		}

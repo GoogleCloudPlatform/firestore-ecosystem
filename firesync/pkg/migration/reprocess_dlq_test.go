@@ -468,11 +468,14 @@ func TestReprocessDLQLoopRejectsUnresolvedMixedPhases(t *testing.T) {
 func TestReprocessDLQAllResolvedInitialTransitionsStateToCompleted(t *testing.T) {
 	t.Chdir(t.TempDir())
 
+	statePath := filepath.Join(DefaultStateDir, "initialMigrationState-global.json")
+	dlqPath := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+
 	cfg := newBaseTestConfig(1)
-	if err := SaveInitialMigrationState("initialMigrationState-global.json", StatusCompletedWithFailures, 1); err != nil {
+	if err := SaveInitialMigrationState(statePath, StatusCompletedWithFailures, 1); err != nil {
 		t.Fatalf("SaveInitialMigrationState() error = %v", err)
 	}
-	mustWriteDLQRecords(t, "dlq-global.jsonl", true,
+	mustWriteDLQRecords(t, dlqPath, true,
 		DLQRecord{SourceDB: "src0", SourceCollection: "orders", DocumentID: "ord-1", Error: "err", Phase: "initial", OpType: "insert", Document: bson.D{{Key: "_id", Value: "ord-1"}}},
 		DLQRecord{SourceDB: "src0", SourceCollection: "orders", ResolvedID: "ord-1", Phase: "initial"},
 	)
@@ -490,7 +493,7 @@ func TestReprocessDLQAllResolvedInitialTransitionsStateToCompleted(t *testing.T)
 		t.Fatalf("reprocessDLQ() unexpected error = %v", err)
 	}
 
-	state, err := LoadInitialMigrationState("initialMigrationState-global.json")
+	state, err := LoadInitialMigrationState(statePath)
 	if err != nil {
 		t.Fatalf("LoadInitialMigrationState() error = %v", err)
 	}
@@ -499,18 +502,74 @@ func TestReprocessDLQAllResolvedInitialTransitionsStateToCompleted(t *testing.T)
 	}
 
 	var remaining int
-	if err := ReadDLQRecordsStreaming("dlq-global.jsonl", false, newDiscardLogger(), func(_ string, _ DLQRecord) error {
+	if err := ReadDLQRecordsStreaming(dlqPath, false, newDiscardLogger(), func(_ string, _ DLQRecord) error {
 		remaining++
 		return nil
 	}); err != nil {
-		t.Fatalf("ReadDLQRecordsStreaming(dlq-global.jsonl) error = %v", err)
+		t.Fatalf("ReadDLQRecordsStreaming(%q) error = %v", dlqPath, err)
 	}
 	if remaining != 0 {
 		t.Errorf("remaining DLQ records = %d, want 0", remaining)
 	}
-	if _, err := os.Stat("dlq-global.jsonl.retry-temp"); !os.IsNotExist(err) {
+	if _, err := os.Stat(dlqPath + ".retry-temp"); !os.IsNotExist(err) {
 		t.Errorf("temp DLQ file stat err = %v, want IsNotExist", err)
 	}
+}
+
+func TestMigratorStartRetryDLQ(t *testing.T) {
+	t.Run("missing state dir is no-op without creating DefaultStateDir", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		cfg := newBaseTestConfig(1)
+		m := NewMigrator(cfg, newDiscardLogger())
+
+		if err := m.Start(t.Context(), config.ModeRetryDLQ); err != nil {
+			t.Fatalf("Migrator.Start(%q) error = %v, want nil", config.ModeRetryDLQ, err)
+		}
+		if _, err := os.Stat(DefaultStateDir); !os.IsNotExist(err) {
+			t.Errorf("expected %q not to be created when DLQ is absent, stat err = %v", DefaultStateDir, err)
+		}
+	})
+
+	t.Run("resolved initial DLQ completes state inside DefaultStateDir", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		statePath := filepath.Join(DefaultStateDir, "initialMigrationState-global.json")
+		dlqPath := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+
+		cfg := newBaseTestConfig(1)
+		if err := SaveInitialMigrationState(statePath, StatusCompletedWithFailures, 1); err != nil {
+			t.Fatalf("SaveInitialMigrationState() error = %v", err)
+		}
+		mustWriteDLQRecords(t, dlqPath, true,
+			DLQRecord{SourceDB: "src0", SourceCollection: "orders", DocumentID: "ord-1", Error: "err", Phase: "initial", OpType: "insert", Document: bson.D{{Key: "_id", Value: "ord-1"}}},
+			DLQRecord{SourceDB: "src0", SourceCollection: "orders", ResolvedID: "ord-1", Phase: "initial"},
+		)
+
+		dstDB := newMonitoredMockDB(t, "dst0", func(_ context.Context, _ string, _ bson.Raw, _ int) bson.D {
+			return bson.D{{Key: "ok", Value: 1}}
+		}, nil)
+
+		m := NewMigrator(cfg, newDiscardLogger())
+		m.connectTargetDBFn = func(config.DatabasePair) (*db.MongoDB, error) {
+			return dstDB, nil
+		}
+
+		if err := m.Start(t.Context(), config.ModeRetryDLQ); err != nil {
+			t.Fatalf("Migrator.Start(%q) error = %v", config.ModeRetryDLQ, err)
+		}
+		state, err := LoadInitialMigrationState(statePath)
+		if err != nil {
+			t.Fatalf("LoadInitialMigrationState() error = %v", err)
+		}
+		if state == nil || state.Status != StatusCompleted || state.FailedCount != 0 {
+			t.Fatalf("initialMigrationState = %+v, want status=%q failedCount=0", state, StatusCompleted)
+		}
+		if _, err := os.Stat("dlq-global.jsonl"); !os.IsNotExist(err) {
+			t.Errorf("expected zero root dlq-global.jsonl, stat err = %v", err)
+		}
+		if _, err := os.Stat("initialMigrationState-global.json"); !os.IsNotExist(err) {
+			t.Errorf("expected zero root initialMigrationState-global.json, stat err = %v", err)
+		}
+	})
 }
 
 func TestReprocessDLQLoopRecoveryOnCancellation(t *testing.T) {
@@ -558,6 +617,7 @@ func TestReprocessDLQLoopRecoveryOnCancellation(t *testing.T) {
 }
 
 func TestReprocessDLQFileDoesNotExist(t *testing.T) {
+	t.Chdir(t.TempDir())
 	log := logger.New()
 	cfg := &config.Config{
 		DatabasePairs: []config.DatabasePair{
@@ -570,27 +630,26 @@ func TestReprocessDLQFileDoesNotExist(t *testing.T) {
 	m := NewMigrator(cfg, log)
 	ctx := context.Background()
 
-	_ = os.Remove("dlq-global.jsonl")
-
 	err := m.reprocessDLQ(ctx, cfg.DatabasePairs[0], 0)
 	if err != nil {
 		t.Errorf("expected no error when DLQ file does not exist, got: %v", err)
 	}
+	if _, statErr := os.Stat(DefaultStateDir); !os.IsNotExist(statErr) {
+		t.Errorf("expected %q not to be created when DLQ does not exist, stat err = %v", DefaultStateDir, statErr)
+	}
 }
 
 func TestReprocessDLQConnectionFailure(t *testing.T) {
+	t.Chdir(t.TempDir())
 	log := logger.New()
 
-	dlqPath := "dlq-global.jsonl"
-	_ = os.Remove(dlqPath)
-	_ = os.Remove(dlqPath + ".retry-temp")
+	dlqPath := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
+	if err := os.MkdirAll(filepath.Dir(dlqPath), 0o700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) error = %v", filepath.Dir(dlqPath), err)
+	}
 	if err := os.WriteFile(dlqPath, []byte(""), 0644); err != nil {
 		t.Fatalf("failed to create dummy DLQ file: %v", err)
 	}
-	defer func() {
-		_ = os.Remove(dlqPath)
-		_ = os.Remove(dlqPath + ".retry-temp")
-	}()
 
 	cfg := &config.Config{
 		DatabasePairs: []config.DatabasePair{
@@ -653,13 +712,14 @@ func TestReprocessDLQLoopUnmarshalError(t *testing.T) {
 }
 
 func TestReprocessDLQMergeRecovery(t *testing.T) {
+	t.Chdir(t.TempDir())
 	log := logger.New()
 
-	dlqPath := "dlq-global.jsonl"
+	dlqPath := filepath.Join(DefaultStateDir, "dlq-global.jsonl")
 	tempPath := dlqPath + ".retry-temp"
-
-	_ = os.Remove(dlqPath)
-	_ = os.Remove(tempPath)
+	if err := os.MkdirAll(filepath.Dir(dlqPath), 0o700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) error = %v", filepath.Dir(dlqPath), err)
+	}
 
 	// Write record1 to active DLQ file
 	record1 := `{"sourceDB":"source_db","sourceCollection":"coll1","documentID":"id1","error":"err","phase":"initial","opType":"insert"}`
@@ -672,12 +732,6 @@ func TestReprocessDLQMergeRecovery(t *testing.T) {
 	if err := os.WriteFile(tempPath, []byte(record2+"\n"), 0644); err != nil {
 		t.Fatalf("failed to create dummy temp file: %v", err)
 	}
-
-	defer func() {
-		_ = os.Remove(dlqPath)
-		_ = os.Remove(tempPath)
-		_ = os.Remove(dlqPath + ".retry-temp")
-	}()
 
 	cfg := &config.Config{
 		DatabasePairs: []config.DatabasePair{

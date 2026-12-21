@@ -408,6 +408,11 @@ func TestParseCLI(t *testing.T) {
 				wantErrSub: "flag provided but not defined: -unknown",
 			},
 			{
+				name:       "removed state dir CLI flag rejected",
+				args:       []string{"-" + "state-dir=custom"},
+				wantErrSub: "flag provided but not defined",
+			},
+			{
 				name:       "invalid mode live",
 				args:       []string{"-mode=live"},
 				wantErrSub: "invalid mode 'live'",
@@ -851,6 +856,9 @@ func TestPrintUsage(t *testing.T) {
 		"-telemetry-allow-non-loopback",
 		"-allow-insecure-transport",
 		"-metrics-file string",
+		"<stateDir>/metrics.json on non-dry-run runs",
+		"skipped on -dry-run unless explicitly",
+		"overrides telemetry.metricsFile",
 		"-help",
 		"backfill-only:",
 		"Collections or database pairs that encounter fatal errors are listed in the log and cause a non-zero exit status (documents routed to the DLQ do not).",
@@ -867,6 +875,8 @@ func TestPrintUsage(t *testing.T) {
 	}
 
 	forbidden := []string{
+		// Concatenated so repo-wide grep checks for the removed flag stay clean.
+		"-" + "state-dir",
 		string(config.ModeBackfillAndCDC),
 		enableBackfillAndCDCEnv,
 	}

@@ -1,12 +1,12 @@
 # Telemetry & Statistics Guide
 
-This document covers both of FireSync's observability surfaces: periodic structured log statistics (`BackfillStatsManager` for backfill and `IncrementalStatsManager` for CDC) and opt-in real-time queryable telemetry for humans, scripts, and automation.
+This document covers both of FireSync's observability surfaces: periodic structured log statistics (`BackfillStatsManager` for backfill and `IncrementalStatsManager` for CDC) and real-time queryable telemetry (opt-in HTTP `/status` and the atomic JSON status file) for humans, scripts, and automation.
 
 | Surface | Transport / Output | Cadence | Best For | Reference |
 | :--- | :--- | :--- | :--- | :--- |
 | **Periodic Stats Logs** | Structured console/log output (`statsIntervalMinutes`) | Every `statsIntervalMinutes` | Human log review of queue fullness, stall durations, bulk-write percentiles, group flushes, and pool stats | [Section 1 (Change Stream)](#1-change-stream-cdc-stats), [Section 2 (Initial Backfill)](#2-initial-backfill-stats) |
 | **HTTP JSON Status** | `GET /status` (`-telemetry-addr`) | Live on-demand (`1s` sampler) | Interactive `curl` + `jq` monitoring, cutover readiness gates, rolling `10s`/`60s` rates, ETA, and lag | [JSON Status Schema](#json-status-schema) |
-| **Atomic JSON Status File** | Local file (`-metrics-file`) | Startup `STARTING` + `1s` + terminal flush | Zero-port local polling and post-exit inspection (`DONE` / `INTERRUPTED` / `FAILED`) | [Atomic JSON Status File](#atomic-json-status-file) |
+| **Atomic JSON Status File** | Local file (`<stateDir>/metrics.json` on non-dry-run runs; overridable via `-metrics-file`) | Startup `STARTING` + `1s` + terminal flush | Zero-port local polling and post-exit inspection (`DONE` / `INTERRUPTED` / `FAILED`) | [Atomic JSON Status File](#atomic-json-status-file) |
 
 ---
 
@@ -142,7 +142,7 @@ This document covers both of FireSync's observability surfaces: periodic structu
 
 ## 3. Real-Time Queryable Telemetry
 
-FireSync provides opt-in real-time telemetry through a local HTTP server (`/status` JSON) and an atomic JSON status file (`-metrics-file`). Both surfaces are disabled by default with zero open sockets and zero status files written until configured.
+FireSync provides real-time telemetry through an opt-in local HTTP server (`/status` JSON, disabled by default with zero open sockets until configured) and an atomic JSON status file (`telemetry.metricsFile` / `-metrics-file`). On non-dry-run runs, the status file defaults to `<stateDir>/metrics.json` (`.firesync/metrics.json`); `-dry-run` skips the default status file unless `telemetry.metricsFile` or `-metrics-file` is explicitly configured.
 
 See [Configuration Reference](CONFIGURATION.md#telemetry) for config file examples and [Cutover Readiness Verification](USER_GUIDE.md#cutover-readiness-verification) for end-to-end cutover commands.
 
@@ -152,7 +152,7 @@ See [Configuration Reference](CONFIGURATION.md#telemetry) for config file exampl
 | :--- | :--- | :--- | :--- | :--- |
 | `telemetry.httpAddr` | `-telemetry-addr` | `string` | `""` (off) | TCP `host:port` for HTTP `/status` (for example `127.0.0.1:9090`, `127.0.0.1:0`, `localhost:9090`, `[::1]:9090`, `[::ffff:127.0.0.1]:9090`). Ephemeral port `0` requires an explicit loopback host (`127.0.0.1:0`, `localhost:0`, `[::1]:0`) unless `allowNonLoopback` is enabled; startup logs `Telemetry HTTP server listening on http://<boundAddr> (/status)`. CLI overrides config only when non-empty (omitting or passing `""` preserves the config value). |
 | `telemetry.allowNonLoopback` | `-telemetry-allow-non-loopback` | `bool` | `false` | Explicit opt-in required to bind non-loopback hosts (`0.0.0.0`, `[::]`, empty host `:9090` / `:0`, LAN IPs, non-`localhost` hostnames). CLI overrides config **whenever explicitly passed** (including `-telemetry-allow-non-loopback=true` and `-telemetry-allow-non-loopback=false`); omitting the flag preserves the config file value. |
-| `telemetry.metricsFile` | `-metrics-file` | `string` | `""` (off) | File path for atomic `1s` JSON snapshots (plus immediate `STARTING` snapshot on startup and terminal snapshot on exit/interrupt/error). CLI overrides config only when non-empty (omitting or passing `""` preserves the config value). |
+| `telemetry.metricsFile` | `-metrics-file` | `string` | `<stateDir>/metrics.json` on non-dry-run runs; `""` (off) on `-dry-run` | File path for atomic `1s` JSON snapshots (plus immediate `STARTING` snapshot on startup and terminal snapshot on exit/interrupt/error). CLI overrides config only when non-empty (omitting or passing `""` preserves the config value, or falls back to `<stateDir>/metrics.json` on non-dry-run runs). Explicit paths are resolved verbatim relative to the working directory. |
 
 #### Validation and Precedence Rules
 
@@ -160,7 +160,7 @@ FireSync validates telemetry settings fail-fast before opening any MongoDB or Fi
 
 1. **Step 1 — CLI parsing (`parseCLI`):** Validates `-telemetry-addr` syntax and port unconditionally (deferring the loopback host check unless `-telemetry-allow-non-loopback=false` was explicitly passed on the CLI) and rejects whitespace-only `-metrics-file`.
 2. **Step 2 — Strict per-file config validation (`config.LoadConfig`):** Enforces `DisallowUnknownFields()` (rejecting any unrecognized key under `"telemetry"`), rejects whitespace-only `telemetry.metricsFile`, and validates non-empty `telemetry.httpAddr` against `telemetry.allowNonLoopback` **strictly within the config file before CLI merge**. Passing `-telemetry-allow-non-loopback` on the CLI **cannot rescue** a config file that sets `"httpAddr": "0.0.0.0:9090"` without `"allowNonLoopback": true`.
-3. **Step 3 — Post-merge validation (`mergeTelemetryConfig` + `TelemetryConfig.Validate`):** Merges CLI overrides over the config (`httpAddr` and `metricsFile` override only when non-empty; `allowNonLoopback` overrides whenever explicitly passed on CLI, including `-telemetry-allow-non-loopback=false` overriding config `true`) and validates the effective `(httpAddr, allowNonLoopback)` pair and `metricsFile`.
+3. **Step 3 — Post-merge validation (`mergeTelemetryConfig` + `TelemetryConfig.Validate`):** Merges CLI overrides over the config (`httpAddr` and `metricsFile` override only when non-empty; `allowNonLoopback` overrides whenever explicitly passed on CLI, including `-telemetry-allow-non-loopback=false` overriding config `true`), defaults unconfigured `metricsFile` to `<stateDir>/metrics.json` on non-dry-run runs (leaving it `""` on `-dry-run` unless explicitly configured), and validates the effective `(httpAddr, allowNonLoopback)` pair and `metricsFile`. Explicit `telemetry.metricsFile` or `-metrics-file` paths stay verbatim relative to the working directory rather than being prefixed with `stateDir`.
 
 #### Listen Address Rules
 
@@ -184,9 +184,9 @@ When `-telemetry-addr` (or `telemetry.httpAddr`) is set, FireSync starts an HTTP
 
 ### Atomic JSON Status File
 
-When `-metrics-file` (or `telemetry.metricsFile`) is configured, FireSync writes the exact same `schema_version: 1` compact JSON + `\n` payload as `GET /status` to disk:
+On non-dry-run runs (defaulting to `<stateDir>/metrics.json`, or `.firesync/metrics.json`), and on `-dry-run` when `-metrics-file` or `telemetry.metricsFile` is explicitly configured, FireSync writes the exact same `schema_version: 1` compact JSON + `\n` payload as `GET /status` to disk:
 
-- **Startup (`Start`):** Creates missing parent directories (`0755`) and writes an initial `STARTING` snapshot synchronously before migration begins, eliminating `ENOENT` races for immediate polling. An initial write error aborts startup fail-fast.
+- **Startup (`Start`):** For the default `<stateDir>/metrics.json` path, FireSync acquires the state directory lock first, creating the state directory with `0700` permissions before writing `metrics.json` (`0600`). For explicit custom paths, it creates missing parent directories (`0755`). In both cases it writes an initial `STARTING` snapshot synchronously before migration begins, eliminating `ENOENT` races for immediate polling. An initial write error aborts startup fail-fast.
 - **Periodic cadence:** Writes every `1s` (`DefaultFileExportInterval`). Periodic background write errors log a warning (`Failed to export telemetry snapshot to ...`) without crashing the migration.
 - **Atomic replacement:** Writes to a same-directory temp file (`.firesync-metrics-*.tmp` via `os.CreateTemp`, mode `0600` on Unix), closes it, and atomically replaces the target via `os.Rename`. Temp files are removed on error so readers never observe partial or truncated JSON.
 - **Terminal flush (`StopAndFlush`):** On normal exit, interrupt, drain timeout (`15s` graceful shutdown window), or fatal error, FireSync locks the terminal phase (`FinalizePhase`), stops the `1s` sampler ticker (`Sampler.Stop()`), and synchronously flushes one final terminal snapshot (`DONE`, `INTERRUPTED`, or `FAILED`) so the final state remains inspectable on disk after exit.
@@ -384,8 +384,8 @@ When `-metrics-file` (or `telemetry.metricsFile`) is configured, FireSync writes
 
 #### Privacy and Security Guarantees
 
-- Strictly opt-in (zero open sockets and zero status files when unconfigured).
-- Zero connection strings, passwords, OAuth tokens, collection names, or customer document payloads appear anywhere in `/status` or `-metrics-file`.
+- HTTP `/status` is strictly opt-in (zero open sockets when unconfigured). On non-dry-run runs, the default status file (`<stateDir>/metrics.json`) is written with `0600` permissions inside the `0700` state directory; `-dry-run` writes zero status files unless explicitly configured.
+- Zero connection strings, passwords, OAuth tokens, collection names, or customer document payloads appear anywhere in `/status` or the status file (`metrics.json` / `-metrics-file`).
 - No `/debug/pprof` or config inspection endpoints are exposed.
 - Status files are written atomically via `os.CreateTemp` (`0600` owner-only permissions on Unix) + `os.Rename`.
 
@@ -409,9 +409,9 @@ When `-metrics-file` (or `telemetry.metricsFile`) is configured, FireSync writes
    }'
    ```
 
-2. **Backfill completion gate via atomic `-metrics-file` (safe both during run and post-exit):**
+2. **Backfill completion gate via atomic status file (inspects `.firesync/metrics.json` by default, or an explicit `-metrics-file` path; safe both during run and post-exit):**
    ```bash
-   jq -e '.phase == "DONE" and .in_flight_docs == 0 and .errors_total == 0 and .dlq_count == 0' /tmp/firesync-metrics.json
+   jq -e '.phase == "DONE" and .in_flight_docs == 0 and .errors_total == 0 and .dlq_count == 0' .firesync/metrics.json
    ```
 
 3. **CDC cutover readiness gate (after pausing source writes, before stopping `cdc-only` with `Ctrl+C`):**

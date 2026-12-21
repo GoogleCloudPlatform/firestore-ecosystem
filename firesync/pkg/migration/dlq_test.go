@@ -1075,3 +1075,42 @@ func TestDLQWriter_CanonicalExtendedJSONPreservesSmallInt64(t *testing.T) {
 		t.Errorf("activeIDs[%q] = (%q, %v), want (\"initial\", true)", wantKey, phase, exists)
 	}
 }
+
+func TestNewDLQWriter_CreatesMissingParentDirOwnerOnly(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "nested", DefaultStateDir)
+	filePath := filepath.Join(stateDir, "dlq-global.jsonl")
+
+	writer, err := NewDLQWriter(filePath, newDiscardLogger())
+	if err != nil {
+		t.Fatalf("NewDLQWriter(%q) error = %v", filePath, err)
+	}
+	t.Cleanup(func() { writer.Close() })
+
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", stateDir, err)
+	}
+	if !dirInfo.IsDir() {
+		t.Fatalf("%q is not a directory", stateDir)
+	}
+	fileInfo, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", filePath, err)
+	}
+	if runtime.GOOS != "windows" {
+		if gotPerm := dirInfo.Mode().Perm(); gotPerm != 0o700 {
+			t.Errorf("state dir mode = %#o, want 0700", gotPerm)
+		}
+		if gotPerm := fileInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Errorf("DLQ file mode = %#o, want 0600", gotPerm)
+		}
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) error = %v", filePath, err)
+	}
+	if !strings.Contains(string(data), `"dlqVersion":"`+DLQVersion+`"`) {
+		t.Errorf("DLQ file content = %q, want v1 header", string(data))
+	}
+}

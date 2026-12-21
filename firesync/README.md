@@ -71,7 +71,7 @@ TLS 1.2+ is required on database connection strings by default (`tls=true`, `ssl
 
 ## Usage
 
-A migration is three commands, run in order from the same working directory. FireSync keeps its state files there.
+A migration is three commands, run in order from the same working directory. FireSync keeps its state files in `.firesync/` inside that directory (configurable via `stateDir` in the configuration file, resolved relative to the working directory).
 
 ```bash
 ./firesync -mode=capture-resume-token   # 1. Save the CDC starting point
@@ -97,7 +97,7 @@ A migration is three commands, run in order from the same working directory. Fir
 | `-telemetry-addr=<host:port>` | Starts the opt-in telemetry HTTP server (`/status` JSON). Loopback-only by default (for example `127.0.0.1:9090` or `127.0.0.1:0`). See [Telemetry](docs/README_STATS.md#3-real-time-queryable-telemetry) and [Configuration](docs/CONFIGURATION.md#telemetry). |
 | `-telemetry-allow-non-loopback` | Allows `-telemetry-addr` to bind non-loopback hosts (such as `0.0.0.0:9090` or `:9090`). See [Configuration](docs/CONFIGURATION.md#telemetry). |
 | `-allow-insecure-transport` | Allows plaintext or weakened-TLS database connection strings (for local/debug use only; never use in production). See [Transport security](docs/CONFIGURATION.md#transport-security-allowinsecuretransport). |
-| `-metrics-file=<path>` | Writes atomic `1s` JSON telemetry status snapshots (plus startup `STARTING` and terminal snapshots) to a file. See [Telemetry](docs/README_STATS.md#3-real-time-queryable-telemetry). |
+| `-metrics-file=<path>` | Overrides the atomic `1s` JSON telemetry status file path verbatim (plus startup `STARTING` and terminal snapshots). Non-dry-run runs automatically write to `<stateDir>/metrics.json` (default `.firesync/metrics.json`); `-dry-run` skips the default unless explicitly configured. See [Telemetry](docs/README_STATS.md#3-real-time-queryable-telemetry). |
 
 Run `./firesync -help` for every option.
 
@@ -124,7 +124,7 @@ Run `./firesync -help` for every option.
 "syncAllIndexes": true
 ```
 
-**Retry documents that could not be written.** They are recorded, with the error, in the dead letter queue (`dlq-*.jsonl`):
+**Retry documents that could not be written.** They are recorded, with the error, in the dead letter queue (`.firesync/dlq-*.jsonl`):
 
 ```bash
 ./firesync -mode=retry-dlq
@@ -132,10 +132,10 @@ Run `./firesync -help` for every option.
 
 **Continue after an interruption.** Run the same command again from the same directory. The backfill continues from its checkpoints, and CDC from its saved position.
 
-**Start over.** Remove the state files, and empty the target collections: the backfill skips documents that already exist.
+**Start over.** Remove the state directory, and empty the target collections: the backfill skips documents that already exist. (Stop FireSync first.)
 
 ```bash
-rm -f resumeToken* initialMigrationState* backfillCheckpoint* dlq*
+rm -rf .firesync
 ```
 
 ## Documentation

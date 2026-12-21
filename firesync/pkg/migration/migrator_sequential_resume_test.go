@@ -344,18 +344,29 @@ func TestMigrator_SequentialResumption_DryRunSkipsCheckpoint(t *testing.T) {
 
 func TestMigrator_SequentialResumption_DefaultCheckpointDir(t *testing.T) {
 	migrator := NewMigrator(&config.Config{}, logger.New())
-	if migrator.getCheckpointDir() != "." {
-		t.Errorf("expected default checkpoint dir '.', got '%s'", migrator.getCheckpointDir())
+	if got := migrator.getCheckpointDir(); got != DefaultStateDir {
+		t.Errorf("expected default checkpoint dir %q, got %q", DefaultStateDir, got)
 	}
 
-	migrator.CheckpointDir = "/custom/path"
-	if migrator.getCheckpointDir() != "/custom/path" {
-		t.Errorf("expected custom checkpoint dir '/custom/path', got '%s'", migrator.getCheckpointDir())
+	custom := filepath.Join(string(filepath.Separator), "custom", "path")
+	migrator.CheckpointDir = custom + string(filepath.Separator)
+	if got := migrator.getCheckpointDir(); got != custom {
+		t.Errorf("expected custom checkpoint dir %q, got %q", custom, got)
+	}
+
+	migrator.CheckpointDir = " ./run1 "
+	if got, want := migrator.getCheckpointDir(), filepath.Join(" .", "run1 "); got != want {
+		t.Errorf("expected padded checkpoint dir %q, got %q", want, got)
 	}
 
 	migrator.CheckpointDir = ""
-	if migrator.getCheckpointDir() != "." {
-		t.Errorf("expected empty checkpoint dir to resolve to '.', got '%s'", migrator.getCheckpointDir())
+	if got := migrator.getCheckpointDir(); got != DefaultStateDir {
+		t.Errorf("expected empty checkpoint dir to resolve to %q, got %q", DefaultStateDir, got)
+	}
+
+	migrator.CheckpointDir = "   "
+	if got := migrator.getCheckpointDir(); got != DefaultStateDir {
+		t.Errorf("expected whitespace checkpoint dir to resolve to %q, got %q", DefaultStateDir, got)
 	}
 }
 

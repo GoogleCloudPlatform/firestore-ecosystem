@@ -21,9 +21,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
@@ -143,21 +145,25 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 		cfg.FullDocumentMode = opts.FullDocumentMode
 	}
 
-	cfg.Telemetry = mergeTelemetryConfig(cfg.Telemetry, opts)
+	cfg.Telemetry = mergeTelemetryConfig(cfg.Telemetry, opts, cfg.StateDir)
 	if err := cfg.Telemetry.Validate(); err != nil {
 		log.Errorf("Invalid telemetry configuration: %v", err)
 		return err
 	}
 
 	if !opts.DryRun {
-		dirLock, err := deps.acquireDirLock(".")
+		if err := state.CheckLegacyRootState(".", cfg.StateDir); err != nil {
+			log.Errorf("State directory check failed: %v", err)
+			return err
+		}
+		dirLock, err := deps.acquireDirLock(cfg.StateDir)
 		if err != nil {
-			log.Errorf("Failed to acquire working directory lock: %v", err)
+			log.Errorf("Failed to acquire state directory lock: %v", err)
 			return err
 		}
 		defer func() {
 			if releaseErr := dirLock.Release(); releaseErr != nil {
-				log.Warnf("Failed to release working directory lock: %v", releaseErr)
+				log.Warnf("Failed to release state directory lock: %v", releaseErr)
 			}
 		}()
 	}
@@ -256,6 +262,7 @@ func newMigrator(cfg *config.Config, opts cliOptions, log *logger.Logger) *migra
 	m := migration.NewMigrator(cfg, log)
 	m.LiveStartTime = opts.CDCStartTimestamp
 	m.DryRun = opts.DryRun
+	m.CheckpointDir = cfg.StateDir
 	return m
 }
 
@@ -263,7 +270,7 @@ func isBoundedMode(mode config.Mode) bool {
 	return mode == config.ModeBackfillOnly || mode == config.ModeRetryDLQ || mode == config.ModeCaptureResumeToken
 }
 
-func mergeTelemetryConfig(base config.TelemetryConfig, opts cliOptions) config.TelemetryConfig {
+func mergeTelemetryConfig(base config.TelemetryConfig, opts cliOptions, stateDir string) config.TelemetryConfig {
 	if opts.TelemetryAddr != "" {
 		base.HTTPAddr = opts.TelemetryAddr
 	}
@@ -272,6 +279,9 @@ func mergeTelemetryConfig(base config.TelemetryConfig, opts cliOptions) config.T
 	}
 	if opts.MetricsFile != "" {
 		base.MetricsFile = opts.MetricsFile
+	}
+	if base.MetricsFile == "" && !opts.DryRun {
+		base.MetricsFile = filepath.Join(state.ResolveDir(stateDir), state.DefaultMetricsFileName)
 	}
 	return base
 }

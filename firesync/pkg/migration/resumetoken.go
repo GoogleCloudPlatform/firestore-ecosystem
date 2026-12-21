@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
 const CurrentPartitioningHashVersion = "v2-flat-2char-fnv"
@@ -63,7 +65,8 @@ func GetPartitionResumeTokenPath(basePath string, index int, totalPartitions int
 
 // IsPartitionResumeTokenPath checks if a file path belongs to a partitioned change stream checkpoint.
 func IsPartitionResumeTokenPath(filePath string) bool {
-	return strings.Contains(filePath, "-partition-") || strings.Contains(filePath, "-partition")
+	base := filepath.Base(filePath)
+	return strings.Contains(base, "-partition-") || strings.Contains(base, "-partition")
 }
 
 // tryLoadToken attempts to load a resume token from a file
@@ -132,11 +135,6 @@ func loadResumeToken(filePath string, readOnly bool) (interface{}, error) {
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		if readOnly {
 			return nil, nil
-		}
-		// Create directory if it doesn't exist
-		dir := filepath.Dir(filePath)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 		}
 
 		// Create empty resume token file
@@ -226,6 +224,10 @@ func SaveResumeToken(filePath string, token interface{}, timestamp ...time.Time)
 // SaveResumeTokenWithSource saves a resume token with optional source provenance metadata
 // ("initial_capture", "cdc_checkpoint", or "") and maintains up to 10 backup versions.
 func SaveResumeTokenWithSource(filePath string, token interface{}, source string, timestamp ...time.Time) error {
+	if err := state.EnsureDir(filepath.Dir(filePath)); err != nil {
+		return err
+	}
+
 	// Create backup of existing token file if it exists
 	if _, err := os.Stat(filePath); err == nil {
 		// Rotate existing backups (10 -> delete, 9 -> 10, 8 -> 9, etc.)

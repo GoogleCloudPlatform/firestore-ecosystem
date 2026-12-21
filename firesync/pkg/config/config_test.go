@@ -15,9 +15,14 @@
 package config
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
 // TestGetMaxWorkersForLive verifies the calculation of maximum worker counts for different migration and live phases.
@@ -467,9 +472,126 @@ func TestLoadSampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig(sample_config.json) error = %v, want nil", err)
 	}
+	if cfg.StateDir != state.DefaultStateDir {
+		t.Errorf("sample_config.json StateDir = %q, want %q", cfg.StateDir, state.DefaultStateDir)
+	}
 	if cfg.Telemetry != (TelemetryConfig{}) {
 		t.Errorf("sample_config.json Telemetry = %+v, want zero-value %+v", cfg.Telemetry, TelemetryConfig{})
 	}
+}
+
+func TestLoadConfigStateDir(t *testing.T) {
+	const basePairs = `"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}]`
+
+	absStateDir := filepath.Join(t.TempDir(), "state")
+
+	tests := []struct {
+		name        string
+		stateDir    *string
+		want        string
+		wantErr     bool
+		wantErrIs   error
+		wantErrText string
+	}{
+		{
+			name:     "omitted_defaults_to_dot_firesync",
+			stateDir: nil,
+			want:     state.DefaultStateDir,
+		},
+		{
+			name:     "explicit_empty_defaults_to_dot_firesync",
+			stateDir: strPtr(""),
+			want:     state.DefaultStateDir,
+		},
+		{
+			name:     "dot_preserved",
+			stateDir: strPtr("."),
+			want:     ".",
+		},
+		{
+			name:     "dot_slash_cleaned_to_dot",
+			stateDir: strPtr("./"),
+			want:     ".",
+		},
+		{
+			name:     "relative_trailing_slash_cleaned",
+			stateDir: strPtr("./custom/state/"),
+			want:     filepath.Join("custom", "state"),
+		},
+		{
+			name:     "absolute_path_cleaned",
+			stateDir: strPtr(absStateDir + string(filepath.Separator)),
+			want:     absStateDir,
+		},
+		{
+			name:     "leading_whitespace_in_name_preserved",
+			stateDir: strPtr(" run1"),
+			want:     " run1",
+		},
+		{
+			name:     "significant_whitespace_around_path_preserved",
+			stateDir: strPtr(" ./run1 "),
+			want:     filepath.Join(" .", "run1 "),
+		},
+		{
+			name:        "spaces_only_rejected",
+			stateDir:    strPtr("   "),
+			wantErr:     true,
+			wantErrIs:   state.ErrEmptyDir,
+			wantErrText: "invalid stateDir",
+		},
+		{
+			name:        "tab_newline_only_rejected",
+			stateDir:    strPtr("\t\n"),
+			wantErr:     true,
+			wantErrIs:   state.ErrEmptyDir,
+			wantErrText: "invalid stateDir",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDirField := ""
+			if tc.stateDir != nil {
+				encoded, err := json.Marshal(*tc.stateDir)
+				if err != nil {
+					t.Fatalf("json.Marshal(%q) failed: %v", *tc.stateDir, err)
+				}
+				stateDirField = `,"stateDir":` + string(encoded)
+			}
+
+			cfgJSON := `{` + basePairs + stateDirField + `}`
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", cfgPath, err)
+			}
+
+			cfg, err := LoadConfig(cfgPath)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("LoadConfig(%s) error = nil, want error", tc.name)
+				}
+				if tc.wantErrText != "" && !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Errorf("LoadConfig(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErrText)
+				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Errorf("LoadConfig(%s) errors.Is(%v, %v) = false, want true", tc.name, err, tc.wantErrIs)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("LoadConfig(%s) error = %v, want nil", tc.name, err)
+			}
+			if cfg.StateDir != tc.want {
+				t.Errorf("LoadConfig(%s) StateDir = %q, want %q", tc.name, cfg.StateDir, tc.want)
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string {
+	return &s
 }
 
 func TestLoadConfigTelemetry(t *testing.T) {
