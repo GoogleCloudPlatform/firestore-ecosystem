@@ -37,6 +37,28 @@ updates:
         patterns:
           - "*"
 
+  # Target the firesync/v1.0 release branch for grouped weekly Go version updates.
+  # Note: GitHub Dependabot security updates only apply to the default branch (main).
+  - package-ecosystem: "gomod"
+    directories:
+      - "/firesync"
+      - "/test-infra"
+      - "/firesync/e2e"
+    target-branch: "firesync/v1.0"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      go-dependencies:
+        applies-to: version-updates
+        patterns:
+          - "*"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
