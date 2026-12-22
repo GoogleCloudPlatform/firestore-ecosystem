@@ -624,61 +624,50 @@ func TestReport_HeaderKVListAndLineEdgeCases(t *testing.T) {
 func TestKVList_RenderStandalone(t *testing.T) {
 	t.Parallel()
 
-	t.Run("short_labels_align_to_default_16_columns", func(t *testing.T) {
-		t.Parallel()
-		kv := tui.KVList{
-			tui.KV("Job", "sync-1"),
-			tui.KVInline("Status", tui.Badge{Text: "PASS", Tone: tui.ToneSuccess}),
-			tui.KV("Empty", ""),
-		}
-		plain := kv.Render(tui.Options{})
-		want := strings.Join([]string{
-			"  Job              : sync-1",
-			"  Status           : [PASS]",
-			"  Empty            :",
-			"",
-		}, "\n")
-		if diff := cmp.Diff(want, plain); diff != "" {
-			t.Errorf("KVList.Render() mismatch (-want +got):\n%s", diff)
-		}
-		assertNoTrailingSpaces(t, plain)
+	cases := []struct {
+		name string
+		kv   tui.KVList
+		want string
+	}{
+		{
+			name: "short_labels_align_to_default_16_columns",
+			kv: tui.KVList{
+				tui.KV("Job", "sync-1"),
+				tui.KVInline("Status", tui.Badge{Text: "PASS", Tone: tui.ToneSuccess}),
+				tui.KV("Empty", ""),
+			},
+			want: strings.Join([]string{
+				"  Job              : sync-1",
+				"  Status           : [PASS]",
+				"  Empty            :",
+				"",
+			}, "\n"),
+		},
+		{
+			name: "label_wider_than_16_columns_auto_expands",
+			kv: tui.KVList{
+				tui.KV("Mode", "streaming"),
+				tui.KVInline("Checkpoint Interval", tui.Styled("30s", tui.ToneInfo)),
+			},
+			want: strings.Join([]string{
+				"  Mode                : streaming",
+				"  Checkpoint Interval : 30s",
+				"",
+			}, "\n"),
+		},
+	}
 
-		color := kv.Render(tui.Options{Color: true})
-		if color == plain {
-			t.Fatal("expected colored KVList.Render() to contain ANSI escapes")
-		}
-		if stripped := tui.StripANSI(color); stripped != plain {
-			t.Errorf("StripANSI(color) = %q, want %q", stripped, plain)
-		}
-		assertNoTrailingSpaces(t, color)
-	})
-
-	t.Run("label_wider_than_16_columns_auto_expands", func(t *testing.T) {
-		t.Parallel()
-		kv := tui.KVList{
-			tui.KV("Mode", "streaming"),
-			tui.KVInline("Checkpoint Interval", tui.Styled("30s", tui.ToneInfo)),
-		}
-		plain := kv.Render(tui.Options{})
-		want := strings.Join([]string{
-			"  Mode                : streaming",
-			"  Checkpoint Interval : 30s",
-			"",
-		}, "\n")
-		if diff := cmp.Diff(want, plain); diff != "" {
-			t.Errorf("KVList.Render() mismatch (-want +got):\n%s", diff)
-		}
-		assertNoTrailingSpaces(t, plain)
-
-		color := kv.Render(tui.Options{Color: true})
-		if color == plain {
-			t.Fatal("expected colored KVList.Render() to contain ANSI escapes")
-		}
-		if stripped := tui.StripANSI(color); stripped != plain {
-			t.Errorf("StripANSI(color) = %q, want %q", stripped, plain)
-		}
-		assertNoTrailingSpaces(t, color)
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			plain := tc.kv.Render(tui.Options{})
+			if diff := cmp.Diff(tc.want, plain); diff != "" {
+				t.Errorf("KVList.Render() mismatch (-want +got):\n%s", diff)
+			}
+			assertNoTrailingSpaces(t, plain)
+			assertColorMatchesPlain(t, plain, tc.kv.Render(tui.Options{Color: true}))
+		})
+	}
 }
 
 func TestReport_HeaderDividerWidth(t *testing.T) {
@@ -766,10 +755,7 @@ func TestTable_EmptyRaggedAndStyledCells(t *testing.T) {
 		if want := "  No items.\n"; got != want {
 			t.Errorf("Render() = %q, want %q", got, want)
 		}
-		color := tbl.Render(tui.Options{Color: true})
-		if stripped := tui.StripANSI(color); stripped != got {
-			t.Errorf("StripANSI(color) = %q, want %q", stripped, got)
-		}
+		assertColorMatchesPlain(t, got, tbl.Render(tui.Options{Color: true}))
 	})
 
 	t.Run("headers_with_empty_rows_and_empty_text", func(t *testing.T) {
@@ -834,9 +820,6 @@ func TestTable_EmptyRaggedAndStyledCells(t *testing.T) {
 		}
 		assertNoTrailingSpaces(t, plain)
 
-		color := tbl.Render(tui.Options{Color: true})
-		if stripped := tui.StripANSI(color); stripped != plain {
-			t.Errorf("StripANSI(color) = %q, want %q", stripped, plain)
-		}
+		assertColorMatchesPlain(t, plain, tbl.Render(tui.Options{Color: true}))
 	})
 }
