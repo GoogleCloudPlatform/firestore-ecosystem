@@ -1,0 +1,214 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Periodically opens or updates a pull request to merge `main` into
+# `firesync/v1.0` whenever `main` has commits not yet in `firesync/v1.0`.
+#
+# Authentication uses keyless GitHub Actions OIDC Workload Federation with a
+# private, organization-owned GitHub App installed only on this repository:
+#   - Repository permissions: Contents (Read-only), Pull requests (Read & write),
+#     Metadata (Read-only). Do NOT grant Contents (write) or Workflows (write).
+#   - Workload Federation trust policy: restrict to this repository,
+#     `refs/heads/main`, and `.github/workflows/sync-main-to-firesync-v1.yml`.
+#   - Repository variable: set `FIRESYNC_SYNC_APP_CLIENT_ID` to the App Client ID.
+
+name: Sync main into firesync/v1.0
+
+on:
+  schedule:
+    # Run weekdays at 08:00 UTC to keep firesync/v1.0 up to date with main.
+    - cron: '0 8 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-main-to-firesync-v1
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  SOURCE_BRANCH: main
+  TARGET_BRANCH: firesync/v1.0
+  PR_TITLE: 'chore(firesync): merge main into firesync/v1.0'
+
+jobs:
+  check-sync-needed:
+    name: Check if sync is needed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ github.event.repository.default_branch == github.ref_name }}
+    permissions:
+      contents: read
+    outputs:
+      needed: ${{ steps.compare.outputs.needed }}
+
+    steps:
+      - name: Compare main against firesync/v1.0
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          branch_err="$(mktemp)"
+          trap 'rm -f "$branch_err"' EXIT
+
+          # Exit cleanly if the target branch has been retired/deleted.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/branches/${TARGET_BRANCH}" >/dev/null 2>"$branch_err"; then
+            if grep -q 'HTTP 404' "$branch_err"; then
+              echo "Target branch ${TARGET_BRANCH} does not exist; skipping sync."
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat "$branch_err" >&2
+            exit 1
+          fi
+
+          ahead_by="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${TARGET_BRANCH}...${SOURCE_BRANCH}" --jq '.ahead_by')"
+          if [ "$ahead_by" -eq 0 ]; then
+            echo "${TARGET_BRANCH} already contains all commits from ${SOURCE_BRANCH}."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "${SOURCE_BRANCH} is ${ahead_by} commit(s) ahead of ${TARGET_BRANCH}."
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+
+  sync-pr:
+    name: Create or update sync PR
+    needs: check-sync-needed
+    if: ${{ github.event.repository.default_branch == github.ref_name && needs.check-sync-needed.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Check GitHub App configuration
+        id: check-config
+        env:
+          APP_CLIENT_ID: ${{ vars.FIRESYNC_SYNC_APP_CLIENT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$APP_CLIENT_ID" ]; then
+            msg="Repository variable FIRESYNC_SYNC_APP_CLIENT_ID is not set. Configure a private org-owned GitHub App with OIDC Workload Federation (Contents: read, Pull requests: write, Metadata: read) and set FIRESYNC_SYNC_APP_CLIENT_ID."
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              echo "::warning::${msg} Skipping scheduled sync."
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::${msg}" >&2
+            exit 1
+          fi
+
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Mint GitHub App token via OIDC
+        id: app-token
+        if: ${{ steps.check-config.outputs.configured == 'true' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.FIRESYNC_SYNC_APP_CLIENT_ID }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Create or update sync pull request
+        if: ${{ steps.check-config.outputs.configured == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${SOURCE_BRANCH}" --jq '.object.sha')"
+          compare_json="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${TARGET_BRANCH}...${SOURCE_BRANCH}")"
+          ahead_by="$(jq -r '.ahead_by' <<< "$compare_json")"
+
+          if [ "$ahead_by" -eq 0 ]; then
+            echo "${TARGET_BRANCH} is already up to date with ${SOURCE_BRANCH}."
+            exit 0
+          fi
+
+          marker="<!-- sync-main-sha: ${main_sha} -->"
+          existing_pr="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open \
+            -f base="$TARGET_BRANCH" \
+            -f head="${GITHUB_REPOSITORY_OWNER}:${SOURCE_BRANCH}")"
+          pr_number="$(jq -r '.[0].number // empty' <<< "$existing_pr")"
+          pr_url="$(jq -r '.[0].html_url // empty' <<< "$existing_pr")"
+          pr_body="$(jq -r '.[0].body // ""' <<< "$existing_pr")"
+
+          if [ -n "$pr_number" ] && grep -Fq -- "$marker" <<< "$pr_body"; then
+            echo "Sync PR #${pr_number} (${pr_url}) is already up to date with ${SOURCE_BRANCH} (${main_sha})."
+            exit 0
+          fi
+
+          commit_list="$(jq -r '
+            .commits[:50][]
+            | "- `" + (.sha[0:7]) + "` " + (.commit.message | split("\n")[0])
+          ' <<< "$compare_json")"
+          if [ "$ahead_by" -gt 50 ]; then
+            remaining="$((ahead_by - 50))"
+            commit_list="${commit_list}"$'\n'"- ... and ${remaining} more commit(s)"
+          fi
+
+          body_file="$(mktemp)"
+          trap 'rm -f "$body_file"' EXIT
+
+          {
+            cat <<EOF
+          ## Summary
+
+          Periodic sync of \`${SOURCE_BRANCH}\` into \`${TARGET_BRANCH}\` (${ahead_by} commit(s) ahead, HEAD \`${main_sha:0:7}\`).
+
+          > [!IMPORTANT]
+          > Merge this pull request using **Create a merge commit** (not **Squash and merge**) so Git preserves ancestry between \`${SOURCE_BRANCH}\` and \`${TARGET_BRANCH}\`.
+
+          ## Changes
+
+          EOF
+            printf '%s\n' "$commit_list"
+            cat <<EOF
+
+          ## Verification
+
+          - Required CI checks (\`Build and Unit Tests\`, \`Conventional Commits PR Title\`, \`cla/google\`) must pass before merging.
+          - If merge conflicts or \`${TARGET_BRANCH}\` test failures occur, resolve them on a temporary branch instead of pushing to \`${SOURCE_BRANCH}\`:
+
+          \`\`\`bash
+          git fetch origin
+          git checkout -b sync/main-to-firesync-v1.0 origin/${TARGET_BRANCH}
+          git merge origin/${SOURCE_BRANCH}
+          # Resolve conflicts / fix tests, then push and open a PR into ${TARGET_BRANCH} (merge with a merge commit).
+          \`\`\`
+
+          ${marker}
+          EOF
+          } > "$body_file"
+
+          if [ -z "$pr_number" ]; then
+            created_url="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f title="$PR_TITLE" \
+              -f head="$SOURCE_BRANCH" \
+              -f base="$TARGET_BRANCH" \
+              -F body=@"$body_file" \
+              --jq '.html_url')"
+            echo "Opened sync PR: ${created_url}"
+          else
+            updated_url="$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" \
+              -F body=@"$body_file" \
+              --jq '.html_url')"
+            echo "Updated sync PR #${pr_number}: ${updated_url}"
+          fi
