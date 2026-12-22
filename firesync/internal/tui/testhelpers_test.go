@@ -15,7 +15,7 @@
 package tui_test
 
 import (
-	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -46,14 +46,13 @@ func (fi fakeFileInfo) IsDir() bool        { return false }
 func (fi fakeFileInfo) Sys() any           { return nil }
 
 type fakeTTYWriter struct {
-	buf     bytes.Buffer
 	mode    os.FileMode
 	statErr error
 	nilInfo bool
 }
 
 func (w *fakeTTYWriter) Write(p []byte) (int, error) {
-	return w.buf.Write(p)
+	return len(p), nil
 }
 
 func (w *fakeTTYWriter) Stat() (os.FileInfo, error) {
@@ -135,6 +134,58 @@ func assertNoTrailingSpaces(t *testing.T, rendered string) {
 			t.Errorf("line %d has trailing whitespace: %q", i+1, line)
 		}
 	}
+}
+
+func assertColorMatchesPlain(t *testing.T, plain, color string) {
+	t.Helper()
+	if color == plain {
+		t.Fatal("expected colored output to contain ANSI escapes")
+	}
+	if diff := cmp.Diff(plain, tui.StripANSI(color)); diff != "" {
+		t.Errorf("StripANSI(color) mismatch (-plain +stripped):\n%s", diff)
+	}
+	assertNoTrailingSpaces(t, color)
+}
+
+func runWatchFrames(t *testing.T, opts tui.Options, frames ...*tui.Report) *frameRecorder {
+	t.Helper()
+	if len(frames) == 0 {
+		t.Fatal("runWatchFrames requires at least one frame")
+	}
+
+	// Pre-fill len(frames) ticks (one more than the len(frames)-1 transitions) so:
+	//   - Watch runs synchronously with zero goroutine/channel-race plumbing,
+	//   - ignoring done=true triggers an extra poll error instead of deadlocking, and
+	//   - len(ticks) == 1 on exit proves poll 0 ran immediately without reading a tick.
+	ticks := make(chan time.Time, len(frames))
+	for range frames {
+		ticks <- time.Now()
+	}
+
+	rec := &frameRecorder{}
+	idx := 0
+	err := tui.Watch(context.Background(), rec, tui.WatchConfig{
+		Options: opts,
+		Ticks:   ticks,
+	}, func(context.Context) (*tui.Report, bool, error) {
+		if idx >= len(frames) {
+			return nil, false, fmt.Errorf("Watch polled %d times, want %d", idx+1, len(frames))
+		}
+		r := frames[idx]
+		done := idx == len(frames)-1
+		idx++
+		return r, done, nil
+	})
+	if err != nil {
+		t.Fatalf("Watch(%+v) unexpected error: %v", opts, err)
+	}
+	if idx != len(frames) {
+		t.Fatalf("Watch(%+v) polled %d frames, want %d", opts, idx, len(frames))
+	}
+	if got := len(ticks); got != 1 {
+		t.Fatalf("Watch(%+v) left %d ticks unread, want 1", opts, got)
+	}
+	return rec
 }
 
 func sampleProgressDashboard() *tui.Report {

@@ -15,11 +15,9 @@
 package tui_test
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tui"
 	"github.com/google/go-cmp/cmp"
@@ -34,13 +32,7 @@ func TestGoldenDashboardProgress(t *testing.T) {
 
 	assertNoTrailingSpaces(t, plain)
 	assertGolden(t, "dashboard_progress.golden.txt", plain)
-
-	if color == plain {
-		t.Fatal("expected color output to contain ANSI escapes")
-	}
-	if diff := cmp.Diff(plain, tui.StripANSI(color)); diff != "" {
-		t.Errorf("StripANSI(color) mismatch (-plain +stripped):\n%s", diff)
-	}
+	assertColorMatchesPlain(t, plain, color)
 }
 
 func TestGoldenDashboardProgressASCII(t *testing.T) {
@@ -60,13 +52,7 @@ func TestGoldenReportTableBadges(t *testing.T) {
 
 	assertNoTrailingSpaces(t, plain)
 	assertGolden(t, "report_table_badges.golden.txt", plain)
-
-	if color == plain {
-		t.Fatal("expected color output to contain ANSI escapes")
-	}
-	if diff := cmp.Diff(plain, tui.StripANSI(color)); diff != "" {
-		t.Errorf("StripANSI(color) mismatch (-plain +stripped):\n%s", diff)
-	}
+	assertColorMatchesPlain(t, plain, color)
 }
 
 func TestGoldenHeaderlessAlignedKV(t *testing.T) {
@@ -86,44 +72,7 @@ func TestGoldenWatchMultiFrame(t *testing.T) {
 		expectedPlain[i] = f.String(tui.Options{})
 	}
 
-	runWatch := func(opts tui.Options) *frameRecorder {
-		rec := &frameRecorder{}
-		ticks := make(chan time.Time)
-		polled := make(chan struct{}, len(frames))
-		idx := 0
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- tui.Watch(context.Background(), rec, tui.WatchConfig{
-				Options: opts,
-				Ticks:   ticks,
-			}, func(context.Context) (*tui.Report, bool, error) {
-				r := frames[idx]
-				done := idx == len(frames)-1
-				idx++
-				polled <- struct{}{}
-				return r, done, nil
-			})
-		}()
-
-		for i := 0; i < len(frames); i++ {
-			<-polled
-			if i < len(frames)-1 {
-				select {
-				case ticks <- time.Now():
-				case err := <-errCh:
-					t.Fatalf("Watch(%+v) exited early: %v", opts, err)
-				}
-			}
-		}
-
-		if err := <-errCh; err != nil {
-			t.Fatalf("Watch(%+v) unexpected error: %v", opts, err)
-		}
-		return rec
-	}
-
-	nonTTYRec := runWatch(tui.Options{Interactive: false})
+	nonTTYRec := runWatchFrames(t, tui.Options{Interactive: false}, frames...)
 	nonTTYOut := nonTTYRec.String()
 	assertNoTrailingSpaces(t, nonTTYOut)
 	if strings.Contains(nonTTYOut, "\x1b[") {
@@ -131,7 +80,7 @@ func TestGoldenWatchMultiFrame(t *testing.T) {
 	}
 	assertGolden(t, "watch_multi_frame.golden.txt", nonTTYOut)
 
-	ttyRec := runWatch(tui.Options{Interactive: true})
+	ttyRec := runWatchFrames(t, tui.Options{Interactive: true}, frames...)
 	ttyWrites := ttyRec.Frames()
 	if len(ttyWrites) != len(frames) {
 		t.Fatalf("interactive Watch write count = %d, want %d", len(ttyWrites), len(frames))

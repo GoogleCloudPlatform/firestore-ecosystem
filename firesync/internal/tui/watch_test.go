@@ -48,47 +48,7 @@ func TestWatch_InteractiveNilEmptyFirstFrameAndShrinking(t *testing.T) {
 	tallStr := tall.String(tui.Options{Interactive: true})
 	shortStr := short.String(tui.Options{Interactive: true})
 
-	rec := &frameRecorder{}
-	ticks := make(chan time.Time)
-	polled := make(chan int, 4)
-	step := 0
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- tui.Watch(context.Background(), rec, tui.WatchConfig{
-			Options: tui.Options{Interactive: true},
-			Ticks:   ticks,
-		}, func(context.Context) (*tui.Report, bool, error) {
-			cur := step
-			step++
-			polled <- cur
-			switch cur {
-			case 0:
-				return nil, false, nil
-			case 1:
-				return &tui.Report{}, false, nil
-			case 2:
-				return tall, false, nil
-			default:
-				return short, true, nil
-			}
-		})
-	}()
-
-	for i := 0; i < 4; i++ {
-		<-polled
-		if i < 3 {
-			select {
-			case ticks <- time.Now():
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
-			}
-		}
-	}
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("Watch() unexpected error: %v", err)
-	}
+	rec := runWatchFrames(t, tui.Options{Interactive: true}, nil, &tui.Report{}, tall, short)
 
 	writes := rec.Frames()
 	if len(writes) != 2 {
@@ -130,47 +90,7 @@ func TestWatch_MidStreamNilAndEmptyFramesPreservePrevLines(t *testing.T) {
 	firstStr := first.String(tui.Options{Interactive: true})
 	secondStr := second.String(tui.Options{Interactive: true})
 
-	rec := &frameRecorder{}
-	ticks := make(chan time.Time)
-	polled := make(chan int, 4)
-	step := 0
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- tui.Watch(context.Background(), rec, tui.WatchConfig{
-			Options: tui.Options{Interactive: true},
-			Ticks:   ticks,
-		}, func(context.Context) (*tui.Report, bool, error) {
-			cur := step
-			step++
-			polled <- cur
-			switch cur {
-			case 0:
-				return first, false, nil
-			case 1:
-				return nil, false, nil
-			case 2:
-				return &tui.Report{}, false, nil
-			default:
-				return second, true, nil
-			}
-		})
-	}()
-
-	for i := 0; i < 4; i++ {
-		<-polled
-		if i < 3 {
-			select {
-			case ticks <- time.Now():
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
-			}
-		}
-	}
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("Watch() unexpected error: %v", err)
-	}
+	rec := runWatchFrames(t, tui.Options{Interactive: true}, first, nil, &tui.Report{}, second)
 
 	writes := rec.Frames()
 	if len(writes) != 2 {
@@ -192,47 +112,7 @@ func TestWatch_NonTTYEmptyFirstFrameAndSeparation(t *testing.T) {
 	frame1 := &tui.Report{Header: tui.Header{Title: "Frame 1", Width: 10}}
 	frame2 := &tui.Report{Header: tui.Header{Title: "Frame 2", Width: 10}}
 
-	rec := &frameRecorder{}
-	ticks := make(chan time.Time)
-	polled := make(chan int, 4)
-	step := 0
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- tui.Watch(context.Background(), rec, tui.WatchConfig{
-			Options: tui.Options{Interactive: false},
-			Ticks:   ticks,
-		}, func(context.Context) (*tui.Report, bool, error) {
-			cur := step
-			step++
-			polled <- cur
-			switch cur {
-			case 0:
-				return nil, false, nil
-			case 1:
-				return &tui.Report{}, false, nil
-			case 2:
-				return frame1, false, nil
-			default:
-				return frame2, true, nil
-			}
-		})
-	}()
-
-	for i := 0; i < 4; i++ {
-		<-polled
-		if i < 3 {
-			select {
-			case ticks <- time.Now():
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
-			}
-		}
-	}
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("Watch() unexpected error: %v", err)
-	}
+	rec := runWatchFrames(t, tui.Options{Interactive: false}, nil, &tui.Report{}, frame1, frame2)
 
 	writes := rec.Frames()
 	if len(writes) != 2 {
