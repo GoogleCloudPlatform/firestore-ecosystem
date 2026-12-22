@@ -82,60 +82,30 @@ func TestWatch_JSON(t *testing.T) {
 		t.Parallel()
 		rec := &frameRecorder{}
 		w := output.NewWriter(output.Config{JSON: true, Out: rec})
-
-		ticks := make(chan time.Time)
-		polled := make(chan int)
-		step := 0
-
-		ctx := t.Context()
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
-				cur := step
-				step++
-				select {
-				case polled <- cur:
-				case <-cbCtx.Done():
-					return output.WatchFrame{}, false, cbCtx.Err()
-				}
-				neverHuman := func() *tui.Report {
-					t.Error("RenderHuman must not be invoked in JSON mode")
-					return nil
-				}
-				switch cur {
-				case 0:
-					return output.WatchFrame{Data: nil, RenderHuman: neverHuman}, false, nil
-				case 1:
-					return output.WatchFrame{
-						Data:        map[string]string{"state": "a < b & c > d"},
-						RenderHuman: neverHuman,
-					}, false, nil
-				case 2:
-					return output.WatchFrame{Data: nil, RenderHuman: neverHuman}, false, nil
-				default:
-					return output.WatchFrame{
-						Data:        map[string]string{"state": "done"},
-						RenderHuman: neverHuman,
-					}, true, nil
-				}
-			})
-		}()
-
-		for i := 0; i < 4; i++ {
-			select {
-			case <-polled:
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
-			}
-			if i < 3 {
-				select {
-				case ticks <- time.Now():
-				case err := <-errCh:
-					t.Fatalf("Watch exited early: %v", err)
-				}
-			}
+		neverHuman := func() *tui.Report {
+			t.Error("RenderHuman must not be invoked in JSON mode")
+			return nil
 		}
-		if err := <-errCh; err != nil {
+
+		err := runWatchSteps(t, w, 4, func(step int) (output.WatchFrame, bool, error) {
+			switch step {
+			case 0:
+				return output.WatchFrame{Data: nil, RenderHuman: neverHuman}, false, nil
+			case 1:
+				return output.WatchFrame{
+					Data:        map[string]string{"state": "a < b & c > d"},
+					RenderHuman: neverHuman,
+				}, false, nil
+			case 2:
+				return output.WatchFrame{Data: nil, RenderHuman: neverHuman}, false, nil
+			default:
+				return output.WatchFrame{
+					Data:        map[string]string{"state": "done"},
+					RenderHuman: neverHuman,
+				}, true, nil
+			}
+		})
+		if err != nil {
 			t.Fatalf("Watch() unexpected error: %v", err)
 		}
 
@@ -210,35 +180,13 @@ func TestWatch_JSON(t *testing.T) {
 
 	t.Run("mid_wait_cancel_preserves_written_frames", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		written := make(chan struct{}, 1)
-		rec := &frameRecorder{
-			onWrite: func(int) {
-				select {
-				case written <- struct{}{}:
-				default:
-				}
-			},
-		}
+		rec := &frameRecorder{}
 		w := output.NewWriter(output.Config{JSON: true, Out: rec})
 
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.Watch(ctx, output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
-				return output.WatchFrame{Data: map[string]string{"step": "first"}}, false, nil
-			})
-		}()
-
-		select {
-		case <-written:
-		case err := <-errCh:
-			t.Fatalf("Watch exited early before writing frame: %v", err)
-		}
-		cancel()
-
-		if err := <-errCh; err != nil {
+		err := watchUntilFirstWriteThenCancel(t, w, rec, func(context.Context) (output.WatchFrame, bool, error) {
+			return output.WatchFrame{Data: map[string]string{"step": "first"}}, false, nil
+		})
+		if err != nil {
 			t.Fatalf("Watch() err = %v, want nil", err)
 		}
 		frames := rec.Frames()
@@ -302,45 +250,12 @@ func TestWatch_JSON(t *testing.T) {
 				rec := &frameRecorder{}
 				w := output.NewWriter(output.Config{JSON: true, Out: rec})
 
-				ticks := make(chan time.Time)
-				polled := make(chan int)
-				step := 0
-				ctx := t.Context()
-				errCh := make(chan error, 1)
-
-				go func() {
-					errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
-						cur := step
-						step++
-						select {
-						case polled <- cur:
-						case <-cbCtx.Done():
-							return output.WatchFrame{}, false, cbCtx.Err()
-						}
-						if cur == 0 {
-							return output.WatchFrame{Data: map[string]int{"ok": 1}}, false, nil
-						}
-						return output.WatchFrame{Data: tc.val}, false, nil
-					})
-				}()
-
-				select {
-				case <-polled:
-				case err := <-errCh:
-					t.Fatalf("Watch exited early: %v", err)
-				}
-				select {
-				case ticks <- time.Now():
-				case err := <-errCh:
-					t.Fatalf("Watch exited early before second poll: %v", err)
-				}
-				select {
-				case <-polled:
-				case err := <-errCh:
-					t.Fatalf("Watch exited early: %v", err)
-				}
-
-				err := <-errCh
+				err := runWatchSteps(t, w, 2, func(step int) (output.WatchFrame, bool, error) {
+					if step == 0 {
+						return output.WatchFrame{Data: map[string]int{"ok": 1}}, false, nil
+					}
+					return output.WatchFrame{Data: tc.val}, false, nil
+				})
 				if err == nil {
 					t.Fatal("Watch() = nil, want marshal error")
 				}
@@ -431,49 +346,19 @@ func TestWatch_Human(t *testing.T) {
 			TUI:  &tui.Options{Interactive: false},
 		})
 
-		ticks := make(chan time.Time)
-		polled := make(chan int)
-		step := 0
-
-		ctx := t.Context()
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
-				cur := step
-				step++
-				select {
-				case polled <- cur:
-				case <-cbCtx.Done():
-					return output.WatchFrame{}, false, cbCtx.Err()
-				}
-				switch cur {
-				case 0:
-					return output.WatchFrame{RenderHuman: nil}, false, nil
-				case 1:
-					return output.WatchFrame{RenderHuman: func() *tui.Report { return &tui.Report{} }}, false, nil
-				case 2:
-					return output.WatchFrame{RenderHuman: func() *tui.Report { return f1 }}, false, nil
-				default:
-					return output.WatchFrame{RenderHuman: func() *tui.Report { return f2 }}, true, nil
-				}
-			})
-		}()
-
-		for i := 0; i < 4; i++ {
-			select {
-			case <-polled:
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
+		err := runWatchSteps(t, w, 4, func(step int) (output.WatchFrame, bool, error) {
+			switch step {
+			case 0:
+				return output.WatchFrame{RenderHuman: nil}, false, nil
+			case 1:
+				return output.WatchFrame{RenderHuman: func() *tui.Report { return &tui.Report{} }}, false, nil
+			case 2:
+				return output.WatchFrame{RenderHuman: func() *tui.Report { return f1 }}, false, nil
+			default:
+				return output.WatchFrame{RenderHuman: func() *tui.Report { return f2 }}, true, nil
 			}
-			if i < 3 {
-				select {
-				case ticks <- time.Now():
-				case err := <-errCh:
-					t.Fatalf("Watch exited early: %v", err)
-				}
-			}
-		}
-		if err := <-errCh; err != nil {
+		})
+		if err != nil {
 			t.Fatalf("Watch() err = %v, want nil", err)
 		}
 
@@ -502,44 +387,13 @@ func TestWatch_Human(t *testing.T) {
 			TUI:  &tui.Options{Interactive: true},
 		})
 
-		ticks := make(chan time.Time)
-		polled := make(chan int)
-		step := 0
-
-		ctx := t.Context()
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
-				cur := step
-				step++
-				select {
-				case polled <- cur:
-				case <-cbCtx.Done():
-					return output.WatchFrame{}, false, cbCtx.Err()
-				}
-				if cur == 0 {
-					return output.WatchFrame{RenderHuman: func() *tui.Report { return f1 }}, false, nil
-				}
-				return output.WatchFrame{RenderHuman: func() *tui.Report { return f2 }}, true, nil
-			})
-		}()
-
-		select {
-		case <-polled:
-		case err := <-errCh:
-			t.Fatalf("Watch exited early: %v", err)
-		}
-		select {
-		case ticks <- time.Now():
-		case err := <-errCh:
-			t.Fatalf("Watch exited early: %v", err)
-		}
-		select {
-		case <-polled:
-		case err := <-errCh:
-			t.Fatalf("Watch exited early: %v", err)
-		}
-		if err := <-errCh; err != nil {
+		err := runWatchSteps(t, w, 2, func(step int) (output.WatchFrame, bool, error) {
+			if step == 0 {
+				return output.WatchFrame{RenderHuman: func() *tui.Report { return f1 }}, false, nil
+			}
+			return output.WatchFrame{RenderHuman: func() *tui.Report { return f2 }}, true, nil
+		})
+		if err != nil {
 			t.Fatalf("Watch() err = %v, want nil", err)
 		}
 
@@ -582,36 +436,14 @@ func TestWatch_Human(t *testing.T) {
 
 	t.Run("mid_wait_cancel_exits_nil_and_preserves_frame", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		written := make(chan struct{}, 1)
-		rec := &frameRecorder{
-			onWrite: func(int) {
-				select {
-				case written <- struct{}{}:
-				default:
-				}
-			},
-		}
+		rec := &frameRecorder{}
 		w := output.NewWriter(output.Config{JSON: false, Out: rec, TUI: &tui.Options{}})
 		frame0 := &tui.Report{Header: tui.Header{Title: "Visible", Width: 10}}
 
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- w.Watch(ctx, output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
-				return output.WatchFrame{RenderHuman: func() *tui.Report { return frame0 }}, false, nil
-			})
-		}()
-
-		select {
-		case <-written:
-		case err := <-errCh:
-			t.Fatalf("Watch exited early before writing frame: %v", err)
-		}
-		cancel()
-
-		if err := <-errCh; err != nil {
+		err := watchUntilFirstWriteThenCancel(t, w, rec, func(context.Context) (output.WatchFrame, bool, error) {
+			return output.WatchFrame{RenderHuman: func() *tui.Report { return frame0 }}, false, nil
+		})
+		if err != nil {
 			t.Fatalf("Watch() err = %v, want nil", err)
 		}
 		if len(rec.Frames()) != 1 {

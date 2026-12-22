@@ -15,13 +15,10 @@
 package output_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/output"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tui"
@@ -30,12 +27,7 @@ import (
 func TestGoldenEnvelopeOK(t *testing.T) {
 	t.Parallel()
 
-	var out, errOut bytes.Buffer
-	w := output.NewWriter(output.Config{
-		JSON: true,
-		Out:  &out,
-		Err:  &errOut,
-	})
+	w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 	res := sampleOKResult()
 	res.RenderHuman = func() *tui.Report {
@@ -58,18 +50,7 @@ func TestGoldenEnvelopeOK(t *testing.T) {
 		}
 	}
 
-	var raw map[string]any
-	if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
-		t.Fatalf("json.Unmarshal error: %v", err)
-	}
-	for _, key := range []string{"output_version", "command", "status", "data", "error", "next_actions"} {
-		if _, ok := raw[key]; !ok {
-			t.Errorf("missing required top-level key %q", key)
-		}
-	}
-	if raw["output_version"] != float64(output.OutputVersion) {
-		t.Errorf("output_version = %v, want %d", raw["output_version"], output.OutputVersion)
-	}
+	raw := decodeRawEnvelope(t, out.Bytes())
 	if raw["error"] != nil {
 		t.Errorf("error = %v, want null", raw["error"])
 	}
@@ -83,12 +64,7 @@ func TestGoldenEnvelopeOK(t *testing.T) {
 func TestGoldenEnvelopeError(t *testing.T) {
 	t.Parallel()
 
-	var out, errOut bytes.Buffer
-	w := output.NewWriter(output.Config{
-		JSON: true,
-		Out:  &out,
-		Err:  &errOut,
-	})
+	w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 	emitted := w.EmitError("job lock", sampleCommandError())
 	if !output.IsEmitted(emitted) {
@@ -121,12 +97,7 @@ func TestGoldenEnvelopeError(t *testing.T) {
 func TestGoldenEnvelopeErrorMinimal(t *testing.T) {
 	t.Parallel()
 
-	var out, errOut bytes.Buffer
-	w := output.NewWriter(output.Config{
-		JSON: true,
-		Out:  &out,
-		Err:  &errOut,
-	})
+	w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 	emitted := w.EmitError("job connect", errors.New("connection refused"))
 	if !output.IsEmitted(emitted) {
@@ -139,13 +110,7 @@ func TestGoldenEnvelopeErrorMinimal(t *testing.T) {
 	got := out.String()
 	assertNoANSI(t, got)
 
-	var raw map[string]any
-	if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
-		t.Fatalf("json.Unmarshal error: %v", err)
-	}
-	if raw["output_version"] != float64(output.OutputVersion) {
-		t.Errorf("output_version = %v, want %d", raw["output_version"], output.OutputVersion)
-	}
+	raw := decodeRawEnvelope(t, out.Bytes())
 	if raw["data"] != nil {
 		t.Errorf("data = %v, want null", raw["data"])
 	}
@@ -170,54 +135,21 @@ func TestGoldenWatchNDJSON(t *testing.T) {
 	t.Parallel()
 
 	frames := sampleWatchFrames()
-	var errOut bytes.Buffer
 	rec := &frameRecorder{}
-	w := output.NewWriter(output.Config{
+	w, _, errOut := newBufWriter(output.Config{
 		JSON: true,
 		Out:  rec,
-		Err:  &errOut,
 	})
 
-	ticks := make(chan time.Time)
-	polled := make(chan int)
-	idx := 0
-
-	ctx := t.Context()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
-			cur := idx
-			idx++
-			f := frames[cur]
-			f.RenderHuman = func() *tui.Report {
-				t.Error("RenderHuman must not be invoked in JSON Watch mode")
-				return nil
-			}
-			done := cur == len(frames)-1
-			select {
-			case polled <- cur:
-			case <-cbCtx.Done():
-				return output.WatchFrame{}, false, cbCtx.Err()
-			}
-			return f, done, nil
-		})
-	}()
-
-	for i := 0; i < len(frames); i++ {
-		select {
-		case <-polled:
-		case err := <-errCh:
-			t.Fatalf("Watch exited early: %v", err)
+	err := runWatchSteps(t, w, len(frames), func(step int) (output.WatchFrame, bool, error) {
+		f := frames[step]
+		f.RenderHuman = func() *tui.Report {
+			t.Error("RenderHuman must not be invoked in JSON Watch mode")
+			return nil
 		}
-		if i < len(frames)-1 {
-			select {
-			case ticks <- time.Now():
-			case err := <-errCh:
-				t.Fatalf("Watch exited early: %v", err)
-			}
-		}
-	}
-	if err := <-errCh; err != nil {
+		return f, step == len(frames)-1, nil
+	})
+	if err != nil {
 		t.Fatalf("Watch() unexpected error: %v", err)
 	}
 	if errOut.Len() != 0 {
@@ -249,11 +181,8 @@ func TestGoldenWatchNDJSON(t *testing.T) {
 func TestGoldenReportHuman(t *testing.T) {
 	t.Parallel()
 
-	var out, errOut bytes.Buffer
-	w := output.NewWriter(output.Config{
+	w, out, errOut := newBufWriter(output.Config{
 		JSON: false,
-		Out:  &out,
-		Err:  &errOut,
 		TUI:  &tui.Options{},
 	})
 

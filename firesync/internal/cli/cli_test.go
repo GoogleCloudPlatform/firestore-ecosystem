@@ -82,6 +82,52 @@ func decodeEnvelope(t *testing.T, stdout string) output.Envelope {
 	return env
 }
 
+func assertJSONErrorEnvelope(t *testing.T, stdout, stderr, wantCmd, wantCode string) *output.ErrorDetail {
+	t.Helper()
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty", stderr)
+	}
+	env := decodeEnvelope(t, stdout)
+	if env.OutputVersion != output.OutputVersion {
+		t.Errorf("OutputVersion = %d, want %d", env.OutputVersion, output.OutputVersion)
+	}
+	if env.Command != wantCmd {
+		t.Errorf("Command = %q, want %q", env.Command, wantCmd)
+	}
+	if env.Status != output.StatusError {
+		t.Errorf("Status = %q, want %q", env.Status, output.StatusError)
+	}
+	if env.Data != nil {
+		t.Errorf("Data = %#v, want nil", env.Data)
+	}
+	if env.Error == nil {
+		t.Fatalf("Error = nil, want non-nil")
+	}
+	if env.Error.Code != wantCode {
+		t.Errorf("Error.Code = %q, want %q", env.Error.Code, wantCode)
+	}
+	if len(env.NextActions) != 0 {
+		t.Errorf("NextActions = %#v, want empty", env.NextActions)
+	}
+	return env.Error
+}
+
+var leafCommands = []struct {
+	group string
+	leaf  string
+}{
+	{group: "sync", leaf: "start"},
+	{group: "sync", leaf: "stop"},
+	{group: "sync", leaf: "status"},
+	{group: "sync", leaf: "reset"},
+	{group: "verify", leaf: "start"},
+	{group: "verify", leaf: "stop"},
+	{group: "verify", leaf: "status"},
+	{group: "dlq", leaf: "status"},
+	{group: "dlq", leaf: "inspect"},
+	{group: "dlq", leaf: "retry"},
+}
+
 func extractHelpCommands(t *testing.T, helpOut string) []string {
 	t.Helper()
 	const header = "COMMANDS:\n"
@@ -198,23 +244,7 @@ func TestParentCommands_HelpAndBareInvocation_ExitZeroAndMatchHelpFlag(t *testin
 func TestLeafCommands_HelpVariants_ExitZeroAndMatchHelpFlag(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		group string
-		leaf  string
-	}{
-		{group: "sync", leaf: "start"},
-		{group: "sync", leaf: "stop"},
-		{group: "sync", leaf: "status"},
-		{group: "sync", leaf: "reset"},
-		{group: "verify", leaf: "start"},
-		{group: "verify", leaf: "stop"},
-		{group: "verify", leaf: "status"},
-		{group: "dlq", leaf: "status"},
-		{group: "dlq", leaf: "inspect"},
-		{group: "dlq", leaf: "retry"},
-	}
-
-	for _, tc := range cases {
+	for _, tc := range leafCommands {
 		t.Run(tc.group+"_"+tc.leaf, func(t *testing.T) {
 			t.Parallel()
 
@@ -716,23 +746,7 @@ func TestExitCode_Contract(t *testing.T) {
 func TestLeafCommands_JSONMode_EmitNotImplementedEnvelope(t *testing.T) {
 	t.Parallel()
 
-	leaves := []struct {
-		group string
-		leaf  string
-	}{
-		{group: "sync", leaf: "start"},
-		{group: "sync", leaf: "stop"},
-		{group: "sync", leaf: "status"},
-		{group: "sync", leaf: "reset"},
-		{group: "verify", leaf: "start"},
-		{group: "verify", leaf: "stop"},
-		{group: "verify", leaf: "status"},
-		{group: "dlq", leaf: "status"},
-		{group: "dlq", leaf: "inspect"},
-		{group: "dlq", leaf: "retry"},
-	}
-
-	for _, cmd := range leaves {
+	for _, cmd := range leafCommands {
 		wantCmd := cmd.group + " " + cmd.leaf
 		wantFullName := "firesync " + wantCmd
 
@@ -767,34 +781,9 @@ func TestLeafCommands_JSONMode_EmitNotImplementedEnvelope(t *testing.T) {
 					if code != cli.ExitCodeRuntime {
 						t.Errorf("Execute(%q) exit code = %d, want %d", v.args, code, cli.ExitCodeRuntime)
 					}
-					if stderr != "" {
-						t.Errorf("Execute(%q) stderr = %q, want empty", v.args, stderr)
-					}
-
-					env := decodeEnvelope(t, stdout)
-					if env.OutputVersion != output.OutputVersion {
-						t.Errorf("OutputVersion = %d, want %d", env.OutputVersion, output.OutputVersion)
-					}
-					if env.Command != wantCmd {
-						t.Errorf("Command = %q, want %q", env.Command, wantCmd)
-					}
-					if env.Status != output.StatusError {
-						t.Errorf("Status = %q, want %q", env.Status, output.StatusError)
-					}
-					if env.Data != nil {
-						t.Errorf("Data = %#v, want nil", env.Data)
-					}
-					if env.Error == nil {
-						t.Fatalf("Error = nil, want non-nil")
-					}
-					if env.Error.Code != output.CodeNotImplemented {
-						t.Errorf("Error.Code = %q, want %q", env.Error.Code, output.CodeNotImplemented)
-					}
-					if !strings.Contains(env.Error.Message, wantFullName) || !strings.Contains(env.Error.Message, cli.ErrNotImplemented.Error()) {
-						t.Errorf("Error.Message = %q, want substrings %q and %q", env.Error.Message, wantFullName, cli.ErrNotImplemented.Error())
-					}
-					if len(env.NextActions) != 0 {
-						t.Errorf("NextActions = %#v, want empty", env.NextActions)
+					errDetail := assertJSONErrorEnvelope(t, stdout, stderr, wantCmd, output.CodeNotImplemented)
+					if !strings.Contains(errDetail.Message, wantFullName) || !strings.Contains(errDetail.Message, cli.ErrNotImplemented.Error()) {
+						t.Errorf("Error.Message = %q, want substrings %q and %q", errDetail.Message, wantFullName, cli.ErrNotImplemented.Error())
 					}
 				})
 			}
@@ -857,34 +846,9 @@ func TestUsageErrors_JSONMode_EmitInvalidUsageEnvelope(t *testing.T) {
 			if code != cli.ExitCodeUsage {
 				t.Errorf("Execute(%q) exit code = %d, want %d", tc.args, code, cli.ExitCodeUsage)
 			}
-			if stderr != "" {
-				t.Errorf("Execute(%q) stderr = %q, want empty", tc.args, stderr)
-			}
-
-			env := decodeEnvelope(t, stdout)
-			if env.OutputVersion != output.OutputVersion {
-				t.Errorf("OutputVersion = %d, want %d", env.OutputVersion, output.OutputVersion)
-			}
-			if env.Command != tc.wantCmd {
-				t.Errorf("Command = %q, want %q", env.Command, tc.wantCmd)
-			}
-			if env.Status != output.StatusError {
-				t.Errorf("Status = %q, want %q", env.Status, output.StatusError)
-			}
-			if env.Data != nil {
-				t.Errorf("Data = %#v, want nil", env.Data)
-			}
-			if env.Error == nil {
-				t.Fatalf("Error = nil, want non-nil")
-			}
-			if env.Error.Code != output.CodeInvalidUsage {
-				t.Errorf("Error.Code = %q, want %q", env.Error.Code, output.CodeInvalidUsage)
-			}
-			if strings.TrimSpace(env.Error.Message) == "" {
-				t.Errorf("Error.Message = %q, want non-empty", env.Error.Message)
-			}
-			if len(env.NextActions) != 0 {
-				t.Errorf("NextActions = %#v, want empty", env.NextActions)
+			errDetail := assertJSONErrorEnvelope(t, stdout, stderr, tc.wantCmd, output.CodeInvalidUsage)
+			if strings.TrimSpace(errDetail.Message) == "" {
+				t.Errorf("Error.Message = %q, want non-empty", errDetail.Message)
 			}
 		})
 	}

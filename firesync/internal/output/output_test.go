@@ -15,7 +15,6 @@
 package output_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -204,8 +203,7 @@ func TestWriter_Render(t *testing.T) {
 
 	t.Run("json_mode_normalizes_nil_fields_and_skips_render_human", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: true, Out: &out, Err: &errOut})
+		w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 		err := w.Render(output.Result{
 			Command: "task check",
@@ -222,18 +220,7 @@ func TestWriter_Render(t *testing.T) {
 			t.Errorf("stderr = %q, want empty", errOut.String())
 		}
 
-		var raw map[string]any
-		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
-			t.Fatalf("json.Unmarshal() error: %v\npayload:\n%s", err, out.String())
-		}
-		for _, key := range []string{"output_version", "command", "status", "data", "error", "next_actions"} {
-			if _, ok := raw[key]; !ok {
-				t.Errorf("missing required top-level key %q in:\n%s", key, out.String())
-			}
-		}
-		if raw["output_version"] != float64(output.OutputVersion) {
-			t.Errorf("output_version = %v, want %d", raw["output_version"], output.OutputVersion)
-		}
+		raw := decodeRawEnvelope(t, out.Bytes())
 		if raw["data"] != nil {
 			t.Errorf("data = %v, want null", raw["data"])
 		}
@@ -248,8 +235,7 @@ func TestWriter_Render(t *testing.T) {
 
 	t.Run("json_mode_disables_html_escaping", func(t *testing.T) {
 		t.Parallel()
-		var out bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: true, Out: &out})
+		w, out, _ := newBufWriter(output.Config{JSON: true})
 
 		err := w.Render(output.Result{
 			Command: "filter test",
@@ -276,8 +262,7 @@ func TestWriter_Render(t *testing.T) {
 		for _, tc := range badPayloads {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				var out bytes.Buffer
-				w := output.NewWriter(output.Config{JSON: true, Out: &out})
+				w, out, _ := newBufWriter(output.Config{JSON: true})
 				err := w.Render(output.Result{Command: "bad", Data: tc.data})
 				if err == nil {
 					t.Fatal("Render() = nil, want marshal error")
@@ -312,8 +297,7 @@ func TestWriter_Render(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				var out, errOut bytes.Buffer
-				w := output.NewWriter(output.Config{JSON: false, Out: &out, Err: &errOut, TUI: &tui.Options{}})
+				w, out, errOut := newBufWriter(output.Config{JSON: false, TUI: &tui.Options{}})
 				if err := w.Render(output.Result{Command: "noop", RenderHuman: tc.renderHuman}); err != nil {
 					t.Fatalf("Render() = %v, want nil", err)
 				}
@@ -326,11 +310,8 @@ func TestWriter_Render(t *testing.T) {
 
 	t.Run("human_mode_uses_resolved_tui_options_and_propagates_write_error", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{
+		w, out, errOut := newBufWriter(output.Config{
 			JSON: false,
-			Out:  &out,
-			Err:  &errOut,
 			TUI:  &tui.Options{Width: 12},
 		})
 		err := w.Render(output.Result{
@@ -373,8 +354,7 @@ func TestWriter_EmitError_DeduplicationAndUnwrap(t *testing.T) {
 
 	t.Run("nil_error_writes_nothing_and_returns_nil", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: true, Out: &out, Err: &errOut})
+		w, out, errOut := newBufWriter(output.Config{JSON: true})
 		if got := w.EmitError("cmd", nil); got != nil {
 			t.Errorf("EmitError(nil) = %v, want nil", got)
 		}
@@ -388,11 +368,8 @@ func TestWriter_EmitError_DeduplicationAndUnwrap(t *testing.T) {
 
 	t.Run("idempotent_on_already_emitted_and_wrapped_chain", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{
+		w, out, errOut := newBufWriter(output.Config{
 			JSON:        false,
-			Out:         &out,
-			Err:         &errOut,
 			ErrorPrefix: "firesync",
 		})
 
@@ -454,8 +431,7 @@ func TestWriter_EmitError_JSONMode(t *testing.T) {
 
 	t.Run("command_error_empty_code_falls_back_to_internal_error", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: true, Out: &out, Err: &errOut})
+		w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 		ce := &output.CommandError{
 			Message: "failed without explicit code",
@@ -482,8 +458,7 @@ func TestWriter_EmitError_JSONMode(t *testing.T) {
 
 	t.Run("unmarshalable_data_falls_back_to_null_data_valid_json", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: true, Out: &out, Err: &errOut})
+		w, out, errOut := newBufWriter(output.Config{JSON: true})
 
 		ce := &output.CommandError{
 			Code:        "BAD_PAYLOAD",
@@ -500,12 +475,9 @@ func TestWriter_EmitError_JSONMode(t *testing.T) {
 			t.Errorf("stderr = %q, want empty", errOut.String())
 		}
 
-		var raw map[string]any
-		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
-			t.Fatalf("fallback JSON invalid: %v\npayload:\n%s", err, out.String())
-		}
-		if v, ok := raw["data"]; !ok || v != nil {
-			t.Errorf("fallback data = %v (present=%v), want null", v, ok)
+		raw := decodeRawEnvelope(t, out.Bytes())
+		if raw["data"] != nil {
+			t.Errorf("fallback data = %v, want null", raw["data"])
 		}
 
 		var env output.Envelope
@@ -551,8 +523,7 @@ func TestWriter_EmitError_HumanMode(t *testing.T) {
 
 	t.Run("default_prefix_and_single_line_plain_error", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{JSON: false, Out: &out, Err: &errOut})
+		w, out, errOut := newBufWriter(output.Config{JSON: false})
 
 		w.EmitError("cmd", errors.New("connection refused"))
 		if out.Len() != 0 {
@@ -565,11 +536,8 @@ func TestWriter_EmitError_HumanMode(t *testing.T) {
 
 	t.Run("custom_prefix_with_remediation_and_next_actions", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{
+		w, out, errOut := newBufWriter(output.Config{
 			JSON:        false,
-			Out:         &out,
-			Err:         &errOut,
 			ErrorPrefix: "firesync",
 		})
 
@@ -592,11 +560,8 @@ func TestWriter_EmitError_HumanMode(t *testing.T) {
 
 	t.Run("blank_only_next_actions_and_whitespace_remediation_omitted", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		w := output.NewWriter(output.Config{
+		w, _, errOut := newBufWriter(output.Config{
 			JSON:        false,
-			Out:         &out,
-			Err:         &errOut,
 			ErrorPrefix: "firesync",
 		})
 
@@ -613,10 +578,8 @@ func TestWriter_EmitError_HumanMode(t *testing.T) {
 
 	t.Run("mixed_blank_and_nonblank_next_actions_filters_blank_entries", func(t *testing.T) {
 		t.Parallel()
-		var errOut bytes.Buffer
-		w := output.NewWriter(output.Config{
+		w, _, errOut := newBufWriter(output.Config{
 			JSON:        false,
-			Err:         &errOut,
 			ErrorPrefix: "firesync",
 		})
 
