@@ -16,6 +16,8 @@ package output_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -136,6 +138,114 @@ func assertNoANSI(t *testing.T, s string) {
 	if strings.Contains(s, "\x1b[") || tui.StripANSI(s) != s {
 		t.Errorf("output unexpectedly contains ANSI escape sequences: %q", s)
 	}
+}
+
+func newBufWriter(cfg output.Config) (*output.Writer, *bytes.Buffer, *bytes.Buffer) {
+	var out, errOut bytes.Buffer
+	if cfg.Out == nil {
+		cfg.Out = &out
+	}
+	if cfg.Err == nil {
+		cfg.Err = &errOut
+	}
+	return output.NewWriter(cfg), &out, &errOut
+}
+
+func decodeRawEnvelope(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("json.Unmarshal() error: %v\npayload:\n%s", err, data)
+	}
+	requiredKeys := []string{"output_version", "command", "status", "data", "error", "next_actions"}
+	for _, key := range requiredKeys {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("missing required top-level key %q in:\n%s", key, data)
+		}
+	}
+	if len(raw) != len(requiredKeys) {
+		t.Errorf("envelope has %d top-level keys, want %d in:\n%s", len(raw), len(requiredKeys), data)
+	}
+	if raw["output_version"] != float64(output.OutputVersion) {
+		t.Errorf("output_version = %v, want %d", raw["output_version"], output.OutputVersion)
+	}
+	return raw
+}
+
+func runWatchSteps(t *testing.T, w *output.Writer, steps int, fn func(step int) (output.WatchFrame, bool, error)) error {
+	t.Helper()
+	ticks := make(chan time.Time)
+	polled := make(chan int)
+	step := 0
+
+	ctx := t.Context()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- w.Watch(ctx, output.WatchConfig{Ticks: ticks}, func(cbCtx context.Context) (output.WatchFrame, bool, error) {
+			cur := step
+			step++
+			select {
+			case polled <- cur:
+			case <-cbCtx.Done():
+				return output.WatchFrame{}, false, cbCtx.Err()
+			}
+			return fn(cur)
+		})
+	}()
+
+	for i := 0; i < steps; i++ {
+		select {
+		case <-polled:
+		case err := <-errCh:
+			t.Fatalf("Watch exited early on step %d: %v", i, err)
+		}
+		if i < steps-1 {
+			select {
+			case ticks <- time.Now():
+			case err := <-errCh:
+				t.Fatalf("Watch exited early before tick %d: %v", i, err)
+			}
+		}
+	}
+	return <-errCh
+}
+
+func watchUntilFirstWriteThenCancel(t *testing.T, w *output.Writer, rec *frameRecorder, fn output.WatchFunc) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	written := make(chan struct{}, 1)
+	rec.mu.Lock()
+	prevOnWrite := rec.onWrite
+	rec.onWrite = func(count int) {
+		if prevOnWrite != nil {
+			prevOnWrite(count)
+		}
+		select {
+		case written <- struct{}{}:
+		default:
+		}
+	}
+	rec.mu.Unlock()
+	defer func() {
+		rec.mu.Lock()
+		rec.onWrite = prevOnWrite
+		rec.mu.Unlock()
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- w.Watch(ctx, output.WatchConfig{Ticks: make(chan time.Time)}, fn)
+	}()
+
+	select {
+	case <-written:
+	case err := <-errCh:
+		t.Fatalf("Watch exited early before writing frame: %v", err)
+	}
+	cancel()
+	return <-errCh
 }
 
 type sampleJobPayload struct {
