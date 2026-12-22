@@ -1,0 +1,18 @@
+{
+  "output_version": 1,
+  "command": "job lock",
+  "status": "error",
+  "data": {
+    "resource": "node-1&2",
+    "holder": "worker-7"
+  },
+  "error": {
+    "code": "RESOURCE_BUSY",
+    "message": "target resource <node-1&2> is locked > 30s",
+    "remediation": "wait for the active lease to expire or pass --force"
+  },
+  "next_actions": [
+    "job status --id job-42",
+    "job unlock --resource node-1"
+  ]
+}

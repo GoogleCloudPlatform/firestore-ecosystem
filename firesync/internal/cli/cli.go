@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/output"
 	ucli "github.com/urfave/cli/v3"
 )
 
@@ -92,30 +94,133 @@ func ExitCode(err error) int {
 	return ExitCodeRuntime
 }
 
-// Execute runs the v1.0 CLI command tree, writes any error once to stderr,
-// and returns the semantic process exit code.
+type runState struct {
+	command  string
+	jsonMode bool
+}
+
+func (s *runState) record(cmd *ucli.Command) {
+	if s == nil || cmd == nil {
+		return
+	}
+	s.command = commandName(cmd)
+	s.jsonMode = cmd.Bool("json")
+}
+
+func commandName(cmd *ucli.Command) string {
+	if cmd == nil {
+		return programName
+	}
+	full := cmd.FullName()
+	if full == "" || full == programName {
+		return programName
+	}
+	return strings.TrimPrefix(full, programName+" ")
+}
+
+// wantsJSON checks raw arguments for --json when CLI parsing fails early.
+// Normal runs use the built-in --json flag, but flag parsing stops at an
+// unknown flag or command (e.g. "firesync foo --json"), so this fallback lets
+// usage errors still return JSON.
+func wantsJSON(args []string) (bool, bool) {
+	var jsonMode, seen bool
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--json" || arg == "-json":
+			jsonMode = true
+			seen = true
+		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			val := strings.SplitN(arg, "=", 2)[1]
+			if parsed, err := strconv.ParseBool(val); err == nil {
+				jsonMode = parsed
+				seen = true
+			}
+		}
+	}
+	return jsonMode, seen
+}
+
+// annotateCLIError wraps unannotated *UsageError and ErrNotImplemented errors in
+// *output.CommandError with canonical error codes (CodeInvalidUsage,
+// CodeNotImplemented), leaving existing *output.CommandError and other errors
+// unchanged.
+func annotateCLIError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ce *output.CommandError
+	if errors.As(err, &ce) {
+		return err
+	}
+	var ue *UsageError
+	if errors.As(err, &ue) {
+		return &output.CommandError{
+			Code: output.CodeInvalidUsage,
+			Err:  err,
+		}
+	}
+	if errors.Is(err, ErrNotImplemented) {
+		return &output.CommandError{
+			Code: output.CodeNotImplemented,
+			Err:  err,
+		}
+	}
+	return err
+}
+
+// Execute runs the v1.0 CLI command tree, writes any un-emitted error once in
+// either JSON or human mode, and returns the semantic process exit code.
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	err := Run(ctx, args, stdout, stderr)
+	state := &runState{command: programName}
+	err := runWithState(ctx, args, stdout, stderr, state)
 	if err == nil {
 		return ExitCodeOK
 	}
-	if stderr != nil {
-		fmt.Fprintf(stderr, "%s: %v\n", programName, err)
+	if !output.IsEmitted(err) {
+		jsonMode := state.jsonMode
+		var ue *UsageError
+		if errors.As(err, &ue) {
+			if wants, seen := wantsJSON(args); seen {
+				jsonMode = wants
+			}
+		}
+		cmdName := state.command
+		if cmdName == "" {
+			cmdName = programName
+		}
+		w := output.NewWriter(output.Config{
+			JSON:        jsonMode,
+			Out:         stdout,
+			Err:         stderr,
+			ErrorPrefix: programName,
+		})
+		_ = w.EmitError(cmdName, annotateCLIError(err))
 	}
 	return ExitCode(err)
 }
 
 // Run builds and executes the v1.0 CLI command tree for args (excluding argv[0]).
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return runWithState(ctx, args, stdout, stderr, nil)
+}
+
+func runWithState(ctx context.Context, args []string, stdout, stderr io.Writer, state *runState) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rootCmd := NewRootCommand(stdout, stderr)
+	rootCmd := newRootCommand(stdout, stderr, state)
 	return rootCmd.Run(ctx, slices.Concat([]string{programName}, args))
 }
 
 // NewRootCommand constructs an isolated FireSync v1.0 CLI command tree.
 func NewRootCommand(stdout, stderr io.Writer) *ucli.Command {
+	return newRootCommand(stdout, stderr, nil)
+}
+
+func newRootCommand(stdout, stderr io.Writer, state *runState) *ucli.Command {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -128,6 +233,15 @@ func NewRootCommand(stdout, stderr io.Writer) *ucli.Command {
 		Usage:     "Migrate data from MongoDB to Cloud Firestore with MongoDB compatibility",
 		Writer:    stdout,
 		ErrWriter: stderr,
+		// Allocate a fresh flag instance per command tree so parallel runs do not
+		// share mutable FlagBase parse state under -race.
+		Flags: []ucli.Flag{
+			&ucli.BoolFlag{
+				Name:        "json",
+				Usage:       "Emit machine-readable JSON output",
+				HideDefault: true,
+			},
+		},
 		Commands: []*ucli.Command{
 			newSyncCommand(),
 			newVerifyCommand(),
@@ -135,34 +249,39 @@ func NewRootCommand(stdout, stderr io.Writer) *ucli.Command {
 		},
 	}
 
-	configureCommandTree(rootCmd, []string{programName})
+	configureCommandTree(rootCmd, []string{programName}, state)
 	return rootCmd
 }
 
-func configureCommandTree(cmd *ucli.Command, path []string) {
-	applyCommonCommandConfig(cmd)
+func configureCommandTree(cmd *ucli.Command, path []string, state *runState) {
+	applyCommonCommandConfig(cmd, state)
 
 	if len(cmd.Commands) > 0 {
 		for _, sub := range cmd.Commands {
-			configureCommandTree(sub, slices.Concat(path, []string{sub.Name}))
+			configureCommandTree(sub, slices.Concat(path, []string{sub.Name}), state)
 		}
 		if cmd.Action == nil {
-			cmd.Action = parentCommandAction(path)
+			cmd.Action = parentCommandAction(path, state)
 		}
-		cmd.Commands = append(cmd.Commands, newHelpCommand(cmd, path))
+		cmd.Commands = append(cmd.Commands, newHelpCommand(cmd, path, state))
 		return
 	}
 
-	cmd.ArgValidator = rejectPositionalArgs
-	cmd.Action = unimplementedAction
+	cmd.ArgValidator = func(ctx context.Context, c *ucli.Command) error {
+		state.record(c)
+		return rejectPositionalArgs(ctx, c)
+	}
+	cmd.Action = func(ctx context.Context, c *ucli.Command) error {
+		state.record(c)
+		return unimplementedAction(ctx, c)
+	}
 }
 
-func applyCommonCommandConfig(cmd *ucli.Command) {
+func applyCommonCommandConfig(cmd *ucli.Command, state *runState) {
 	stopAfterFirstArg := 1
 
 	cmd.HideVersion = true
 	cmd.HideHelpCommand = true
-	cmd.Flags = nil
 	// Stop flag parsing at the first positional token so trailing flags like
 	// "firesync foo --help" or "firesync help sync --help" fail as usage errors.
 	cmd.StopOnNthArg = &stopAfterFirstArg
@@ -170,15 +289,20 @@ func applyCommonCommandConfig(cmd *ucli.Command) {
 	// *UsageError during tests or embedded execution.
 	cmd.ExitErrHandler = func(context.Context, *ucli.Command, error) {}
 	// Suppress urfave/cli/v3's default "Incorrect Usage:" dump so Execute prints
-	// a single diagnostic line to stderr.
-	cmd.OnUsageError = func(_ context.Context, _ *ucli.Command, err error, _ bool) error {
+	// a single diagnostic line (or JSON envelope) once.
+	cmd.OnUsageError = func(_ context.Context, c *ucli.Command, err error, _ bool) error {
+		if c == nil {
+			c = cmd
+		}
+		state.record(c)
 		return wrapUsageError(err)
 	}
 }
 
-func parentCommandAction(parentPath []string) ucli.ActionFunc {
+func parentCommandAction(parentPath []string, state *runState) ucli.ActionFunc {
 	path := slices.Clone(parentPath)
 	return func(_ context.Context, cmd *ucli.Command) error {
+		state.record(cmd)
 		if cmd.Args().Len() > 0 {
 			return usageErrorf("unknown command %q for %q", cmd.Args().First(), strings.Join(path, " "))
 		}
@@ -186,7 +310,7 @@ func parentCommandAction(parentPath []string) ucli.ActionFunc {
 	}
 }
 
-func newHelpCommand(parent *ucli.Command, parentPath []string) *ucli.Command {
+func newHelpCommand(parent *ucli.Command, parentPath []string, state *runState) *ucli.Command {
 	basePath := slices.Clone(parentPath)
 	helpCmd := &ucli.Command{
 		Name:      "help",
@@ -194,6 +318,7 @@ func newHelpCommand(parent *ucli.Command, parentPath []string) *ucli.Command {
 		ArgsUsage: "[command...]",
 		UsageText: fmt.Sprintf("%s help [command...]", strings.Join(basePath, " ")),
 		Action: func(_ context.Context, cmd *ucli.Command) error {
+			state.record(cmd)
 			target := parent
 			curPath := slices.Clone(basePath)
 			for _, name := range cmd.Args().Slice() {
@@ -207,7 +332,7 @@ func newHelpCommand(parent *ucli.Command, parentPath []string) *ucli.Command {
 			return renderHelp(cmd.Root().Writer, cmd.Root().ErrWriter, curPath)
 		},
 	}
-	applyCommonCommandConfig(helpCmd)
+	applyCommonCommandConfig(helpCmd, state)
 	return helpCmd
 }
 
@@ -227,5 +352,8 @@ func rejectPositionalArgs(_ context.Context, cmd *ucli.Command) error {
 }
 
 func unimplementedAction(_ context.Context, cmd *ucli.Command) error {
-	return fmt.Errorf("%q is %w", cmd.FullName(), ErrNotImplemented)
+	return &output.CommandError{
+		Code: output.CodeNotImplemented,
+		Err:  fmt.Errorf("%q is %w", cmd.FullName(), ErrNotImplemented),
+	}
 }

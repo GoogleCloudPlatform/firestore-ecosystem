@@ -17,6 +17,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -24,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/cli"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/output"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tui"
 )
 
 func executeCLI(t *testing.T, args ...string) (int, string, string) {
@@ -44,6 +47,85 @@ func assertSingleLineStderr(t *testing.T, stderr string, wantSubstrings ...strin
 			t.Errorf("stderr = %q, want substring %q", stderr, want)
 		}
 	}
+}
+
+func decodeEnvelope(t *testing.T, stdout string) output.Envelope {
+	t.Helper()
+	if strings.Contains(stdout, "\x1b[") || tui.StripANSI(stdout) != stdout {
+		t.Fatalf("stdout unexpectedly contains ANSI escape sequences: %q", stdout)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("json.Unmarshal raw stdout failed: %v\nstdout:\n%s", err, stdout)
+	}
+	requiredKeys := []string{"output_version", "command", "status", "data", "error", "next_actions"}
+	for _, key := range requiredKeys {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("JSON envelope missing required key %q\nstdout:\n%s", key, stdout)
+		}
+	}
+	if len(raw) != len(requiredKeys) {
+		t.Errorf("JSON envelope has %d keys, want %d\nstdout:\n%s", len(raw), len(requiredKeys), stdout)
+	}
+	if raw["output_version"] != float64(output.OutputVersion) {
+		t.Errorf("output_version = %v, want %d", raw["output_version"], output.OutputVersion)
+	}
+	if actions, ok := raw["next_actions"].([]any); !ok || actions == nil {
+		t.Errorf("next_actions = %#v, want non-null JSON array []", raw["next_actions"])
+	}
+
+	var env output.Envelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("json.Unmarshal Envelope failed: %v\nstdout:\n%s", err, stdout)
+	}
+	return env
+}
+
+func assertJSONErrorEnvelope(t *testing.T, stdout, stderr, wantCmd, wantCode string) *output.ErrorDetail {
+	t.Helper()
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty", stderr)
+	}
+	env := decodeEnvelope(t, stdout)
+	if env.OutputVersion != output.OutputVersion {
+		t.Errorf("OutputVersion = %d, want %d", env.OutputVersion, output.OutputVersion)
+	}
+	if env.Command != wantCmd {
+		t.Errorf("Command = %q, want %q", env.Command, wantCmd)
+	}
+	if env.Status != output.StatusError {
+		t.Errorf("Status = %q, want %q", env.Status, output.StatusError)
+	}
+	if env.Data != nil {
+		t.Errorf("Data = %#v, want nil", env.Data)
+	}
+	if env.Error == nil {
+		t.Fatalf("Error = nil, want non-nil")
+	}
+	if env.Error.Code != wantCode {
+		t.Errorf("Error.Code = %q, want %q", env.Error.Code, wantCode)
+	}
+	if len(env.NextActions) != 0 {
+		t.Errorf("NextActions = %#v, want empty", env.NextActions)
+	}
+	return env.Error
+}
+
+var leafCommands = []struct {
+	group string
+	leaf  string
+}{
+	{group: "sync", leaf: "start"},
+	{group: "sync", leaf: "stop"},
+	{group: "sync", leaf: "status"},
+	{group: "sync", leaf: "reset"},
+	{group: "verify", leaf: "start"},
+	{group: "verify", leaf: "stop"},
+	{group: "verify", leaf: "status"},
+	{group: "dlq", leaf: "status"},
+	{group: "dlq", leaf: "inspect"},
+	{group: "dlq", leaf: "retry"},
 }
 
 func extractHelpCommands(t *testing.T, helpOut string) []string {
@@ -162,23 +244,7 @@ func TestParentCommands_HelpAndBareInvocation_ExitZeroAndMatchHelpFlag(t *testin
 func TestLeafCommands_HelpVariants_ExitZeroAndMatchHelpFlag(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		group string
-		leaf  string
-	}{
-		{group: "sync", leaf: "start"},
-		{group: "sync", leaf: "stop"},
-		{group: "sync", leaf: "status"},
-		{group: "sync", leaf: "reset"},
-		{group: "verify", leaf: "start"},
-		{group: "verify", leaf: "stop"},
-		{group: "verify", leaf: "status"},
-		{group: "dlq", leaf: "status"},
-		{group: "dlq", leaf: "inspect"},
-		{group: "dlq", leaf: "retry"},
-	}
-
-	for _, tc := range cases {
+	for _, tc := range leafCommands {
 		t.Run(tc.group+"_"+tc.leaf, func(t *testing.T) {
 			t.Parallel()
 
@@ -296,7 +362,7 @@ func TestHelpSubcommand_FlagsAndHelpTopic_ExitZeroWithoutRecursion(t *testing.T)
 	}
 }
 
-func TestAllCommands_ExposeOnlyHelpFlagAndRejectVersionFlags(t *testing.T) {
+func TestAllCommands_ExposeHelpAndGlobalJSONFlagsAndRejectVersionFlags(t *testing.T) {
 	t.Parallel()
 
 	commandPaths := [][]string{
@@ -333,14 +399,36 @@ func TestAllCommands_ExposeOnlyHelpFlagAndRejectVersionFlags(t *testing.T) {
 				t.Fatalf("Execute(%q) stderr = %q, want empty", helpArgs, errOut)
 			}
 
-			// Verify only "--help, -h" appears in the options section and version is absent.
-			optionsIdx := strings.Index(out, "OPTIONS:\n")
-			if optionsIdx == -1 {
-				t.Fatalf("Execute(%q) help output missing OPTIONS section:\n%s", helpArgs, out)
+			globalHeader := "GLOBAL OPTIONS:\n"
+			globalIdx := strings.Index(out, globalHeader)
+			if globalIdx == -1 {
+				t.Fatalf("Execute(%q) help output missing GLOBAL OPTIONS section:\n%s", helpArgs, out)
 			}
-			optionsBody := strings.TrimSpace(out[optionsIdx+len("OPTIONS:\n"):])
-			if !strings.HasPrefix(optionsBody, "--help, -h") || strings.Contains(optionsBody, "\n") {
-				t.Fatalf("Execute(%q) options section = %q, want single line with --help, -h only", helpArgs, optionsBody)
+			globalBody := strings.TrimSpace(out[globalIdx+len(globalHeader):])
+
+			if len(cmdPath) == 0 {
+				if strings.Contains(out, "\nOPTIONS:\n") {
+					t.Fatalf("Execute(%q) root help unexpectedly has OPTIONS section:\n%s", helpArgs, out)
+				}
+				globalLines := strings.Split(globalBody, "\n")
+				if len(globalLines) != 2 ||
+					!strings.Contains(globalLines[0], "--json") ||
+					!strings.Contains(globalLines[1], "--help, -h") {
+					t.Fatalf("Execute(%q) GLOBAL OPTIONS = %q, want --json and --help, -h only", helpArgs, globalBody)
+				}
+			} else {
+				optionsHeader := "OPTIONS:\n"
+				optionsIdx := strings.Index(out, optionsHeader)
+				if optionsIdx == -1 || optionsIdx > globalIdx {
+					t.Fatalf("Execute(%q) help output missing OPTIONS section before GLOBAL OPTIONS:\n%s", helpArgs, out)
+				}
+				optionsBody := strings.TrimSpace(out[optionsIdx+len(optionsHeader) : globalIdx])
+				if !strings.HasPrefix(optionsBody, "--help, -h") || strings.Contains(optionsBody, "\n") {
+					t.Fatalf("Execute(%q) OPTIONS = %q, want single line with --help, -h only", helpArgs, optionsBody)
+				}
+				if !strings.HasPrefix(globalBody, "--json") || strings.Contains(globalBody, "\n") {
+					t.Fatalf("Execute(%q) GLOBAL OPTIONS = %q, want single line with --json only", helpArgs, globalBody)
+				}
 			}
 
 			for _, versionFlag := range []string{"-v", "--version"} {
@@ -448,13 +536,11 @@ func TestUnknownAndLegacyFlags_ExitUsageWithSingleDiagnosticLine(t *testing.T) {
 	}{
 		{name: "legacy_mode", args: []string{"-mode=backfill-only"}},
 		{name: "root_config", args: []string{"--config", "firesync.yaml"}},
-		{name: "root_json", args: []string{"--json"}},
 		{name: "sync_unknown", args: []string{"sync", "--unknown"}},
 		{name: "sync_start_stage", args: []string{"sync", "start", "--stage", "backfill"}},
 		{name: "sync_start_detach", args: []string{"sync", "start", "--detach"}},
 		{name: "sync_start_unknown", args: []string{"sync", "start", "--unknown"}},
 		{name: "verify_start_detach", args: []string{"verify", "start", "--detach"}},
-		{name: "dlq_status_json", args: []string{"dlq", "status", "--json"}},
 		{name: "help_unknown", args: []string{"help", "--unknown"}},
 	}
 
@@ -551,8 +637,11 @@ func TestNilStreamsAndContext_DoNotPanic(t *testing.T) {
 		wantCode int
 	}{
 		{name: "help", args: []string{"--help"}, wantCode: cli.ExitCodeOK},
+		{name: "help_json", args: []string{"--json", "--help"}, wantCode: cli.ExitCodeOK},
 		{name: "leaf_stub", args: []string{"sync", "start"}, wantCode: cli.ExitCodeRuntime},
+		{name: "leaf_stub_json", args: []string{"sync", "start", "--json"}, wantCode: cli.ExitCodeRuntime},
 		{name: "usage_error", args: []string{"unknown"}, wantCode: cli.ExitCodeUsage},
+		{name: "usage_error_json", args: []string{"--json", "unknown"}, wantCode: cli.ExitCodeUsage},
 	}
 
 	for _, tc := range inputs {
@@ -649,6 +738,229 @@ func TestExitCode_Contract(t *testing.T) {
 
 			if got := cli.ExitCode(tc.err); got != tc.want {
 				t.Errorf("ExitCode(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLeafCommands_JSONMode_EmitNotImplementedEnvelope(t *testing.T) {
+	t.Parallel()
+
+	for _, cmd := range leafCommands {
+		wantCmd := cmd.group + " " + cmd.leaf
+		wantFullName := "firesync " + wantCmd
+
+		t.Run(cmd.group+"_"+cmd.leaf, func(t *testing.T) {
+			t.Parallel()
+
+			var runOut, runErr bytes.Buffer
+			runErrVal := cli.Run(t.Context(), []string{"--json", cmd.group, cmd.leaf}, &runOut, &runErr)
+			if !errors.Is(runErrVal, cli.ErrNotImplemented) {
+				t.Fatalf("Run([--json %s %s]) err = %v, want errors.Is(_, cli.ErrNotImplemented)", cmd.group, cmd.leaf, runErrVal)
+			}
+			if gotExit := cli.ExitCode(runErrVal); gotExit != cli.ExitCodeRuntime {
+				t.Fatalf("ExitCode(%v) = %d, want %d", runErrVal, gotExit, cli.ExitCodeRuntime)
+			}
+
+			jsonVariants := []struct {
+				name string
+				args []string
+			}{
+				{name: "before", args: []string{"--json", cmd.group, cmd.leaf}},
+				{name: "between", args: []string{cmd.group, "--json", cmd.leaf}},
+				{name: "after", args: []string{cmd.group, cmd.leaf, "--json"}},
+				{name: "equals_true", args: []string{cmd.group, cmd.leaf, "--json=true"}},
+				{name: "single_dash", args: []string{cmd.group, cmd.leaf, "-json"}},
+			}
+
+			for _, v := range jsonVariants {
+				t.Run(v.name, func(t *testing.T) {
+					t.Parallel()
+
+					code, stdout, stderr := executeCLI(t, v.args...)
+					if code != cli.ExitCodeRuntime {
+						t.Errorf("Execute(%q) exit code = %d, want %d", v.args, code, cli.ExitCodeRuntime)
+					}
+					errDetail := assertJSONErrorEnvelope(t, stdout, stderr, wantCmd, output.CodeNotImplemented)
+					if !strings.Contains(errDetail.Message, wantFullName) || !strings.Contains(errDetail.Message, cli.ErrNotImplemented.Error()) {
+						t.Errorf("Error.Message = %q, want substrings %q and %q", errDetail.Message, wantFullName, cli.ErrNotImplemented.Error())
+					}
+				})
+			}
+
+			overrideVariants := []struct {
+				name string
+				args []string
+			}{
+				{name: "override_false_after", args: []string{"--json", cmd.group, cmd.leaf, "--json=false"}},
+				{name: "override_false_between", args: []string{"--json=true", cmd.group, "--json=false", cmd.leaf}},
+			}
+
+			for _, v := range overrideVariants {
+				t.Run(v.name, func(t *testing.T) {
+					t.Parallel()
+
+					code, stdout, stderr := executeCLI(t, v.args...)
+					if code != cli.ExitCodeRuntime {
+						t.Errorf("Execute(%q) exit code = %d, want %d", v.args, code, cli.ExitCodeRuntime)
+					}
+					if stdout != "" {
+						t.Errorf("Execute(%q) stdout = %q, want empty", v.args, stdout)
+					}
+					assertSingleLineStderr(t, stderr, wantFullName, cli.ErrNotImplemented.Error())
+				})
+			}
+		})
+	}
+}
+
+func TestUsageErrors_JSONMode_EmitInvalidUsageEnvelope(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantCmd string
+	}{
+		{name: "root_unknown_before", args: []string{"--json", "foo"}, wantCmd: "firesync"},
+		{name: "root_unknown_after", args: []string{"foo", "--json"}, wantCmd: "firesync"},
+		{name: "root_unknown_single_dash_before", args: []string{"-json", "foo"}, wantCmd: "firesync"},
+		{name: "root_unknown_single_dash_after", args: []string{"foo", "-json"}, wantCmd: "firesync"},
+		{name: "root_unknown_equals_true", args: []string{"--json=true", "foo"}, wantCmd: "firesync"},
+		{name: "root_json_then_invalid_equals", args: []string{"--json", "--json=notabool"}, wantCmd: "firesync"},
+		{name: "sync_unknown_after", args: []string{"sync", "foo", "--json"}, wantCmd: "sync"},
+		{name: "leaf_unknown_flag_after", args: []string{"sync", "start", "--unknown", "--json"}, wantCmd: "sync start"},
+		{name: "leaf_unknown_flag_before", args: []string{"sync", "start", "--json", "--unknown"}, wantCmd: "sync start"},
+		{name: "leaf_extra_arg_after", args: []string{"sync", "start", "extra", "--json"}, wantCmd: "sync start"},
+		{name: "leaf_extra_arg_after_double_dash", args: []string{"--json", "sync", "start", "--", "extra"}, wantCmd: "sync start"},
+		{name: "leaf_json_false_after_double_dash", args: []string{"--json", "sync", "start", "--", "--json=false"}, wantCmd: "sync start"},
+		{name: "help_unknown_topic", args: []string{"--json", "help", "foo"}, wantCmd: "help"},
+		{name: "sync_version_flag", args: []string{"sync", "--json", "-v"}, wantCmd: "sync"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, stdout, stderr := executeCLI(t, tc.args...)
+			if code != cli.ExitCodeUsage {
+				t.Errorf("Execute(%q) exit code = %d, want %d", tc.args, code, cli.ExitCodeUsage)
+			}
+			errDetail := assertJSONErrorEnvelope(t, stdout, stderr, tc.wantCmd, output.CodeInvalidUsage)
+			if strings.TrimSpace(errDetail.Message) == "" {
+				t.Errorf("Error.Message = %q, want non-empty", errDetail.Message)
+			}
+		})
+	}
+}
+
+func TestUsageErrors_DisabledOrPostDoubleDashJSON_EmitPlainStderr(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "leaf_post_double_dash", args: []string{"sync", "start", "--", "--json"}},
+		{name: "help_post_double_dash", args: []string{"help", "--", "--json"}},
+		{name: "override_false_after_unknown", args: []string{"--json", "sync", "start", "--unknown", "--json=false"}},
+		{name: "override_false_before_unknown", args: []string{"sync", "start", "--json=false", "--unknown"}},
+		{name: "root_invalid_bool", args: []string{"--json=notabool"}},
+		{name: "leaf_invalid_bool", args: []string{"sync", "start", "--json=notabool"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, stdout, stderr := executeCLI(t, tc.args...)
+			if code != cli.ExitCodeUsage {
+				t.Errorf("Execute(%q) exit code = %d, want %d", tc.args, code, cli.ExitCodeUsage)
+			}
+			if stdout != "" {
+				t.Errorf("Execute(%q) stdout = %q, want empty", tc.args, stdout)
+			}
+			assertSingleLineStderr(t, stderr, "firesync:")
+		})
+	}
+}
+
+func TestHelpAndBareParents_WithJSONFlag_RenderCanonicalHelp(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		canonical []string
+		variants  [][]string
+	}{
+		{
+			name:      "root",
+			canonical: []string{"--help"},
+			variants: [][]string{
+				{"--json"},
+				{"--json", "--help"},
+				{"--help", "--json"},
+			},
+		},
+		{
+			name:      "sync",
+			canonical: []string{"sync", "--help"},
+			variants: [][]string{
+				{"sync", "--json"},
+				{"--json", "sync"},
+				{"--json", "help", "sync"},
+			},
+		},
+		{
+			name:      "verify",
+			canonical: []string{"verify", "--help"},
+			variants: [][]string{
+				{"verify", "--json"},
+				{"--json", "verify"},
+			},
+		},
+		{
+			name:      "dlq",
+			canonical: []string{"dlq", "--help"},
+			variants: [][]string{
+				{"dlq", "--json"},
+				{"--json", "dlq"},
+			},
+		},
+		{
+			name:      "sync_start",
+			canonical: []string{"sync", "start", "--help"},
+			variants: [][]string{
+				{"sync", "start", "--json", "--help"},
+				{"sync", "start", "--help", "--json"},
+				{"--json", "sync", "start", "--help"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, canonicalOut, canonicalErr := executeCLI(t, tc.canonical...)
+			if code != cli.ExitCodeOK {
+				t.Fatalf("Execute(%q) exit code = %d, want %d; stderr = %q", tc.canonical, code, cli.ExitCodeOK, canonicalErr)
+			}
+			if canonicalErr != "" {
+				t.Fatalf("Execute(%q) stderr = %q, want empty", tc.canonical, canonicalErr)
+			}
+
+			for _, args := range tc.variants {
+				gotCode, gotOut, gotErr := executeCLI(t, args...)
+				if gotCode != cli.ExitCodeOK {
+					t.Errorf("Execute(%q) exit code = %d, want %d; stderr = %q", args, gotCode, cli.ExitCodeOK, gotErr)
+				}
+				if gotErr != "" {
+					t.Errorf("Execute(%q) stderr = %q, want empty", args, gotErr)
+				}
+				if gotOut != canonicalOut {
+					t.Errorf("Execute(%q) stdout differs from %q:\ngot:\n%s\nwant:\n%s", args, tc.canonical, gotOut, canonicalOut)
+				}
 			}
 		})
 	}
