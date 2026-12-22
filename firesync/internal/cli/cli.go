@@ -118,6 +118,14 @@ func commandName(cmd *ucli.Command) string {
 	return strings.TrimPrefix(full, programName+" ")
 }
 
+// wantsJSON inspects raw command-line arguments to determine if JSON output
+// was requested. Normal invocations rely on urfave/cli/v3's persistent --json
+// BoolFlag via cmd.Bool("json"). However, this custom fallback scan is used on
+// *UsageError because urfave/cli/v3 aborts flag parsing on the first unknown
+// flag (e.g., firesync sync start --bad-flag --json) and stops at the first
+// positional token under StopOnNthArg = 1 (e.g., firesync foo --json), leaving
+// cmd.Bool("json") false. Scanning raw args up to "--" (taking the last valid
+// --json/-json token) lets Execute still emit an INVALID_USAGE JSON envelope.
 func wantsJSON(args []string) (bool, bool) {
 	var jsonMode, seen bool
 	for _, arg := range args {
