@@ -64,6 +64,11 @@ go test -c -o /dev/null .
 
 - **Cloud Build E2E Presubmit**: Live E2E tests against ephemeral Firestore databases run in Google Cloud Build via [`firesync/e2e/cloudbuild.yaml`](firesync/e2e/cloudbuild.yaml). On pull requests touching `firesync/**` or `test-infra/**`, a repository collaborator triggers the suite by commenting `/gcbrun`.
 
+## Code Comments
+
+- **Write clear, human-readable comments**: Use plain English to explain **why** a non-obvious decision, constraint, or fallback exists rather than narrating implementation details that are already visible in the code.
+- **Keep comments concise**: Avoid dense references to internal types, helper chains, or step-by-step mechanics when a short plain-English summary conveys the intent.
+
 ## Pull Request & Commit Conventions (Conventional Commits v1.0.0)
 
 All **PR titles** and **commit messages** MUST follow [Conventional Commits v1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (enforced in CI by [`.github/workflows/pr-title.yml`](.github/workflows/pr-title.yml)):
