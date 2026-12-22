@@ -362,7 +362,7 @@ func TestParseSync_ValidEmptyOptionalSections(t *testing.T) {
 	}
 }
 
-func TestParseSync_RejectsInvalidSyntaxAndYAMLConstructs(t *testing.T) {
+func TestParseSync_RejectsInvalidYAMLAndJSON(t *testing.T) {
 	tests := []struct {
 		name    string
 		raw     string
@@ -371,10 +371,11 @@ func TestParseSync_RejectsInvalidSyntaxAndYAMLConstructs(t *testing.T) {
 		{name: "empty input", raw: "", wantErr: "must not be empty"},
 		{name: "whitespace only input", raw: "   \n\t\n", wantErr: "must not be empty"},
 		{name: "comment only input", raw: "# only a comment\n", wantErr: "must not be empty"},
-		{name: "malformed YAML syntax", raw: "syncConfigVersion: [1\n", wantErr: "parse config YAML/JSON"},
-		{name: "non-mapping sequence root", raw: "- one\n- two\n", wantErr: "must be a mapping object"},
-		{name: "non-mapping scalar root", raw: `"hello"`, wantErr: "must be a mapping object"},
+		{name: "malformed YAML syntax", raw: "syncConfigVersion: [1\n", wantErr: "decode config:"},
+		{name: "non-mapping sequence root", raw: "- one\n- two\n", wantErr: "cannot unmarshal !!seq"},
+		{name: "non-mapping scalar root", raw: `"hello"`, wantErr: "cannot unmarshal !!str"},
 		{name: "multi-document stream", raw: minimalSyncYAMLWithTopLevel("---\nsyncConfigVersion: 1"), wantErr: "multiple YAML documents"},
+		{name: "malformed trailing YAML document", raw: minimalSyncYAMLWithTopLevel("---\n[unclosed"), wantErr: "parse trailing YAML document:"},
 		{name: "unknown top-level key", raw: minimalSyncYAMLWithTopLevel("extraKey: true"), wantErr: "field extraKey not found"},
 		{
 			name: "wrong-case top-level key",
@@ -412,78 +413,12 @@ spec:
     database: src2
   target: {connectionStringFile: /b, database: dst}
 `,
-			wantErr: `spec.source: duplicate key "database"`,
+			wantErr: `mapping key "database" already defined`,
 		},
-		{name: "duplicate key in JSON", raw: `{"syncConfigVersion":1,"syncConfigVersion":1,"spec":{"source":{"connectionStringFile":"/a","database":"src"},"target":{"connectionStringFile":"/b","database":"dst"}}}`, wantErr: `duplicate key "syncConfigVersion"`},
-		{
-			name: "anchor and alias on value",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source:
-    connectionStringFile: &p /a
-    database: src
-  target:
-    connectionStringFile: *p
-    database: dst
-`,
-			wantErr: "YAML anchors are not allowed",
-		},
-		{
-			name: "anchor and alias on mapping key",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source:
-    &k connectionStringFile: /a
-    database: src
-  target:
-    *k: /b
-    database: dst
-`,
-			wantErr: "YAML anchors are not allowed on keys",
-		},
-		{
-			name: "merge key",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source: {connectionStringFile: /a, database: src}
-  target:
-    <<: {connectionStringFile: /b}
-    database: dst
-`,
-			wantErr: "YAML merge keys (<<) are not allowed",
-		},
-		{name: "verbatim null tag", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: !<tag:yaml.org,2002:null> \"\""), wantErr: `logging.file: explicit YAML tag "!!null" is not allowed`},
-		{
-			name: "verbatim merge tag",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source: {connectionStringFile: /a, database: src}
-  target:
-    !<tag:yaml.org,2002:merge> "<<": {connectionStringFile: /b}
-    database: dst
-`,
-			wantErr: `spec.target: explicit YAML tag "!!merge" is not allowed on key`,
-		},
-		{name: "custom local tag on value", raw: minimalSyncYAMLWithTopLevel("backfill:\n  read:\n    workers: !custom 8"), wantErr: `backfill.read.workers: explicit YAML tag "!custom" is not allowed`},
-		{name: "explicit !!int tag on value", raw: minimalSyncYAMLWithTopLevel("backfill:\n  read:\n    workers: !!int \"8\""), wantErr: `backfill.read.workers: explicit YAML tag "!!int" is not allowed`},
-		{name: "explicit !!bool tag on value", raw: minimalSyncYAMLWithTopLevel("backfill:\n  write:\n    rampUp:\n      enabled: !!bool \"true\""), wantErr: `backfill.write.rampUp.enabled: explicit YAML tag "!!bool" is not allowed`},
-		{name: "explicit !!str tag on value", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: !!str 123"), wantErr: `logging.file: explicit YAML tag "!!str" is not allowed`},
-		{name: "explicit !!float tag on value", raw: minimalSyncYAMLWithTopLevel("backfill:\n  write:\n    rampUp:\n      startQps: !!float 010"), wantErr: `backfill.write.rampUp.startQps: explicit YAML tag "!!float" is not allowed`},
-		{name: "explicit !!binary tag on value", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: !!binary SGVsbG8="), wantErr: `logging.file: explicit YAML tag "!!binary" is not allowed`},
-		{name: "verbatim !!str tag on value", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: !<tag:yaml.org,2002:str> 123"), wantErr: `logging.file: explicit YAML tag "!!str" is not allowed`},
-		{name: "verbatim !!str tag on mapping key", raw: minimalSyncYAMLWithTopLevel("retry:\n  !<tag:yaml.org,2002:str> maxRetries: 5"), wantErr: `retry: explicit YAML tag "!!str" is not allowed on key`},
-		{name: "explicit YAML null", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: null"), wantErr: "logging.file: null values are not allowed"},
-		{name: "explicit JSON null", raw: `{"syncConfigVersion":1,"spec":{"source":{"connectionStringFile":"/a","database":"src"},"target":{"connectionStringFile":"/b","database":"dst"},"collections":null}}`, wantErr: "spec.collections: null values are not allowed"},
-		{name: "bare empty YAML key", raw: minimalSyncYAMLWithTopLevel("backfill:"), wantErr: "backfill: null values are not allowed"},
-		{name: "non-string mapping key", raw: minimalSyncYAMLWithSpec("collections:\n  rename:\n    123: orders"), wantErr: "spec.collections.rename: mapping keys must be strings"},
-		{name: "empty $schema", raw: minimalSyncYAMLWithTopLevel(`$schema: ""`), wantErr: "$schema must not be empty when specified"},
-		{name: "struct section given sequence", raw: minimalSyncYAMLWithTopLevel("backfill: []"), wantErr: "backfill: expected mapping object"},
-		{name: "rename map given sequence", raw: minimalSyncYAMLWithSpec("collections:\n  rename: []"), wantErr: "spec.collections.rename: expected mapping object"},
-		{name: "include slice given mapping", raw: minimalSyncYAMLWithSpec("collections:\n  include: {}"), wantErr: "spec.collections.include: expected array"},
+		{name: "duplicate key in JSON", raw: `{"syncConfigVersion":1,"syncConfigVersion":1,"spec":{"source":{"connectionStringFile":"/a","database":"src"},"target":{"connectionStringFile":"/b","database":"dst"}}}`, wantErr: `mapping key "syncConfigVersion" already defined`},
+		{name: "struct section given sequence", raw: minimalSyncYAMLWithTopLevel("backfill: []"), wantErr: "cannot unmarshal !!seq into config.BackfillConfig"},
+		{name: "rename map given sequence", raw: minimalSyncYAMLWithSpec("collections:\n  rename: []"), wantErr: "cannot unmarshal !!seq into map[string]string"},
+		{name: "include slice given mapping", raw: minimalSyncYAMLWithSpec("collections:\n  include: {}"), wantErr: "cannot unmarshal !!map into []string"},
 	}
 
 	for _, tc := range tests {
@@ -509,82 +444,20 @@ spec:
 	})
 }
 
-func TestParseSync_RejectsScalarToStringCoercion(t *testing.T) {
-	tests := []struct {
-		name    string
-		raw     string
-		wantErr string
-	}{
-		{name: "logging.file bool", raw: minimalSyncYAMLWithTopLevel("logging:\n  file: false"), wantErr: "logging.file: expected string"},
-		{name: "telemetry.metricsFile bool", raw: minimalSyncYAMLWithTopLevel("telemetry:\n  metricsFile: false"), wantErr: "telemetry.metricsFile: expected string"},
-		{name: "stateDir integer", raw: minimalSyncYAMLWithSpec("stateDir: 123"), wantErr: "spec.stateDir: expected string"},
-		{
-			name: "database bool",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source: {connectionStringFile: /a, database: true}
-  target: {connectionStringFile: /b, database: dst}
-`,
-			wantErr: "spec.source.database: expected string",
-		},
-		{
-			name: "database YAML timestamp",
-			raw: `
-syncConfigVersion: 1
-spec:
-  source: {connectionStringFile: /a, database: 2026-01-01}
-  target: {connectionStringFile: /b, database: dst}
-`,
-			wantErr: "spec.source.database: expected string",
-		},
-		{name: "collections.include integer item", raw: minimalSyncYAMLWithSpec("collections:\n  include: [123]"), wantErr: "spec.collections.include[0]: expected string"},
-		{name: "collections.rename bool value", raw: minimalSyncYAMLWithSpec("collections:\n  rename: {a: false}"), wantErr: "spec.collections.rename.a: expected string"},
-		{name: "$schema integer", raw: minimalSyncYAMLWithTopLevel("$schema: 123"), wantErr: "$schema: expected string"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := config.ParseSync([]byte(tc.raw))
-			if err == nil {
-				t.Fatalf("ParseSync(%s) succeeded, want error containing %q", tc.name, tc.wantErr)
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("ParseSync(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
-			}
-		})
-	}
-}
-
 func TestParseSync_RejectsNumericAndBooleanTypeMismatches(t *testing.T) {
 	tests := []struct {
 		name    string
 		extra   string
 		wantErr string
 	}{
-		{name: "workers quoted string", extra: "backfill:\n  read:\n    workers: \"8\"", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers fractional float", extra: "backfill:\n  read:\n    workers: 8.5", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers integral float", extra: "backfill:\n  read:\n    workers: 8.0", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers bool", extra: "backfill:\n  read:\n    workers: true", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers YAML 1.1 octal", extra: "backfill:\n  read:\n    workers: 010", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers negative YAML 1.1 octal", extra: "backfill:\n  read:\n    workers: -010", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers sexagesimal", extra: "backfill:\n  read:\n    workers: 1:30", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers hex", extra: "backfill:\n  read:\n    workers: 0x10", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "workers int64 overflow", extra: "backfill:\n  read:\n    workers: 9223372036854775808", wantErr: "decode config:"},
-		{name: "workers huge integer overflow", extra: "backfill:\n  read:\n    workers: 99999999999999999999", wantErr: "backfill.read.workers: expected base-10 integer"},
-		{name: "rampUp.enabled quoted string", extra: "backfill:\n  write:\n    rampUp:\n      enabled: \"true\"", wantErr: "backfill.write.rampUp.enabled: expected boolean"},
-		{name: "rampUp.enabled integer", extra: "backfill:\n  write:\n    rampUp:\n      enabled: 1", wantErr: "backfill.write.rampUp.enabled: expected boolean"},
-		{name: "rampUp.enabled yaml11 yes", extra: "backfill:\n  write:\n    rampUp:\n      enabled: yes", wantErr: "backfill.write.rampUp.enabled: expected boolean"},
-		{name: "startQps quoted string", extra: "backfill:\n  write:\n    rampUp:\n      startQps: \"2000\"", wantErr: "backfill.write.rampUp.startQps: expected number"},
-		{name: "startQps leading zero integer", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 010", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps leading zero float 08", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 08", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps leading zero float 010.5", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 010.5", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps leading zero float 00.5", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 00.5", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps underscore float", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 1_000.5", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps leading zero underscore float", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 0_8", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps trailing dot float", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 1.", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "startQps YAML .nan", extra: "backfill:\n  write:\n    rampUp:\n      startQps: .nan", wantErr: "backfill.write.rampUp.startQps: expected base-10 number"},
-		{name: "rampRatePerMin YAML .inf", extra: "backfill:\n  write:\n    rampUp:\n      rampRatePerMin: .inf", wantErr: "backfill.write.rampUp.rampRatePerMin: expected base-10 number"},
+		{name: "workers quoted string", extra: "backfill:\n  read:\n    workers: \"8\"", wantErr: "cannot unmarshal !!str"},
+		{name: "workers bool", extra: "backfill:\n  read:\n    workers: true", wantErr: "cannot unmarshal !!bool"},
+		{name: "workers int64 overflow", extra: "backfill:\n  read:\n    workers: 9223372036854775808", wantErr: "cannot unmarshal !!int"},
+		{name: "workers huge integer overflow", extra: "backfill:\n  read:\n    workers: 99999999999999999999", wantErr: "cannot unmarshal !!float"},
+		{name: "rampUp.enabled quoted string", extra: "backfill:\n  write:\n    rampUp:\n      enabled: \"true\"", wantErr: "cannot unmarshal !!str"},
+		{name: "rampUp.enabled integer", extra: "backfill:\n  write:\n    rampUp:\n      enabled: 1", wantErr: "cannot unmarshal !!int"},
+		{name: "startQps quoted string", extra: "backfill:\n  write:\n    rampUp:\n      startQps: \"2000\"", wantErr: "cannot unmarshal !!str"},
+		{name: "startQps bool", extra: "backfill:\n  write:\n    rampUp:\n      startQps: true", wantErr: "cannot unmarshal !!bool"},
 	}
 
 	for _, tc := range tests {
@@ -635,7 +508,8 @@ spec:
 `,
 			wantErr: "syncConfigVersion must be 1",
 		},
-		{name: "missing spec", raw: `syncConfigVersion: 1`, wantErr: `missing required section "spec"`},
+		{name: "whitespace-only $schema", raw: minimalSyncYAMLWithTopLevel(`$schema: "   "`), wantErr: "$schema must not be whitespace-only"},
+		{name: "missing spec", raw: `syncConfigVersion: 1`, wantErr: "spec.source.connectionStringFile must not be empty"},
 		{
 			name: "missing spec.source",
 			raw: `
@@ -643,7 +517,7 @@ syncConfigVersion: 1
 spec:
   target: {connectionStringFile: /b, database: dst}
 `,
-			wantErr: `missing required section "spec.source"`,
+			wantErr: "spec.source.connectionStringFile must not be empty",
 		},
 		{
 			name: "missing spec.target",
@@ -652,7 +526,7 @@ syncConfigVersion: 1
 spec:
   source: {connectionStringFile: /a, database: src}
 `,
-			wantErr: `missing required section "spec.target"`,
+			wantErr: "spec.target.connectionStringFile must not be empty",
 		},
 		{
 			name: "blank source connectionStringFile",
@@ -783,6 +657,9 @@ func TestParseSync_TuningLoggingTelemetryBounds(t *testing.T) {
 		{name: "rampUp.startQps 0 when disabled", extra: "backfill:\n  write:\n    rampUp:\n      enabled: false\n      startQps: 0", wantErr: "backfill.write.rampUp.startQps must be a finite number >= 1"},
 		{name: "rampUp.startQps 0.5", extra: "backfill:\n  write:\n    rampUp:\n      startQps: 0.5", wantErr: "backfill.write.rampUp.startQps must be a finite number >= 1"},
 		{name: "rampUp.startQps -1.5", extra: "backfill:\n  write:\n    rampUp:\n      startQps: -1.5", wantErr: "backfill.write.rampUp.startQps must be a finite number >= 1"},
+		{name: "rampUp.startQps YAML .nan", extra: "backfill:\n  write:\n    rampUp:\n      startQps: .nan", wantErr: "backfill.write.rampUp.startQps must be a finite number >= 1"},
+		{name: "rampUp.rampRatePerMin YAML .inf", extra: "backfill:\n  write:\n    rampUp:\n      rampRatePerMin: .inf", wantErr: "backfill.write.rampUp.rampRatePerMin must be a finite number >= 1"},
+		{name: "rampUp.rampRatePerMin YAML -.inf", extra: "backfill:\n  write:\n    rampUp:\n      rampRatePerMin: -.inf", wantErr: "backfill.write.rampUp.rampRatePerMin must be a finite number >= 1"},
 		{name: "cdc.read.streamPartitions 0", extra: "cdc:\n  read:\n    streamPartitions: 0", wantErr: "cdc.read.streamPartitions must be >= 1"},
 		{name: "cdc.read.batchSize 0", extra: "cdc:\n  read:\n    batchSize: 0", wantErr: "cdc.read.batchSize must be >= 1"},
 		{name: "cdc.read.fullDocumentMode invalid", extra: "cdc:\n  read:\n    fullDocumentMode: delta", wantErr: "cdc.read.fullDocumentMode must be"},

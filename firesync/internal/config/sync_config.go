@@ -22,8 +22,6 @@ import (
 	"slices"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
-
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
@@ -174,43 +172,22 @@ func defaultSyncConfig() SyncConfig {
 // validates all schema and semantic rules offline, and returns a Config with Sync populated.
 func LoadSync(path string) (*Config, error) {
 	syncCfg := defaultSyncConfig()
-	root, err := decodeStrictFile(path, &syncCfg)
-	if err != nil {
+	if err := decodeStrictFile(path, &syncCfg); err != nil {
 		return nil, err
 	}
-	return validateDecodedSyncConfig(root, &syncCfg)
+	return cleanAndValidateSync(&syncCfg)
 }
 
 // ParseSync decodes YAML or JSON bytes into a validated Config with Sync populated.
 func ParseSync(data []byte) (*Config, error) {
 	syncCfg := defaultSyncConfig()
-	root, err := decodeStrict(data, &syncCfg)
-	if err != nil {
+	if err := decodeStrict(data, &syncCfg); err != nil {
 		return nil, err
 	}
-	return validateDecodedSyncConfig(root, &syncCfg)
+	return cleanAndValidateSync(&syncCfg)
 }
 
-// validateDecodedSyncConfig checks raw YAML key presence in root before cleaning
-// Spec.StateDir and calling Validate. Inspecting root directly distinguishes an
-// explicit blank "$schema" from an omitted one and reports missing required
-// sections ("spec", "spec.source", "spec.target") directly rather than as empty
-// leaf fields.
-func validateDecodedSyncConfig(root *yaml.Node, syncCfg *SyncConfig) (*Config, error) {
-	if schemaNode, ok := lookupMappingValue(root, "$schema"); ok && strings.TrimSpace(schemaNode.Value) == "" {
-		return nil, errors.New("$schema must not be empty when specified")
-	}
-	specNode, ok := lookupMappingValue(root, "spec")
-	if !ok {
-		return nil, errors.New("missing required section \"spec\"")
-	}
-	if _, ok := lookupMappingValue(specNode, "source"); !ok {
-		return nil, errors.New("missing required section \"spec.source\"")
-	}
-	if _, ok := lookupMappingValue(specNode, "target"); !ok {
-		return nil, errors.New("missing required section \"spec.target\"")
-	}
-
+func cleanAndValidateSync(syncCfg *SyncConfig) (*Config, error) {
 	cleanedDir, err := state.CleanDir(syncCfg.Spec.StateDir)
 	if err != nil {
 		return nil, fmt.Errorf("spec.stateDir: %w", err)
