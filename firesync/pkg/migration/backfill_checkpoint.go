@@ -22,31 +22,31 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/bsonutil"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// BSONType represents a canonical MongoDB BSON type name used for _id partitioning and filtering.
-type BSONType string
+// BSONType aliases bsonutil.Type so legacy callers and E2E tests retain exact type identity.
+type BSONType = bsonutil.Type
 
 const (
-	BSONTypeNumber    BSONType = "number"    // Encompasses int32, int64, double, decimal128
-	BSONTypeObjectID  BSONType = "objectId"  // 12-byte BSON ObjectId
-	BSONTypeString    BSONType = "string"    // UTF-8 string
-	BSONTypeObject    BSONType = "object"    // Embedded document / composite _id
-	BSONTypeBinary    BSONType = "binData"   // Binary data / UUID
-	BSONTypeDate      BSONType = "date"      // UTC DateTime
-	BSONTypeTimestamp BSONType = "timestamp" // BSON Timestamp
-	BSONTypeBool      BSONType = "bool"      // Boolean
-	BSONTypeRegex     BSONType = "regex"     // Regular expression
-	BSONTypeMaxKey    BSONType = "maxKey"    // BSON MaxKey
+	BSONTypeNumber    BSONType = bsonutil.TypeNumber    // Encompasses int32, int64, double, decimal128
+	BSONTypeObjectID  BSONType = bsonutil.TypeObjectID  // 12-byte BSON ObjectId
+	BSONTypeString    BSONType = bsonutil.TypeString    // UTF-8 string
+	BSONTypeObject    BSONType = bsonutil.TypeObject    // Embedded document / composite _id
+	BSONTypeBinary    BSONType = bsonutil.TypeBinary    // Binary data / UUID
+	BSONTypeDate      BSONType = bsonutil.TypeDate      // UTC DateTime
+	BSONTypeTimestamp BSONType = bsonutil.TypeTimestamp // BSON Timestamp
+	BSONTypeBool      BSONType = bsonutil.TypeBool      // Boolean
+	BSONTypeRegex     BSONType = bsonutil.TypeRegex     // Regular expression
+	BSONTypeMaxKey    BSONType = bsonutil.TypeMaxKey    // BSON MaxKey
 )
 
 // TypeRangeBoundary represents the range boundaries and progress bookmark for a specific BSON _id type.
@@ -327,95 +327,30 @@ func DeleteAllDatabaseBackfillCheckpoints(dir, dbName string) error {
 
 // ParseBSONType maps a MongoDB $type string name (e.g. "objectId", "int", "double", "object") to its canonical BSONType.
 func ParseBSONType(typeName string) BSONType {
-	switch typeName {
-	case "int", "long", "double", "decimal":
-		return BSONTypeNumber
-	case "objectId":
-		return BSONTypeObjectID
-	case "string":
-		return BSONTypeString
-	case "object":
-		return BSONTypeObject
-	case "binData":
-		return BSONTypeBinary
-	case "date":
-		return BSONTypeDate
-	case "timestamp":
-		return BSONTypeTimestamp
-	case "bool":
-		return BSONTypeBool
-	case "regex":
-		return BSONTypeRegex
-	case "maxKey":
-		return BSONTypeMaxKey
-	default:
-		return BSONType(typeName)
-	}
+	return bsonutil.ParseType(typeName)
 }
 
-// GetBSONType maps a runtime BSON _id value to its canonical BSONType using the official MongoDB driver's bson.MarshalValue.
-// Returns an empty string if val is nil, unmarshal fails, or the type is unrecognized.
+// GetBSONType maps a runtime BSON _id value to its canonical BSONType.
+// Returns an empty string if val is nil, marshaling fails, or the type is unrecognized.
 func GetBSONType(val any) BSONType {
-	if val == nil {
-		return ""
-	}
-	t, _, err := bson.MarshalValue(val)
-	if err != nil {
-		return ""
-	}
-	switch t {
-	case bson.TypeObjectID:
-		return BSONTypeObjectID
-	case bson.TypeString:
-		return BSONTypeString
-	case bson.TypeEmbeddedDocument:
-		return BSONTypeObject
-	case bson.TypeDouble, bson.TypeInt32, bson.TypeInt64, bson.TypeDecimal128:
-		return BSONTypeNumber
-	case bson.TypeDateTime:
-		return BSONTypeDate
-	case bson.TypeTimestamp:
-		return BSONTypeTimestamp
-	case bson.TypeBinary:
-		return BSONTypeBinary
-	case bson.TypeBoolean:
-		return BSONTypeBool
-	case bson.TypeRegex:
-		return BSONTypeRegex
-	case bson.TypeMaxKey:
-		return BSONTypeMaxKey
-	default:
-		return ""
-	}
+	return bsonutil.TypeOf(val)
 }
 
 // CandidateBSONTypes lists the partitionable candidate BSON types checked during _id partitioning,
 // ordered by MongoDB canonical B-tree comparison order:
 // number < string < object < binData < objectId < bool < date < timestamp
 // Reference: https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/
-var CandidateBSONTypes = []BSONType{
-	BSONTypeNumber,
-	BSONTypeString,
-	BSONTypeObject,
-	BSONTypeBinary,
-	BSONTypeObjectID,
-	BSONTypeBool,
-	BSONTypeDate,
-	BSONTypeTimestamp,
-}
+var CandidateBSONTypes = bsonutil.CandidateTypes()
 
 // isPartitionableBSONType reports whether t is a range-partitionable BSON _id type in CandidateBSONTypes.
 func isPartitionableBSONType(t BSONType) bool {
-	return slices.Contains(CandidateBSONTypes, t)
+	return bsonutil.IsPartitionable(t)
 }
 
 // discoverableBSONTypes extends CandidateBSONTypes with trailing types (regex, maxKey) that sort
 // after timestamp in MongoDB's B-tree comparison order so unpartitioned fallback checkpointing
 // and resumption never silently drop those _id types.
-var discoverableBSONTypes = slices.Concat(CandidateBSONTypes, []BSONType{
-	BSONTypeRegex,
-	BSONTypeMaxKey,
-})
+var discoverableBSONTypes = bsonutil.DiscoverableTypes()
 
 // DiscoverPresentBSONTypeCounts probes discoverable BSON _id types using index-covered endpoint seeks and targeted CountDocuments queries.
 func DiscoverPresentBSONTypeCounts(ctx context.Context, collection *mongo.Collection, limit int64) (map[BSONType]int64, error) {
