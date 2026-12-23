@@ -158,9 +158,9 @@ func TestResolveConnections_SymlinksToValidFiles(t *testing.T) {
 	}
 }
 
-func TestResolveConnections_RejectsPermissiveUnixModes(t *testing.T) {
+func TestResolveConnections_WarnsOnPermissiveUnixModes(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX file mode bits are not enforced on Windows")
+		t.Skip("POSIX file mode bits are not inspected on Windows")
 	}
 
 	const secretPassword = "do-not-leak-perm-secret"
@@ -192,20 +192,82 @@ func TestResolveConnections_RejectsPermissiveUnixModes(t *testing.T) {
 			}
 
 			cfg := newTestSyncConfig(path, validTarget)
-			_, err := cfg.ResolveConnections(config.ResolveOptions{})
-			if err == nil {
-				t.Fatalf("ResolveConnections(mode %s) succeeded, want permission error", tc.wantMode)
+			got, err := cfg.ResolveConnections(config.ResolveOptions{})
+			if err != nil {
+				t.Fatalf("ResolveConnections(mode %s) failed unexpectedly: %v", tc.wantMode, err)
 			}
-			for _, wantSub := range []string{"spec.source.connectionStringFile", path, tc.wantMode, "0400 or 0600"} {
-				if !strings.Contains(err.Error(), wantSub) {
-					t.Errorf("error = %q, want substring %q", err.Error(), wantSub)
+			if got.SourceURI != secretURI || got.TargetURI != validTargetSRVURI {
+				t.Fatalf("ResolveConnections(mode %s) = (%q, %q), want (%q, %q)",
+					tc.wantMode, got.SourceURI, got.TargetURI, secretURI, validTargetSRVURI)
+			}
+			if len(got.Warnings) != 1 {
+				t.Fatalf("len(Warnings) = %d, want 1: %v", len(got.Warnings), got.Warnings)
+			}
+			for _, wantSub := range []string{"spec.source.connectionStringFile", path, tc.wantMode, "use 0400 or 0600"} {
+				if !strings.Contains(got.Warnings[0], wantSub) {
+					t.Errorf("Warnings[0] = %q, want substring %q", got.Warnings[0], wantSub)
 				}
 			}
-			if strings.Contains(err.Error(), secretPassword) {
-				t.Fatalf("error leaked secret password: %v", err)
+			if strings.Contains(got.Warnings[0], secretPassword) {
+				t.Fatalf("warning leaked secret password: %q", got.Warnings[0])
 			}
 		})
 	}
+
+	t.Run("owner-only 0400 and 0600 emit no warnings", func(t *testing.T) {
+		srcFile := writeSecretFile(t, "source.uri", secretURI, 0o400)
+		dstFile := writeSecretFile(t, "target.uri", validTargetSRVURI, 0o600)
+		cfg := newTestSyncConfig(srcFile, dstFile)
+
+		got, err := cfg.ResolveConnections(config.ResolveOptions{})
+		if err != nil {
+			t.Fatalf("ResolveConnections(0400/0600) failed: %v", err)
+		}
+		if len(got.Warnings) != 0 {
+			t.Errorf("Warnings = %v, want empty", got.Warnings)
+		}
+	})
+
+	t.Run("combines permissive mode and insecure transport warnings for source and target in order", func(t *testing.T) {
+		const targetSecret = "do-not-leak-target-perm-secret"
+		plainSrcURI := "mongodb://alice:" + secretPassword + "@source.example.com:27017/orders"
+		weakDstURI := "mongodb://access_token:" + targetSecret + "@target.example.com:443/orders?tls=true&tlsAllowInvalidCertificates=true"
+		srcFile := writeSecretFile(t, "plain-perm-src.uri", plainSrcURI, 0o644)
+		dstFile := writeSecretFile(t, "weak-perm-dst.uri", weakDstURI, 0o640)
+		cfg := newTestSyncConfig(srcFile, dstFile)
+
+		if _, err := cfg.ResolveConnections(config.ResolveOptions{AllowInsecureTransport: false}); err == nil {
+			t.Fatal("ResolveConnections(0644 plaintext, AllowInsecureTransport=false) succeeded, want transport policy error")
+		}
+
+		got, err := cfg.ResolveConnections(config.ResolveOptions{AllowInsecureTransport: true})
+		if err != nil {
+			t.Fatalf("ResolveConnections(permissive+insecure, AllowInsecureTransport=true) failed: %v", err)
+		}
+		if got.SourceURI != plainSrcURI || got.TargetURI != weakDstURI {
+			t.Fatalf("ResolveConnections() = (%q, %q), want (%q, %q)", got.SourceURI, got.TargetURI, plainSrcURI, weakDstURI)
+		}
+		if len(got.Warnings) != 4 {
+			t.Fatalf("len(Warnings) = %d, want 4: %v", len(got.Warnings), got.Warnings)
+		}
+		wantOrder := [][]string{
+			{"spec.source.connectionStringFile", "0644", "use 0400 or 0600"},
+			{"spec.source", "TLS is disabled", "alice:*****@"},
+			{"spec.target.connectionStringFile", "0640", "use 0400 or 0600"},
+			{"spec.target", "tlsAllowInvalidCertificates=true", "access_token:*****@"},
+		}
+		for i, wantSubs := range wantOrder {
+			for _, sub := range wantSubs {
+				if !strings.Contains(got.Warnings[i], sub) {
+					t.Errorf("Warnings[%d] = %q, want substring %q", i, got.Warnings[i], sub)
+				}
+			}
+		}
+		joined := strings.Join(got.Warnings, "\n")
+		if strings.Contains(joined, secretPassword) || strings.Contains(joined, targetSecret) {
+			t.Fatalf("warnings leaked secret credentials: %s", joined)
+		}
+	})
 }
 
 func TestResolveConnections_RejectsInvalidFilesAndContents(t *testing.T) {
@@ -353,6 +415,24 @@ func TestResolveConnections_RejectsInvalidFilesAndContents(t *testing.T) {
 			forbidErr: []string{secretPass, "https://"},
 		},
 		{
+			name: "bearer scheme with token never leaks",
+			setup: func(t *testing.T) *config.SyncConfig {
+				body := "bearer://secret-bearer-token"
+				return newTestSyncConfig(writeSecretFile(t, "bearer.uri", body, 0o600), validDst)
+			},
+			wantErr:   []string{"spec.source.connectionStringFile", "bearer.uri", "mongodb:// or mongodb+srv://"},
+			forbidErr: []string{"secret-bearer-token", "bearer://"},
+		},
+		{
+			name: "https query api_key never leaks",
+			setup: func(t *testing.T) *config.SyncConfig {
+				body := "https://example.com?api_key=" + secretPass
+				return newTestSyncConfig(writeSecretFile(t, "https-query.uri", body, 0o600), validDst)
+			},
+			wantErr:   []string{"spec.source.connectionStringFile", "https-query.uri", "mongodb:// or mongodb+srv://"},
+			forbidErr: []string{secretPass, "https://"},
+		},
+		{
 			name: "mistyped scheme never leaks",
 			setup: func(t *testing.T) *config.SyncConfig {
 				body := "mongod://alice:" + secretPass + "@example.com:27017/orders"
@@ -490,6 +570,24 @@ func TestResolveConnections_RejectsInvalidFilesAndContents(t *testing.T) {
 				return newTestSyncConfig(writeSecretFile(t, "space-host.uri", body, 0o600), validDst)
 			},
 			wantErr:   []string{"spec.source.connectionStringFile", "space-host.uri", "valid mongodb:// or mongodb+srv://"},
+			forbidErr: []string{secretPass},
+		},
+		{
+			name: "mongodb+srv with explicit port never leaks",
+			setup: func(t *testing.T) *config.SyncConfig {
+				body := "mongodb+srv://alice:" + secretPass + "@cluster.example.net:27017/orders"
+				return newTestSyncConfig(writeSecretFile(t, "srv-port.uri", body, 0o600), validDst)
+			},
+			wantErr:   []string{"spec.source.connectionStringFile", "srv-port.uri", "valid mongodb:// or mongodb+srv://"},
+			forbidErr: []string{secretPass},
+		},
+		{
+			name: "mongodb+srv with multiple hosts never leaks",
+			setup: func(t *testing.T) *config.SyncConfig {
+				body := "mongodb+srv://alice:" + secretPass + "@h1.example.net,h2.example.net/orders"
+				return newTestSyncConfig(writeSecretFile(t, "srv-multi.uri", body, 0o600), validDst)
+			},
+			wantErr:   []string{"spec.source.connectionStringFile", "srv-multi.uri", "valid mongodb:// or mongodb+srv://"},
 			forbidErr: []string{secretPass},
 		},
 	}
@@ -746,6 +844,30 @@ func TestResolveConnections_RedactsSensitiveQueryParams(t *testing.T) {
 				wantErr:   []string{"invalid query option key", "%ZZ=*****"},
 				forbidErr: []string{"user-pw-1", "opaque-key-secret"},
 			},
+			{
+				name:      "invalid percent-escape in tlsCertificateKeyFilePassword never leaks",
+				uri:       "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=true&tlsCertificateKeyFilePassword=super%secret",
+				wantErr:   []string{`invalid query option value for "tlsCertificateKeyFilePassword"`, "tlsCertificateKeyFilePassword=*****", "invalid URL escape"},
+				forbidErr: []string{"user-pw-1", "super%secret", "%se"},
+			},
+			{
+				name:      "invalid percent-escape in sslClientCertificateKeyPassword never leaks",
+				uri:       "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=true&sslClientCertificateKeyPassword=%ZZ",
+				wantErr:   []string{`invalid query option value for "sslClientCertificateKeyPassword"`, "sslClientCertificateKeyPassword=*****", "invalid URL escape"},
+				forbidErr: []string{"user-pw-1", "%ZZ"},
+			},
+			{
+				name:      "invalid percent-escape in authMechanismProperties never leaks",
+				uri:       "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=true&authMechanismProperties=AWS_SESSION_TOKEN:tok%ZZ",
+				wantErr:   []string{`invalid query option value for "authMechanismProperties"`, "authMechanismProperties=*****", "invalid URL escape"},
+				forbidErr: []string{"user-pw-1", "AWS_SESSION_TOKEN", "tok%ZZ", "%ZZ"},
+			},
+			{
+				name:      "invalid percent-escape in tls option fails without leaking password",
+				uri:       "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=%ZZ",
+				wantErr:   []string{`invalid query option value for "tls"`, "alice:*****@", "invalid URL escape"},
+				forbidErr: []string{"user-pw-1"},
+			},
 		}
 
 		for _, tc := range cases {
@@ -825,6 +947,8 @@ func TestResolvedConnections_RedactionAndSerialization(t *testing.T) {
 			{name: "mongodb missing @", raw: "mongodb://alice:missing-at-secret", secret: "missing-at-secret"},
 			{name: "mongodb unescaped slash in password", raw: "mongodb://alice:pa/slash-secret@host:27017/orders", secret: "slash-secret"},
 			{name: "mongodb+srv hostless credentials", raw: "mongodb+srv://alice:hostless-secret@", secret: "hostless-secret"},
+			{name: "mongodb+srv explicit port", raw: "mongodb+srv://alice:srv-port-secret@cluster.example.net:27017/orders", secret: "srv-port-secret"},
+			{name: "mongodb+srv multiple hosts", raw: "mongodb+srv://alice:srv-multi-secret@h1.example.net,h2.example.net/orders", secret: "srv-multi-secret"},
 		}
 
 		for _, tc := range cases {
