@@ -68,7 +68,6 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "mongodb://alice@db.example.com:27017/appdb?authMechanism=MONGODB-X509",
 		},
 		{
-			// Verifies '/' terminates the authority scan so host:27017 is not corrupted.
 			name: "credential_free_with_at_in_path",
 			uri:  "mongodb://host:27017/tenant:1@db",
 			want: "mongodb://host:27017/tenant:1@db",
@@ -84,7 +83,6 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "mongodb://host:27017?appName=user@example.com",
 		},
 		{
-			// Verifies '#' terminates the authority scan so host:27017 is not corrupted.
 			name: "credential_free_with_at_in_bare_fragment",
 			uri:  "mongodb://host:27017#section:1@v2",
 			want: "mongodb://host:27017#section:1@v2",
@@ -149,12 +147,104 @@ func TestSanitizeConnectionString(t *testing.T) {
 			uri:  "://alice:s3cr3t@host:27017/db",
 			want: "://alice:*****@host:27017/db",
 		},
+		{
+			name: "sensitive_query_params_with_amp_semicolon_and_fragment",
+			uri:  "mongodb://alice:s3cr3t@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99;sslClientCertificateKeyPassword=ssl-pass-88&authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#frag",
+			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****;sslClientCertificateKeyPassword=*****&authMechanismProperties=*****#frag",
+		},
+		{
+			name: "sensitive_query_params_without_userinfo",
+			uri:  "mongodb://host:27017/db?tls=true&TLSCERTIFICATEKEYFILEPASSWORD=key-pass-99",
+			want: "mongodb://host:27017/db?tls=true&TLSCERTIFICATEKEYFILEPASSWORD=*****",
+		},
+		{
+			name: "percent_encoded_sensitive_query_key",
+			uri:  "mongodb://host:27017/db?tls=true&tls%43ertificateKeyFilePassword=key-pass-99",
+			want: "mongodb://host:27017/db?tls=true&tls%43ertificateKeyFilePassword=*****",
+		},
+		{
+			name: "malformed_query_key_escape_masks_value",
+			uri:  "mongodb://alice:s3cr3t@host:27017/db?tls=true&%ZZ=opaque-secret",
+			want: "mongodb://alice:*****@host:27017/db?tls=true&%ZZ=*****",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := SanitizeConnectionString(tc.uri); got != tc.want {
 				t.Errorf("SanitizeConnectionString(%q) = %q, want %q", tc.uri, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRedactMongoConnectionString(t *testing.T) {
+	tests := []struct {
+		name string
+		uri  string
+		want string
+	}{
+		{
+			name: "empty_string",
+			uri:  "",
+			want: "",
+		},
+		{
+			name: "valid_mongodb_masks_password_and_sensitive_query",
+			uri:  "mongodb://alice:p@ss-123@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99#frag",
+			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****#frag",
+		},
+		{
+			name: "valid_mongodb_srv_masks_password_and_auth_props",
+			uri:  "mongodb+srv://bob:srv-secret@cluster.example.net/db?authMechanismProperties=AWS_SESSION_TOKEN:tok-77",
+			want: "mongodb+srv://bob:*****@cluster.example.net/db?authMechanismProperties=*****",
+		},
+		{
+			name: "raw_non_uri_token_redacted",
+			uri:  "oauth2.fake-secret-token",
+			want: "[REDACTED]",
+		},
+		{
+			name: "bearer_scheme_redacted",
+			uri:  "bearer://secret-bearer-token",
+			want: "[REDACTED]",
+		},
+		{
+			name: "https_scheme_redacted",
+			uri:  "https://api-token@example.com/path",
+			want: "[REDACTED]",
+		},
+		{
+			name: "missing_at_authority_redacted",
+			uri:  "mongodb://alice:missing-at-secret",
+			want: "[REDACTED]",
+		},
+		{
+			name: "unescaped_slash_in_password_redacted",
+			uri:  "mongodb://alice:pa/ss@host:27017/db",
+			want: "[REDACTED]",
+		},
+		{
+			name: "hostless_srv_redacted",
+			uri:  "mongodb+srv://alice:secret@",
+			want: "[REDACTED]",
+		},
+		{
+			name: "srv_with_port_redacted",
+			uri:  "mongodb+srv://alice:secret@cluster.example.net:27017/db",
+			want: "[REDACTED]",
+		},
+		{
+			name: "srv_with_multiple_hosts_redacted",
+			uri:  "mongodb+srv://alice:secret@h1.example.net,h2.example.net/db",
+			want: "[REDACTED]",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactMongoConnectionString(tc.uri); got != tc.want {
+				t.Errorf("RedactMongoConnectionString(%q) = %q, want %q", tc.uri, got, tc.want)
 			}
 		})
 	}
@@ -280,7 +370,7 @@ func TestConfigSanitizedJSON(t *testing.T) {
 	})
 
 	t.Run("valid_config_round_trip_and_non_mutation", func(t *testing.T) {
-		origSrc1 := "mongodb://alice:s3cr3t-pass-1@src1.example.com:27017/db1?replicaSet=rs0&tls=true"
+		origSrc1 := "mongodb://alice:s3cr3t-pass-1@src1.example.com:27017/db1?replicaSet=rs0&tls=true&tlsCertificateKeyFilePassword=key-pass-json-1"
 		origDst1 := "mongodb://access_token:fake-oauth-token-1@uid1.firestore.goog:443/db1?loadBalanced=true&retryWrites=false"
 		origSrc2 := "mongodb+srv://bob:s3cr3t-pass-2@src2.example.net/db2?appName=ops@example.com&w=majority"
 		origDst2 := "mongodb://access_token:fake-oauth-token-2@uid2.firestore.goog:443/db2?tls=true&authMechanism=PLAIN"
@@ -318,7 +408,7 @@ func TestConfigSanitizedJSON(t *testing.T) {
 			t.Errorf("SanitizedJSON() output is not 2-space indented:\n%s", got)
 		}
 
-		for _, secret := range []string{"s3cr3t-pass-1", "fake-oauth-token-1", "s3cr3t-pass-2", "fake-oauth-token-2"} {
+		for _, secret := range []string{"s3cr3t-pass-1", "key-pass-json-1", "fake-oauth-token-1", "s3cr3t-pass-2", "fake-oauth-token-2"} {
 			if strings.Contains(got, secret) {
 				t.Errorf("SanitizedJSON() leaked secret %q in output:\n%s", secret, got)
 			}
@@ -335,7 +425,7 @@ func TestConfigSanitizedJSON(t *testing.T) {
 		if len(decoded.DatabasePairs) != 2 {
 			t.Fatalf("len(decoded.DatabasePairs) = %d, want 2", len(decoded.DatabasePairs))
 		}
-		if decoded.DatabasePairs[0].Source.ConnectionString != "mongodb://alice:*****@src1.example.com:27017/db1?replicaSet=rs0&tls=true" {
+		if decoded.DatabasePairs[0].Source.ConnectionString != "mongodb://alice:*****@src1.example.com:27017/db1?replicaSet=rs0&tls=true&tlsCertificateKeyFilePassword=*****" {
 			t.Errorf("decoded pair[0].Source = %q", decoded.DatabasePairs[0].Source.ConnectionString)
 		}
 		if decoded.DatabasePairs[0].Target.ConnectionString != "mongodb://access_token:*****@uid1.firestore.goog:443/db1?loadBalanced=true&retryWrites=false" {

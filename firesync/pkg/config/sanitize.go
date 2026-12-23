@@ -17,6 +17,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -25,7 +26,8 @@ const (
 	mongoSRVSchemePrefix = "mongodb+srv://"
 	schemeSeparator      = "://"
 
-	redactedCredential = "*****"
+	redactedCredential  = "*****"
+	redactedPlaceholder = "[REDACTED]"
 
 	// authorityDelimiters marks the end of the RFC 3986 authority component.
 	authorityDelimiters = "/?#"
@@ -34,11 +36,10 @@ const (
 	jsonIndent      = "  "
 )
 
-// SanitizeConnectionString masks passwords and tokens in connection URIs (including
-// mongodb://, mongodb+srv://, and malformed or mistyped schemes) while preserving
-// scheme, username, host, path, query, and fragment.
-// Strings without a "://" scheme separator or without a credential delimiter in the
-// authority component are returned unchanged.
+// SanitizeConnectionString masks passwords and sensitive query parameters in a
+// URI for safe logging while preserving the rest of the connection string.
+// Malformed query keys are masked fail-closed; strings without a URI scheme are
+// returned unchanged.
 func SanitizeConnectionString(uri string) string {
 	schemeEnd := strings.Index(uri, schemeSeparator)
 	if schemeEnd == -1 {
@@ -54,25 +55,87 @@ func SanitizeConnectionString(uri string) string {
 		rest = remaining[delimIdx:]
 	}
 
-	atIdx := strings.LastIndex(authority, "@")
-	if atIdx == -1 {
-		return uri
+	masked := uri
+	if atIdx := strings.LastIndex(authority, "@"); atIdx != -1 {
+		userinfo := authority[:atIdx]
+		if colonIdx := strings.Index(userinfo, ":"); colonIdx != -1 {
+			masked = prefix + userinfo[:colonIdx] + ":" + redactedCredential + authority[atIdx:] + rest
+		}
 	}
 
-	userinfo := authority[:atIdx]
-	hostPart := authority[atIdx:]
-
-	colonIdx := strings.Index(userinfo, ":")
-	if colonIdx == -1 {
-		return uri
-	}
-
-	return prefix + userinfo[:colonIdx] + ":" + redactedCredential + hostPart + rest
+	return sanitizeQueryParams(masked)
 }
 
-// Sanitized returns a copy of Config with a new DatabasePairs slice whose source and
-// target connection strings are masked. The receiver and its DatabasePairs slice are
-// never mutated. Returns nil when c is nil.
+// RedactMongoConnectionString masks credentials and sensitive query parameters
+// in valid MongoDB URIs. Non-empty invalid inputs are fully replaced with
+// "[REDACTED]", while empty input is returned unchanged.
+func RedactMongoConnectionString(uri string) string {
+	if uri == "" {
+		return ""
+	}
+	if !IsValidMongoConnectionString(uri) {
+		return redactedPlaceholder
+	}
+	return SanitizeConnectionString(uri)
+}
+
+func sanitizeQueryParams(uri string) string {
+	beforeFrag, frag, hasFrag := strings.Cut(uri, "#")
+	base, query, hasQuery := strings.Cut(beforeFrag, "?")
+	if !hasQuery || query == "" {
+		return uri
+	}
+
+	var b strings.Builder
+	b.Grow(len(uri))
+	b.WriteString(base)
+	b.WriteByte('?')
+
+	start := 0
+	for i := 0; i <= len(query); i++ {
+		if i < len(query) && query[i] != '&' && query[i] != ';' {
+			continue
+		}
+		segment := query[start:i]
+		if rawKey, _, hasEq := strings.Cut(segment, "="); hasEq && shouldMaskQueryParam(rawKey) {
+			b.WriteString(rawKey)
+			b.WriteByte('=')
+			b.WriteString(redactedCredential)
+		} else {
+			b.WriteString(segment)
+		}
+		if i < len(query) {
+			b.WriteByte(query[i])
+		}
+		start = i + 1
+	}
+
+	if hasFrag {
+		b.WriteByte('#')
+		b.WriteString(frag)
+	}
+	return b.String()
+}
+
+func shouldMaskQueryParam(rawKey string) bool {
+	key, err := url.QueryUnescape(rawKey)
+	if err != nil {
+		// Mask values for keys that cannot be unescaped so malformed or
+		// obfuscated sensitive parameter keys cannot leak their values.
+		return true
+	}
+	switch strings.ToLower(key) {
+	case "tlscertificatekeyfilepassword",
+		"sslclientcertificatekeypassword",
+		"authmechanismproperties":
+		return true
+	default:
+		return false
+	}
+}
+
+// Sanitized returns a copy of c with endpoint connection strings masked,
+// leaving c unmodified. Returns nil if c is nil.
 func (c *Config) Sanitized() *Config {
 	if c == nil {
 		return nil
