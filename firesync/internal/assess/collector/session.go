@@ -104,6 +104,7 @@ type captureSession struct {
 	currentPhase         string
 	opTotals             cumulativeOpCounters
 	queryOpsSampled      int
+	capacityAcc          capacityAccumulator
 	sensitiveTokens      map[string]string
 	checkpointPath       string
 	autoCheckpoint       bool
@@ -599,13 +600,16 @@ func (s *captureSession) takeSnapshot(sctx context.Context) {
 		curRole := s.nodeRoles[nodeID]
 		curShard := s.nodeShards[nodeID]
 		s.capMu.Unlock()
-		snap, serr := sampleServerStatus(sctx, nc, nodeID, curRole)
+		snap, capSample, serr := sampleServerStatusWithOptions(sctx, nc, nodeID, curRole, s.opts.CollectSourceCapacity)
 		if serr != nil {
 			s.warnings.add(fmt.Sprintf("serverStatus failed on %s: %v", nodeID, serr))
 			continue
 		}
 		snap.ShardID = curShard
 		s.capMu.Lock()
+		if capSample != nil {
+			s.capacityAcc.add(*capSample)
+		}
 		if prev, ok := s.lastSnapByNode[nodeID]; ok && snap.UptimeSeconds < prev.UptimeSeconds {
 			s.profileSelf.reset(nodeID)
 		}
@@ -864,6 +868,28 @@ func (s *captureSession) finalizeWindow(ctx context.Context) {
 	}
 
 	applyChangeStreamIndexFrequencies(s.capture.Collections, s.capture.ChangeStreamBursts)
+}
+
+func (s *captureSession) collectSourceCapacity() {
+	if !s.opts.CollectSourceCapacity {
+		return
+	}
+	// Use an independent bounded context (matching finalizeWindow) so graceful SIGINT/SIGTERM
+	// early stop still finishes collecting best-effort hostInfo capacity metadata.
+	capCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s.capMu.Lock()
+	acc := s.capacityAcc
+	roles := make(map[string]string, len(s.nodeRoles))
+	for k, v := range s.nodeRoles {
+		roles[k] = v
+	}
+	s.capMu.Unlock()
+
+	srcCap := collectSourceClusterCapacity(capCtx, s.nodeClients, roles, s.client, acc)
+	if srcCap != nil && s.opts.OnSourceCapacity != nil {
+		s.opts.OnSourceCapacity(srcCap)
+	}
 }
 
 func (s *captureSession) collectQueryProfileAndActivity() {

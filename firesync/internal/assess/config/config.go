@@ -43,6 +43,16 @@ type SourceConnectionConfig struct {
 	AllowInsecureTransport *bool  `json:"allowInsecureTransport,omitempty"`
 }
 
+// RecommendAssessConfig holds optional --recommend-config defaults inside an assess JSON config.
+type RecommendAssessConfig struct {
+	Enabled           *bool    `json:"enabled,omitempty"`
+	AssessMigrationVM *bool    `json:"assess_migration_vm,omitempty"`
+	ConfigOut         string   `json:"config_out,omitempty"`
+	Overwrite         *bool    `json:"overwrite,omitempty"`
+	SourceImpact      string   `json:"source_impact,omitempty"`
+	ExpectedWriteQPS  *float64 `json:"expected_write_qps,omitempty"`
+}
+
 // AssessConfig is the dedicated JSON configuration schema for `firesync assess start`.
 type AssessConfig struct {
 	SourceConnection     *SourceConnectionConfig `json:"source_connection,omitempty"`
@@ -69,6 +79,7 @@ type AssessConfig struct {
 	AnonymizeSalt        string                  `json:"anonymize_salt,omitempty"`
 	Out                  string                  `json:"out,omitempty"`
 	ReportOut            string                  `json:"report_out,omitempty"`
+	RecommendConfig      *RecommendAssessConfig  `json:"recommend_config,omitempty"`
 }
 
 // ParsedDurations holds parsed Go durations from string fields in AssessConfig.

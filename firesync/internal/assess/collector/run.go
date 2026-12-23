@@ -29,6 +29,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/anonymize"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/mongoclient"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/recommend"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/assess/schema"
 )
 
@@ -52,11 +53,13 @@ type Options struct {
 	WatchBurstDuration     time.Duration
 	WatchBurstInterval     time.Duration
 	WatchMaxEventsPerBurst int
-	WatchFullDoc           bool                   // Opt-in only; default avoids extra lookup load
-	LogFilePath            string                 // Optional offline mongodb.gz / slow-query log file
-	SourceDir              string                 // Strictly OPTIONAL static source code directory
-	CheckCompatibility     bool                   // Strictly opt-in (--compatibility): enables extra compatibility inspection & metadata parsing
-	OnProgress             func(ProgressSnapshot) // Optional callback invoked on phase transitions, poll ticks, and burst completions
+	WatchFullDoc           bool                                   // Opt-in only; default avoids extra lookup load
+	LogFilePath            string                                 // Optional offline mongodb.gz / slow-query log file
+	SourceDir              string                                 // Strictly OPTIONAL static source code directory
+	CheckCompatibility     bool                                   // Strictly opt-in (--compatibility): enables extra compatibility inspection & metadata parsing
+	CollectSourceCapacity  bool                                   // Strictly opt-in (--recommend-config): parses serverStatus capacity headroom & runs best-effort hostInfo in memory
+	OnSourceCapacity       func(*recommend.SourceClusterCapacity) // Optional in-memory sink for aggregated source capacity (never persisted into mongo-capture/1.0)
+	OnProgress             func(ProgressSnapshot)                 // Optional callback invoked on phase transitions, poll ticks, and burst completions
 	AnonymizeNames         bool
 	AnonymizeSalt          string
 	CheckpointPath         string
@@ -275,6 +278,7 @@ func Run(ctx context.Context, opts Options) (*schema.WorkloadCapture, error) {
 
 	s.pollWindow(ctx)
 	s.finalizeWindow(ctx)
+	s.collectSourceCapacity()
 	s.collectQueryProfileAndActivity()
 	s.scanOptionalSourceDir()
 

@@ -119,7 +119,10 @@ type SnapshotWindowSummary struct {
 	NodesObserved []string
 }
 
-func adaptiveGapForNodeSnapshots(list []schema.NodeCounterSnapshot) time.Duration {
+// AdaptiveSnapshotGap infers the maximum contiguous inter-snapshot interval for one
+// node's sorted snapshot series, returning 0 for 2-snapshot series so their single span
+// is preserved, and max(15m, 10*lowerMedianStep) for >= 3 snapshots.
+func AdaptiveSnapshotGap(list []schema.NodeCounterSnapshot) time.Duration {
 	if len(list) < 3 {
 		return 0
 	}
@@ -174,7 +177,7 @@ func SummarizeSnapshotWindow(snapshots []schema.NodeCounterSnapshot) SnapshotWin
 		sort.Slice(list, func(i, j int) bool {
 			return list[i].Timestamp.Before(list[j].Timestamp)
 		})
-		maxGap := adaptiveGapForNodeSnapshots(list)
+		maxGap := AdaptiveSnapshotGap(list)
 		var nodeDur time.Duration
 		for i := 1; i < len(list); i++ {
 			prev, cur := list[i-1], list[i]
