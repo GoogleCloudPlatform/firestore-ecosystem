@@ -16,28 +16,133 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 )
+
+// IsValidMongoConnectionString checks offline (without DNS or network calls) that
+// uri contains no ASCII control characters, starts with mongodb:// or mongodb+srv://,
+// and has a structurally valid host authority. For mongodb+srv://, multi-host lists
+// and explicit ports are rejected per the MongoDB SRV connection string specification.
+func IsValidMongoConnectionString(uri string) bool {
+	if hasControlChars(uri) {
+		return false
+	}
+	rest, isSRV, ok := splitMongoScheme(uri)
+	if !ok {
+		return false
+	}
+
+	authority := rest
+	if delimIdx := strings.IndexAny(rest, authorityDelimiters); delimIdx != -1 {
+		authority = rest[:delimIdx]
+	}
+
+	hostList := authority
+	if atIdx := strings.LastIndex(authority, "@"); atIdx != -1 {
+		hostList = authority[atIdx+1:]
+	}
+	if hostList == "" || hasWhitespaceOrControl(hostList) {
+		return false
+	}
+	if isSRV {
+		return !strings.ContainsAny(hostList, ",:[]")
+	}
+
+	for _, entry := range strings.Split(hostList, ",") {
+		if !isValidMongoHostPort(entry) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitMongoScheme(uri string) (rest string, isSRV, ok bool) {
+	lower := strings.ToLower(uri)
+	switch {
+	case strings.HasPrefix(lower, mongoSRVSchemePrefix):
+		return uri[len(mongoSRVSchemePrefix):], true, true
+	case strings.HasPrefix(lower, mongoSchemePrefix):
+		return uri[len(mongoSchemePrefix):], false, true
+	default:
+		return "", false, false
+	}
+}
+
+func isValidMongoHostPort(entry string) bool {
+	if entry == "" {
+		return false
+	}
+	if strings.HasPrefix(entry, "[") {
+		if strings.HasSuffix(entry, "]") {
+			addr := entry[1 : len(entry)-1]
+			return addr != "" && !strings.ContainsAny(addr, "[]")
+		}
+		host, port, err := net.SplitHostPort(entry)
+		return err == nil && host != "" && !strings.ContainsAny(host, "[]") && isValidPort(port)
+	}
+	if strings.ContainsAny(entry, "[]") {
+		return false
+	}
+	if !strings.Contains(entry, ":") {
+		return true
+	}
+	host, port, err := net.SplitHostPort(entry)
+	return err == nil && host != "" && isValidPort(port)
+}
+
+func isValidPort(s string) bool {
+	if s == "" || s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(s)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWhitespaceOrControl(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
 
 // InspectConnectionTransport parses a MongoDB connection URI offline and reports any
 // transport security issues (plaintext transport or disabled certificate/hostname checks).
-// An error is returned if the URI scheme or TLS query parameters are invalid or conflicting.
+// An error is returned if the URI scheme, host authority, or TLS query parameters are
+// invalid or conflicting.
 func InspectConnectionTransport(uri string) ([]string, error) {
 	trimmed := strings.TrimSpace(uri)
-	lower := strings.ToLower(trimmed)
-
-	var isSRV bool
-	switch {
-	case strings.HasPrefix(lower, mongoSRVSchemePrefix):
-		isSRV = true
-	case strings.HasPrefix(lower, mongoSchemePrefix):
-		isSRV = false
-	default:
-		return nil, fmt.Errorf("invalid connection string %q: scheme must be %s or %s",
-			SanitizeConnectionString(uri), mongoSchemePrefix, mongoSRVSchemePrefix)
+	_, isSRV, ok := splitMongoScheme(trimmed)
+	if !ok {
+		return nil, fmt.Errorf("invalid connection string: scheme must be %s or %s",
+			mongoSchemePrefix, mongoSRVSchemePrefix)
+	}
+	if !IsValidMongoConnectionString(trimmed) {
+		return nil, fmt.Errorf("invalid connection string: malformed host authority")
 	}
 
+	sanitized := SanitizeConnectionString(trimmed)
+	// Parse query pairs from trimmed rather than sanitized so invalid percent-escapes
+	// inside sensitive query values are still caught before reaching the driver.
 	withoutFragment, _, _ := strings.Cut(trimmed, "#")
 	_, query, hasQuery := strings.Cut(withoutFragment, "?")
 
@@ -56,23 +161,27 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 			}
 			key, err := url.QueryUnescape(rawKey)
 			if err != nil {
-				return nil, fmt.Errorf("invalid query option key in %q: %w", SanitizeConnectionString(uri), err)
+				return nil, fmt.Errorf("invalid query option key in %q: %w", sanitized, err)
 			}
 			val, err := url.QueryUnescape(rawVal)
 			if err != nil {
-				return nil, fmt.Errorf("invalid query option value for %q in %q: %w", key, SanitizeConnectionString(uri), err)
+				if shouldMaskQueryParam(rawKey) {
+					// Omit url.EscapeError details so raw bytes from sensitive values cannot leak.
+					return nil, fmt.Errorf("invalid query option value for %q in %q: invalid URL escape", key, sanitized)
+				}
+				return nil, fmt.Errorf("invalid query option value for %q in %q: %w", key, sanitized, err)
 			}
 
 			switch strings.ToLower(key) {
 			case "tls":
-				b, err := parseTransportBool(key, val, uri)
+				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
 				tlsOpt = &b
 				tlsEnabled = b
 			case "ssl":
-				b, err := parseTransportBool(key, val, uri)
+				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
@@ -84,19 +193,19 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 				"tlsdisableocspendpointcheck":
 				tlsEnabled = true
 			case "tlsinsecure", "sslinsecure":
-				b, err := parseTransportBool(key, val, uri)
+				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
 				tlsInsecure = b
 			case "tlsallowinvalidcertificates":
-				b, err := parseTransportBool(key, val, uri)
+				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
 				allowInvalidCerts = b
 			case "tlsallowinvalidhostnames":
-				b, err := parseTransportBool(key, val, uri)
+				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
@@ -106,7 +215,7 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 	}
 
 	if tlsOpt != nil && sslOpt != nil && *tlsOpt != *sslOpt {
-		return nil, fmt.Errorf("invalid connection string %q: conflicting tls and ssl options", SanitizeConnectionString(uri))
+		return nil, fmt.Errorf("invalid connection string %q: conflicting tls and ssl options", sanitized)
 	}
 
 	var issues []string
@@ -126,14 +235,14 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 	return issues, nil
 }
 
-func parseTransportBool(key, val, rawURI string) (bool, error) {
+func parseTransportBool(key, val, sanitizedURI string) (bool, error) {
 	switch strings.ToLower(val) {
 	case "true":
 		return true, nil
 	case "false":
 		return false, nil
 	default:
-		return false, fmt.Errorf("invalid boolean value %q for %q in %q", val, key, SanitizeConnectionString(rawURI))
+		return false, fmt.Errorf("invalid boolean value %q for %q in %q", val, key, sanitizedURI)
 	}
 }
 
