@@ -271,9 +271,13 @@ func configureCommandTree(cmd *ucli.Command, path []string, state *runState) {
 		state.record(c)
 		return rejectPositionalArgs(ctx, c)
 	}
+	action := cmd.Action
+	if action == nil {
+		action = unimplementedAction
+	}
 	cmd.Action = func(ctx context.Context, c *ucli.Command) error {
 		state.record(c)
-		return unimplementedAction(ctx, c)
+		return action(ctx, c)
 	}
 }
 

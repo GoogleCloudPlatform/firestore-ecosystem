@@ -97,6 +97,59 @@ type Config struct {
 
 	// Explicit opt-in required to allow plaintext or weakened-TLS database URIs
 	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
+
+	// Optional verification configuration (-mode=verify)
+	Verify VerifyConfig `json:"verify,omitzero"`
+}
+
+// Supported values for VerifyConfig.OnUnresolvedDLQ.
+const (
+	VerifyOnUnresolvedDLQExcludeAndWarn = "exclude_and_warn"
+	VerifyOnUnresolvedDLQFail           = "fail"
+)
+
+// VerifyConfig holds tuning settings for FireSync's verification mode (-mode=verify).
+// Zero values defer to the verifier package's defaults.
+type VerifyConfig struct {
+	Workers                    int    `json:"workers,omitempty"`                    // Number of concurrent workers verifying partitions in parallel (0 uses verifier default)
+	BatchSize                  int    `json:"batchSize,omitempty"`                  // Number of documents read and compared per batch (0 uses verifier default)
+	MaxPartitionsPerCollection int    `json:"maxPartitionsPerCollection,omitempty"` // Upper bound on partitions planned per collection (0 uses verifier default)
+	MinDocsPerPartition        int    `json:"minDocsPerPartition,omitempty"`        // Target minimum number of documents per partition (0 uses verifier default)
+	MaxMismatches              int    `json:"maxMismatches,omitempty"`              // Maximum mismatches to tolerate before stopping verification early (0 means no limit)
+	SamplePercent              *int   `json:"samplePercent,omitempty"`              // Percentage of documents to compare (0..100; nil defaults to 100 for full compare, 0 for count-only)
+	OnUnresolvedDLQ            string `json:"onUnresolvedDlq,omitempty"`            // Behavior when unresolved DLQ records exist: "exclude_and_warn" (default) or "fail"
+}
+
+// Validate checks that all verification settings are within valid bounds (0 means unset/default,
+// except MaxMismatches where 0 explicitly means no limit, and SamplePercent where nil means
+// default 100 while 0 means count-only).
+func (c VerifyConfig) Validate() error {
+	if c.Workers < 0 {
+		return fmt.Errorf("invalid verify.workers: %d. Must be >= 0", c.Workers)
+	}
+	if c.BatchSize < 0 {
+		return fmt.Errorf("invalid verify.batchSize: %d. Must be >= 0", c.BatchSize)
+	}
+	if c.MaxPartitionsPerCollection < 0 {
+		return fmt.Errorf("invalid verify.maxPartitionsPerCollection: %d. Must be >= 0", c.MaxPartitionsPerCollection)
+	}
+	if c.MinDocsPerPartition < 0 {
+		return fmt.Errorf("invalid verify.minDocsPerPartition: %d. Must be >= 0", c.MinDocsPerPartition)
+	}
+	// 0 means no limit on max mismatches.
+	if c.MaxMismatches < 0 {
+		return fmt.Errorf("invalid verify.maxMismatches: %d. Must be >= 0 (0 means no limit)", c.MaxMismatches)
+	}
+	if c.SamplePercent != nil && (*c.SamplePercent < 0 || *c.SamplePercent > 100) {
+		return fmt.Errorf("invalid verify.samplePercent: %d. Must be between 0 and 100", *c.SamplePercent)
+	}
+	switch c.OnUnresolvedDLQ {
+	case "", VerifyOnUnresolvedDLQExcludeAndWarn, VerifyOnUnresolvedDLQFail:
+	default:
+		return fmt.Errorf("invalid verify.onUnresolvedDlq: %q. Must be %q or %q",
+			c.OnUnresolvedDLQ, VerifyOnUnresolvedDLQExcludeAndWarn, VerifyOnUnresolvedDLQFail)
+	}
+	return nil
 }
 
 // TelemetryConfig represents optional HTTP and JSON file telemetry settings.
@@ -424,6 +477,10 @@ func validateConfig(config *Config) error {
 	}
 
 	if err := config.Telemetry.Validate(); err != nil {
+		return err
+	}
+
+	if err := config.Verify.Validate(); err != nil {
 		return err
 	}
 
