@@ -33,7 +33,8 @@ import (
 )
 
 const (
-	programName = "firesync"
+	programName      = "firesync"
+	subcommandAssess = "assess"
 
 	flagConfig                    = "config"
 	flagMode                      = "mode"
@@ -200,6 +201,11 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "\nFireSync - MongoDB to Firestore Migration Tool\n")
 	fmt.Fprintf(w, "==============================================\n")
 	fmt.Fprintf(w, "Usage: %s [options]\n", programName)
+	fmt.Fprintf(w, "       %s %s <start|status|scan-source|dry-run|version> [flags]\n", programName, subcommandAssess)
+	fmt.Fprintf(w, "Subcommands:\n")
+	fmt.Fprintf(w, "  %s\n", subcommandAssess)
+	fmt.Fprintf(w, "        Run read-only MongoDB preflight checks, workload telemetry capture, and optional Firestore compatibility reports.\n")
+	fmt.Fprintf(w, "        Run '%s %s --help' for subcommand options.\n", programName, subcommandAssess)
 	fmt.Fprintf(w, "Options:\n")
 	fmt.Fprintf(w, "  -%s string\n", flagConfig)
 	fmt.Fprintf(w, "        Path to configuration file (default %q)\n", config.DefaultConfigPath)
@@ -282,6 +288,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  %s -%s=%s\n", programName, flagMode, config.ModeRetryDLQ)
 	fmt.Fprintf(w, "  %s -%s=custom_config.json -%s=%s\n", programName, flagConfig, flagMode, config.ModeCaptureResumeToken)
 	fmt.Fprintf(w, "  %s -%s=custom_config.json -%s=%s\n", programName, flagConfig, flagMode, config.ModeRetryDLQ)
+	fmt.Fprintf(w, "  %s %s --help\n", programName, subcommandAssess)
+	fmt.Fprintf(w, "  %s %s start --duration 24h --anonymize-names --out workload_capture.json\n", programName, subcommandAssess)
+	fmt.Fprintf(w, "  %s %s start --compatibility --config mongodb_replication_config.json\n", programName, subcommandAssess)
+	fmt.Fprintf(w, "  %s %s status --json\n", programName, subcommandAssess)
 }
 
 // checkModeEnabled returns an error if mode is disabled by default and has not been switched on.

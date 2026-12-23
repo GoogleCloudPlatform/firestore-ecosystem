@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	assesscli "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/assess/cli"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
@@ -41,20 +42,30 @@ const (
 
 type runDeps struct {
 	shutdownTimeout time.Duration
+	stderr          io.Writer
 	maximizeFDLimit func(*logger.Logger)
 	openLogFile     func(*logger.Logger, string) (*os.File, error)
 	acquireDirLock  func(string) (*migration.DirLock, error)
 	runMigrator     func(ctx context.Context, m *migration.Migrator, cfg *config.Config, opts cliOptions, log *logger.Logger) error
+	runAssess       func(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) error
 }
 
 func defaultRunDeps() runDeps {
 	return runDeps{
 		shutdownTimeout: defaultShutdownTimeout,
+		stderr:          os.Stderr,
 		maximizeFDLimit: maximizeOpenFileLimit,
 		openLogFile:     (*logger.Logger).SetOutputFile,
 		acquireDirLock:  migration.AcquireDirLock,
 		runMigrator: func(ctx context.Context, m *migration.Migrator, _ *config.Config, opts cliOptions, _ *logger.Logger) error {
 			return m.Start(ctx, opts.Mode)
+		},
+		runAssess: func(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) error {
+			return assesscli.RunWithOptions(ctx, args, assesscli.RuntimeOptions{
+				Stdout: stdout,
+				Stderr: stderr,
+				Getenv: getenv,
+			})
 		},
 	}
 }
@@ -69,8 +80,10 @@ func main() {
 	stopAfter()
 	stop()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", programName, err)
-		os.Exit(1)
+		if !assesscli.IsAlreadyReported(err) {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", programName, err)
+		}
+		os.Exit(assesscli.ExitCode(err))
 	}
 }
 
@@ -100,6 +113,16 @@ func runWithDeps(ctx context.Context, args []string, stdout io.Writer, getenv fu
 	}
 	if deps.runMigrator == nil {
 		deps.runMigrator = defaults.runMigrator
+	}
+	if deps.stderr == nil {
+		deps.stderr = defaults.stderr
+	}
+	if deps.runAssess == nil {
+		deps.runAssess = defaults.runAssess
+	}
+
+	if checkArgs, ok := assesscli.ExtractSubcommandArgs(args, subcommandAssess); ok {
+		return deps.runAssess(ctx, checkArgs, stdout, deps.stderr, getenv)
 	}
 
 	opts, helpRequested, err := parseCLI(args, getenv)
