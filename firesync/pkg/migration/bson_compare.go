@@ -18,6 +18,12 @@ import "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/bso
 
 // CompareBSONValues compares two BSON ID values of the same canonical BSON type family.
 // Returns -1 if a < b, 0 if a == b, 1 if a > b, or an error if types cannot be compared.
+//
+// Re-exported from internal/bsonutil to preserve source compatibility for legacy
+// pkg/migration callers, unit tests, and existing firesync/e2e tests while
+// pkg/migration is incrementally migrated to internal packages.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 func CompareBSONValues(a, b any) (int, error) {
 	return bsonutil.Compare(a, b)
 }

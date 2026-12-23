@@ -33,9 +33,19 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// BSONType aliases bsonutil.Type so legacy callers and E2E tests retain exact type identity.
+// BSONType aliases bsonutil.Type to preserve source and type compatibility for
+// exported checkpoint APIs (such as PartitionCheckpoint.TypeProgress), legacy
+// pkg/migration callers, unit tests, and existing firesync/e2e tests while
+// pkg/migration is incrementally migrated to internal packages.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 type BSONType = bsonutil.Type
 
+// BSON type constants re-exported from internal/bsonutil to preserve compatibility
+// for legacy pkg/migration callers, unit tests, and existing firesync/e2e tests
+// while pkg/migration is incrementally migrated to internal packages.
+//
+// TODO: Remove these re-exports once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 const (
 	BSONTypeNumber    BSONType = bsonutil.TypeNumber    // Encompasses int32, int64, double, decimal128
 	BSONTypeObjectID  BSONType = bsonutil.TypeObjectID  // 12-byte BSON ObjectId
@@ -326,12 +336,22 @@ func DeleteAllDatabaseBackfillCheckpoints(dir, dbName string) error {
 }
 
 // ParseBSONType maps a MongoDB $type string name (e.g. "objectId", "int", "double", "object") to its canonical BSONType.
+//
+// Re-exported from internal/bsonutil to preserve compatibility for legacy
+// pkg/migration callers and tests during the incremental migration to internal packages.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func ParseBSONType(typeName string) BSONType {
 	return bsonutil.ParseType(typeName)
 }
 
 // GetBSONType maps a runtime BSON _id value to its canonical BSONType.
 // Returns an empty string if val is nil, marshaling fails, or the type is unrecognized.
+//
+// Re-exported from internal/bsonutil to preserve compatibility for legacy
+// pkg/migration callers and tests during the incremental migration to internal packages.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func GetBSONType(val any) BSONType {
 	return bsonutil.TypeOf(val)
 }
@@ -340,6 +360,12 @@ func GetBSONType(val any) BSONType {
 // ordered by MongoDB canonical B-tree comparison order:
 // number < string < object < binData < objectId < bool < date < timestamp
 // Reference: https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/
+//
+// Re-exported from internal/bsonutil to preserve compatibility for legacy
+// pkg/migration callers, unit tests, and existing firesync/e2e tests during the
+// incremental migration to internal packages.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 var CandidateBSONTypes = bsonutil.CandidateTypes()
 
 // isPartitionableBSONType reports whether t is a range-partitionable BSON _id type in CandidateBSONTypes.
