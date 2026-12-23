@@ -36,12 +36,10 @@ const (
 	jsonIndent      = "  "
 )
 
-// SanitizeConnectionString masks passwords and tokens in connection URIs (including
-// mongodb://, mongodb+srv://, and malformed or mistyped schemes) as well as sensitive
-// query parameters (tlsCertificateKeyFilePassword, sslClientCertificateKeyPassword,
-// authMechanismProperties), while preserving scheme, username, host, path, non-sensitive
-// query options, and fragment. Query parameters with malformed percent-encoded keys are
-// masked fail-closed. Strings without a "://" scheme separator are returned unchanged.
+// SanitizeConnectionString masks passwords and sensitive query parameters in a
+// URI for safe logging while preserving the rest of the connection string.
+// Malformed query keys are masked fail-closed; strings without a URI scheme are
+// returned unchanged.
 func SanitizeConnectionString(uri string) string {
 	schemeEnd := strings.Index(uri, schemeSeparator)
 	if schemeEnd == -1 {
@@ -68,10 +66,9 @@ func SanitizeConnectionString(uri string) string {
 	return sanitizeQueryParams(masked)
 }
 
-// RedactMongoConnectionString masks credentials and sensitive query parameters in
-// MongoDB connection URIs validated by IsValidMongoConnectionString. It returns ""
-// for empty input and "[REDACTED]" for any non-empty value rejected by
-// IsValidMongoConnectionString.
+// RedactMongoConnectionString masks credentials and sensitive query parameters
+// in valid MongoDB URIs. Non-empty invalid inputs are fully replaced with
+// "[REDACTED]", while empty input is returned unchanged.
 func RedactMongoConnectionString(uri string) string {
 	if uri == "" {
 		return ""
@@ -137,9 +134,8 @@ func shouldMaskQueryParam(rawKey string) bool {
 	}
 }
 
-// Sanitized returns a copy of Config with a new DatabasePairs slice whose source and
-// target connection strings are masked. The receiver and its DatabasePairs slice are
-// never mutated. Returns nil when c is nil.
+// Sanitized returns a copy of c with endpoint connection strings masked,
+// leaving c unmodified. Returns nil if c is nil.
 func (c *Config) Sanitized() *Config {
 	if c == nil {
 		return nil

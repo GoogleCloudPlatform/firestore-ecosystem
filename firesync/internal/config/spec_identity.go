@@ -24,12 +24,12 @@ import (
 )
 
 // SyncSpecIdentity captures the immutable migration scope of a SyncSpec across
-// restarts, excluding mutable runtime paths such as stateDir and connectionStringFile.
+// restarts, excluding runtime paths such as stateDir and connectionStringFile.
+// Equivalent scopes (reordered or duplicate includes, omitted vs. empty
+// collections, or no-op renames) share the same canonical identity.
 //
-// Canonical identities sort and deduplicate Include (normalizing empty slices to nil)
-// and drop no-op src == dst Rename entries (normalizing empty maps to nil). Field
-// declaration order and JSON tags determine the persisted Fingerprint digest and must
-// remain stable across versions.
+// Its serialized JSON layout determines persisted fingerprints and must remain
+// backwards-compatible across versions.
 type SyncSpecIdentity struct {
 	SourceDatabase string            `json:"sourceDatabase"`
 	TargetDatabase string            `json:"targetDatabase"`
@@ -57,24 +57,17 @@ func (id SyncSpecIdentity) Equal(b SyncSpecIdentity) bool {
 		maps.Equal(ca.Rename, cb.Rename)
 }
 
-// Fingerprint returns the lowercase hex SHA-256 digest of the canonical JSON
-// encoding of id. Changing SyncSpecIdentity field order or JSON tags changes
-// the resulting digest.
+// Fingerprint returns a stable lowercase hex SHA-256 digest of id's canonical form.
 func (id SyncSpecIdentity) Fingerprint() string {
 	data, err := json.Marshal(id.canonicalize())
 	if err != nil {
-		// SyncSpecIdentity contains only strings, string slices, and string maps,
-		// so json.Marshal cannot fail.
+		// Unreachable: SyncSpecIdentity is always JSON-serializable.
 		panic(fmt.Sprintf("marshal canonical SyncSpecIdentity: %v", err))
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
 
-// canonicalize returns a canonical copy of id without mutating the receiver: it
-// clones, sorts, and deduplicates Include (normalizing empty slices to nil),
-// clones Rename while dropping no-op src == dst entries (normalizing empty maps
-// to nil), and leaves SourceDatabase and TargetDatabase unchanged.
 func (id SyncSpecIdentity) canonicalize() SyncSpecIdentity {
 	out := SyncSpecIdentity{
 		SourceDatabase: id.SourceDatabase,
