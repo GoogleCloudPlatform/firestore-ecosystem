@@ -68,7 +68,6 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "mongodb://alice@db.example.com:27017/appdb?authMechanism=MONGODB-X509",
 		},
 		{
-			// Verifies '/' terminates the authority scan so host:27017 is not corrupted.
 			name: "credential_free_with_at_in_path",
 			uri:  "mongodb://host:27017/tenant:1@db",
 			want: "mongodb://host:27017/tenant:1@db",
@@ -84,7 +83,6 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "mongodb://host:27017?appName=user@example.com",
 		},
 		{
-			// Verifies '#' terminates the authority scan so host:27017 is not corrupted.
 			name: "credential_free_with_at_in_bare_fragment",
 			uri:  "mongodb://host:27017#section:1@v2",
 			want: "mongodb://host:27017#section:1@v2",

@@ -23,10 +23,9 @@ import (
 	"unicode"
 )
 
-// IsValidMongoConnectionString checks offline (without DNS or network calls) that
-// uri contains no ASCII control characters, starts with mongodb:// or mongodb+srv://,
-// and has a structurally valid host authority. For mongodb+srv://, multi-host lists
-// and explicit ports are rejected per the MongoDB SRV connection string specification.
+// IsValidMongoConnectionString reports whether uri is a syntactically valid
+// mongodb:// or mongodb+srv:// connection string, validated offline without
+// DNS or network calls.
 func IsValidMongoConnectionString(uri string) bool {
 	if hasControlChars(uri) {
 		return false
@@ -141,8 +140,8 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 	}
 
 	sanitized := SanitizeConnectionString(trimmed)
-	// Parse query pairs from trimmed rather than sanitized so invalid percent-escapes
-	// inside sensitive query values are still caught before reaching the driver.
+	// Parse the raw query string rather than the redacted copy so malformed
+	// percent-escapes in sensitive values are still rejected.
 	withoutFragment, _, _ := strings.Cut(trimmed, "#")
 	_, query, hasQuery := strings.Cut(withoutFragment, "?")
 
@@ -166,7 +165,7 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 			val, err := url.QueryUnescape(rawVal)
 			if err != nil {
 				if shouldMaskQueryParam(rawKey) {
-					// Omit url.EscapeError details so raw bytes from sensitive values cannot leak.
+					// Do not wrap the unescape error because it echoes raw characters from the secret value.
 					return nil, fmt.Errorf("invalid query option value for %q in %q: invalid URL escape", key, sanitized)
 				}
 				return nil, fmt.Errorf("invalid query option value for %q in %q: %w", key, sanitized, err)

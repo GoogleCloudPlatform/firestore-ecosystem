@@ -47,8 +47,7 @@ type ResolvedConnections struct {
 	Warnings  []string `json:"warnings,omitempty"`
 }
 
-// String formats ResolvedConnections with credentials redacted so accidental
-// logging with %s, %v, or %+v cannot expose secrets.
+// String returns a redacted representation of r safe for logging.
 func (r ResolvedConnections) String() string {
 	return fmt.Sprintf("ResolvedConnections{SourceURI:%q, TargetURI:%q, Warnings:%q}",
 		legacycfg.RedactMongoConnectionString(r.SourceURI),
@@ -56,8 +55,7 @@ func (r ResolvedConnections) String() string {
 		r.Warnings)
 }
 
-// GoString formats ResolvedConnections with credentials redacted so accidental
-// logging with %#v cannot expose secrets.
+// GoString returns a redacted Go-syntax representation of r safe for logging.
 func (r ResolvedConnections) GoString() string {
 	return fmt.Sprintf("config.ResolvedConnections{SourceURI:%q, TargetURI:%q, Warnings:%#v}",
 		legacycfg.RedactMongoConnectionString(r.SourceURI),
@@ -103,8 +101,7 @@ func resolveEndpointConnection(section, path string, opts ResolveOptions) (strin
 		return "", nil, fmt.Errorf("%s.connectionStringFile must not be empty", section)
 	}
 
-	// Pre-check file type before os.Open so pointing at a FIFO/named pipe cannot
-	// block waiting for a writer.
+	// Reject non-regular files before opening so a FIFO or named pipe cannot block.
 	preInfo, err := os.Stat(path)
 	if err != nil {
 		return "", nil, fmt.Errorf("%s.connectionStringFile %q: %w", section, path, err)
@@ -119,8 +116,7 @@ func resolveEndpointConnection(section, path string, opts ResolveOptions) (strin
 	}
 	defer f.Close()
 
-	// Re-stat the open descriptor to inspect file type and permissions on the
-	// actual opened file (avoiding path-swap TOCTOU races).
+	// Re-validate the opened file so a path swap after the initial check cannot bypass validation.
 	info, err := f.Stat()
 	if err != nil {
 		return "", nil, fmt.Errorf("%s.connectionStringFile %q: %w", section, path, err)
@@ -158,8 +154,7 @@ func resolveEndpointConnection(section, path string, opts ResolveOptions) (strin
 		return "", nil, fmt.Errorf("%s.connectionStringFile %q must contain a single-line connection string", section, path)
 	}
 
-	// Pre-check scheme and authority offline for a consistent file-scoped error
-	// and defense-in-depth before transport inspection.
+	// Validate URI syntax upfront to return a clearer file-scoped error.
 	if !legacycfg.IsValidMongoConnectionString(uri) {
 		return "", nil, fmt.Errorf("%s.connectionStringFile %q must contain a valid mongodb:// or mongodb+srv:// connection string", section, path)
 	}
