@@ -154,7 +154,9 @@ func configureCommandTree(cmd *ucli.Command, path []string) {
 	}
 
 	cmd.ArgValidator = rejectPositionalArgs
-	cmd.Action = unimplementedAction
+	if cmd.Action == nil {
+		cmd.Action = unimplementedAction
+	}
 }
 
 func applyCommonCommandConfig(cmd *ucli.Command) {
@@ -162,7 +164,6 @@ func applyCommonCommandConfig(cmd *ucli.Command) {
 
 	cmd.HideVersion = true
 	cmd.HideHelpCommand = true
-	cmd.Flags = nil
 	// Stop flag parsing at the first positional token so trailing flags like
 	// "firesync foo --help" or "firesync help sync --help" fail as usage errors.
 	cmd.StopOnNthArg = &stopAfterFirstArg

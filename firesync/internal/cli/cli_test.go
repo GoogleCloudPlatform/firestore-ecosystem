@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -307,7 +309,6 @@ func TestAllCommands_ExposeOnlyHelpFlagAndRejectVersionFlags(t *testing.T) {
 		{"sync", "status"},
 		{"sync", "reset"},
 		{"verify"},
-		{"verify", "start"},
 		{"verify", "stop"},
 		{"verify", "status"},
 		{"dlq"},
@@ -371,7 +372,6 @@ func TestLeafCommands_ReturnErrNotImplementedAndExitRuntime(t *testing.T) {
 		{name: "sync_stop", args: []string{"sync", "stop"}, fullName: "firesync sync stop"},
 		{name: "sync_status", args: []string{"sync", "status"}, fullName: "firesync sync status"},
 		{name: "sync_reset", args: []string{"sync", "reset"}, fullName: "firesync sync reset"},
-		{name: "verify_start", args: []string{"verify", "start"}, fullName: "firesync verify start"},
 		{name: "verify_stop", args: []string{"verify", "stop"}, fullName: "firesync verify stop"},
 		{name: "verify_status", args: []string{"verify", "status"}, fullName: "firesync verify status"},
 		{name: "dlq_status", args: []string{"dlq", "status"}, fullName: "firesync dlq status"},
@@ -652,4 +652,107 @@ func TestExitCode_Contract(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVerifyStartCommand(t *testing.T) {
+	t.Parallel()
+
+	t.Run("help_exposes_config_and_help_flags_and_rejects_version", func(t *testing.T) {
+		t.Parallel()
+
+		code, out, errOut := executeCLI(t, "verify", "start", "--help")
+		if code != cli.ExitCodeOK {
+			t.Fatalf("Execute(verify start --help) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeOK, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("Execute(verify start --help) stderr = %q, want empty", errOut)
+		}
+		for _, want := range []string{"--config", "-c", "--help, -h"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("verify start --help missing %q:\n%s", want, out)
+			}
+		}
+
+		for _, versionFlag := range []string{"-v", "--version"} {
+			vCode, vOut, vErr := executeCLI(t, "verify", "start", versionFlag)
+			if vCode != cli.ExitCodeUsage {
+				t.Errorf("Execute(verify start %s) exit code = %d, want %d", versionFlag, vCode, cli.ExitCodeUsage)
+			}
+			if vOut != "" {
+				t.Errorf("Execute(verify start %s) stdout = %q, want empty", versionFlag, vOut)
+			}
+			assertSingleLineStderr(t, vErr, "firesync:")
+		}
+	})
+
+	t.Run("whitespace_config_returns_usage_error", func(t *testing.T) {
+		t.Parallel()
+
+		code, out, errOut := executeCLI(t, "verify", "start", "--config", "   \t ")
+		if code != cli.ExitCodeUsage {
+			t.Fatalf("Execute(whitespace --config) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeUsage, errOut)
+		}
+		if out != "" {
+			t.Errorf("stdout = %q, want empty", out)
+		}
+		assertSingleLineStderr(t, errOut, "invalid --config", "whitespace-only")
+	})
+
+	t.Run("missing_config_file_returns_runtime_error", func(t *testing.T) {
+		t.Parallel()
+
+		missingPath := filepath.Join(t.TempDir(), "does-not-exist.json")
+		code, out, errOut := executeCLI(t, "verify", "start", "--config", missingPath)
+		if code != cli.ExitCodeRuntime {
+			t.Fatalf("Execute(missing --config) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
+		}
+		if out != "" {
+			t.Errorf("stdout = %q, want empty", out)
+		}
+		assertSingleLineStderr(t, errOut, "failed to load configuration")
+	})
+
+	t.Run("invalid_verify_config_returns_runtime_error", func(t *testing.T) {
+		t.Parallel()
+
+		cfgPath := filepath.Join(t.TempDir(), "bad_verify.json")
+		const badJSON = `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}],"verify":{"samplePercent":101}}`
+		if err := os.WriteFile(cfgPath, []byte(badJSON), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+
+		code, out, errOut := executeCLI(t, "verify", "start", "-c", cfgPath)
+		if code != cli.ExitCodeRuntime {
+			t.Fatalf("Execute(invalid verify config) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
+		}
+		if out != "" {
+			t.Errorf("stdout = %q, want empty", out)
+		}
+		assertSingleLineStderr(t, errOut, "verify.samplePercent")
+	})
+
+	t.Run("valid_config_reaches_not_implemented_stub", func(t *testing.T) {
+		t.Parallel()
+
+		cfgPath := filepath.Join(t.TempDir(), "valid_verify.json")
+		const validJSON = `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}],"verify":{"workers":16,"batchSize":500,"samplePercent":100,"onUnresolvedDlq":"exclude_and_warn"}}`
+		if err := os.WriteFile(cfgPath, []byte(validJSON), 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+
+		var runOut, runErr bytes.Buffer
+		err := cli.Run(t.Context(), []string{"verify", "start", "--config", cfgPath}, &runOut, &runErr)
+		if !errors.Is(err, cli.ErrNotImplemented) {
+			t.Fatalf("Run(verify start --config valid) err = %v, want errors.Is(_, cli.ErrNotImplemented)", err)
+		}
+
+		code, out, errOut := executeCLI(t, "verify", "start", "-c", cfgPath)
+		if code != cli.ExitCodeRuntime {
+			t.Fatalf("Execute(verify start -c valid) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
+		}
+		if out != "" {
+			t.Errorf("stdout = %q, want empty", out)
+		}
+		assertSingleLineStderr(t, errOut, "firesync verify start", cli.ErrNotImplemented.Error())
+	})
 }
