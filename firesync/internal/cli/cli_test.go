@@ -730,29 +730,24 @@ func TestVerifyStartCommand(t *testing.T) {
 		}
 		assertSingleLineStderr(t, errOut, "verify.samplePercent")
 	})
+}
 
-	t.Run("valid_config_reaches_not_implemented_stub", func(t *testing.T) {
-		t.Parallel()
+func TestVerifyStartCommand_RunsVerifier(t *testing.T) {
+	t.Chdir(t.TempDir())
 
-		cfgPath := filepath.Join(t.TempDir(), "valid_verify.json")
-		const validJSON = `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}],"verify":{"workers":16,"batchSize":500,"samplePercent":100,"onUnresolvedDlq":"exclude_and_warn"}}`
-		if err := os.WriteFile(cfgPath, []byte(validJSON), 0o600); err != nil {
-			t.Fatalf("os.WriteFile: %v", err)
-		}
+	cfgPath := filepath.Join(t.TempDir(), "valid_verify.json")
+	const validJSON = `{"databasePairs":[{"source":{"connectionString":"mongodb://localhost:27017?tls=true","database":"src"},"target":{"connectionString":"mongodb://localhost:27018?tls=true","database":"dst"}}],"verify":{"workers":16,"batchSize":500,"samplePercent":100,"onUnresolvedDlq":"exclude_and_warn"}}`
+	if err := os.WriteFile(cfgPath, []byte(validJSON), 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
 
-		var runOut, runErr bytes.Buffer
-		err := cli.Run(t.Context(), []string{"verify", "start", "--config", cfgPath}, &runOut, &runErr)
-		if !errors.Is(err, cli.ErrNotImplemented) {
-			t.Fatalf("Run(verify start --config valid) err = %v, want errors.Is(_, cli.ErrNotImplemented)", err)
-		}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
-		code, out, errOut := executeCLI(t, "verify", "start", "-c", cfgPath)
-		if code != cli.ExitCodeRuntime {
-			t.Fatalf("Execute(verify start -c valid) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
-		}
-		if out != "" {
-			t.Errorf("stdout = %q, want empty", out)
-		}
-		assertSingleLineStderr(t, errOut, "firesync verify start", cli.ErrNotImplemented.Error())
-	})
+	var stdout, stderr bytes.Buffer
+	code := cli.Execute(ctx, []string{"verify", "start", "-c", cfgPath}, &stdout, &stderr)
+	if code != cli.ExitCodeRuntime {
+		t.Fatalf("Execute(verify start, canceled ctx) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, stderr.String())
+	}
+	assertSingleLineStderr(t, stderr.String(), "verification completed with status INCOMPLETE")
 }

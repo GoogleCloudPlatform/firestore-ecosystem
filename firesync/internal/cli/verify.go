@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tools/verify"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	ucli "github.com/urfave/cli/v3"
 )
 
@@ -60,8 +62,22 @@ func runVerifyStart(ctx context.Context, cmd *ucli.Command) error {
 	if strings.TrimSpace(cfgPath) == "" {
 		return usageErrorf("invalid --%s: path must not be whitespace-only", flagConfig)
 	}
-	if _, err := config.LoadConfig(cfgPath); err != nil {
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
-	return unimplementedAction(ctx, cmd)
+
+	log := logger.New()
+	log.SetOutput(cmd.Root().Writer)
+
+	v := verify.New(cfg, verify.OptionsFromConfig(cfg), log)
+	summary, err := v.Run(ctx)
+	if err != nil {
+		return err
+	}
+	if summary.Status != verify.StatusMatch {
+		return fmt.Errorf("verification completed with status %s (missing_in_target=%d, extra_in_target=%d)",
+			summary.Status, summary.TotalMissingInTarget, summary.TotalExtraInTarget)
+	}
+	return nil
 }
