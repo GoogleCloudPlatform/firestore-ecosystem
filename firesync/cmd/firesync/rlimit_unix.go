@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux || darwin || openbsd || netbsd || solaris
+//go:build !v1cli && (linux || darwin || openbsd || netbsd || solaris)
 
 package main
 
