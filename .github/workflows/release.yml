@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Packages and publishes source-only GitHub Releases for individual tools in this
+# monorepo whenever a tool-scoped SemVer tag (for example, firesync/v0.2.0) is
+# pushed to a commit on main. No precompiled binaries are attached.
 name: Source Release
 
 on:
@@ -40,6 +43,9 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT_SHA="$(git rev-parse HEAD)"
+          # "identical" means the tag points at main's tip; "behind" means it points
+          # at an earlier commit already merged into main. Reject commits only on
+          # unmerged branches ("ahead" or "diverged").
           COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" --jq '.status')"
           if [ "$COMPARE_STATUS" != "identical" ] && [ "$COMPARE_STATUS" != "behind" ]; then
             echo "Tagged commit $COMMIT_SHA is not on main (compare status: $COMPARE_STATUS)." >&2
@@ -49,11 +55,15 @@ jobs:
       - name: Validate tag and package source archives
         id: package
         env:
+          # Force ASCII collation so regex ranges like [a-z0-9] are locale-independent.
           LC_ALL: C
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
+          # Enforce tool-scoped SemVer 2.0.0 tags (<tool>/vMAJOR.MINOR.PATCH[-prerelease]).
+          # Build metadata (+...) is intentionally disallowed so tag names map cleanly
+          # to archive filenames and Go version strings.
           SEMVER_CORE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
           SEMVER_PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
           SEMVER_TAG_REGEX="^[a-z0-9][a-z0-9-]*/v${SEMVER_CORE}(-${SEMVER_PRERELEASE_ID}(\.${SEMVER_PRERELEASE_ID})*)?$"
@@ -66,11 +76,14 @@ jobs:
           TOOL="${TAG_NAME%%/*}"
           VERSION="${TAG_NAME#*/}"
 
+          # Any tag carrying a SemVer prerelease suffix (for example, v0.2.0-rc.1)
+          # is published as a GitHub prerelease rather than the latest stable release.
           IS_PRERELEASE="false"
           if [[ "$VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
 
+          # Block non-tool directories from being packaged as standalone releases.
           if [ "$TOOL" = "test-infra" ] || [ "$TOOL" = ".github" ] || [ ! -d "$TOOL" ]; then
             echo "Tag tool directory '$TOOL' is not a valid releasable tool." >&2
             exit 1
@@ -84,12 +97,15 @@ jobs:
           rm -rf "$STAGE_BASE" "$DIST_DIR"
           mkdir -p "$STAGE_DIR/$TOOL" "$DIST_DIR"
 
+          # Include top-level repository docs and license alongside the tool source.
           for doc in LICENSE README.md CONTRIBUTING.md SECURITY.md; do
             if [ -f "$doc" ]; then
               cp "$doc" "$STAGE_DIR/"
             fi
           done
 
+          # Stage the tool directory while excluding E2E test suites and git metadata
+          # so release archives stay focused on the standalone customer-buildable tool.
           tar -cf - \
             --exclude='./e2e' \
             --exclude='./e2e/*' \
@@ -97,30 +113,52 @@ jobs:
             --exclude='./.git/*' \
             -C "$TOOL" . | tar -xf - -C "$STAGE_DIR/$TOOL"
 
-          # Stamp the tagged release version into internal/version/version.go when present
-          # so builds from source archives report the exact release version without -ldflags.
+          # Stamp the tagged release version into the staged copy of version.go so
+          # users compiling a release tarball with plain `go build` (outside git or
+          # the Go module proxy, where debug.ReadBuildInfo reports "(devel)") still
+          # emit the exact release version without needing manual -ldflags.
           VERSION_FILE="$STAGE_DIR/$TOOL/internal/version/version.go"
+
+          # Fail closed for firesync so a moved or renamed version file cannot
+          # silently ship archives whose binaries fall back to "dev".
           if [ "$TOOL" = "firesync" ] && [ ! -f "$VERSION_FILE" ]; then
             echo "Expected version file missing for $TOOL: $VERSION_FILE" >&2
             exit 1
           fi
+
           if [ -f "$VERSION_FILE" ]; then
+            # Refuse symlinks before editing in place so sed cannot write outside STAGE_DIR.
             if [ -L "$VERSION_FILE" ]; then
               echo "Refusing to stamp symlinked version file: $VERSION_FILE" >&2
               exit 1
             fi
+
+            # Strip the tag's leading "v" (for example, "v0.2.0" -> "0.2.0") to match
+            # the bare SemVer format expected in metadata and -ldflags overrides.
             RELEASE_VERSION="${VERSION#v}"
+
+            # Require an exact single-line match on the ungrouped var declaration so
+            # unexpected source changes fail the release instead of rewriting nothing
+            # or modifying unrelated lines.
             VERSION_LINE_REGEX='^var Version = (defaultVersion|"[^"]*")$'
             MATCH_COUNT="$(grep -Ec "$VERSION_LINE_REGEX" "$VERSION_FILE" || true)"
             if [ "$MATCH_COUNT" -ne 1 ]; then
               echo "Expected exactly 1 'var Version = ...' declaration in $VERSION_FILE (found $MATCH_COUNT)" >&2
               exit 1
             fi
+
+            # Use '#' as the sed delimiter because VERSION_LINE_REGEX contains '|'.
+            # RELEASE_VERSION is already restricted to [0-9A-Za-z.-] by SEMVER_TAG_REGEX.
             sed -i -E "s#${VERSION_LINE_REGEX}#var Version = \"${RELEASE_VERSION}\"#" "$VERSION_FILE"
+
+            # Confirm the exact stamped line landed on disk.
             if ! grep -Fxq "var Version = \"${RELEASE_VERSION}\"" "$VERSION_FILE"; then
               echo "Failed to stamp release version ${RELEASE_VERSION} into $VERSION_FILE" >&2
               exit 1
             fi
+
+            # Verify the stamped file remains valid, gofmt-clean Go source when gofmt
+            # is available on the runner image.
             if command -v gofmt >/dev/null 2>&1; then
               gofmt -e "$VERSION_FILE" >/dev/null
               if [ -n "$(gofmt -s -l "$VERSION_FILE")" ]; then
@@ -130,6 +168,7 @@ jobs:
             fi
           fi
 
+          # Package source tar.gz and zip archives along with SHA-256 checksums.
           tar -czf "$DIST_DIR/${ARCHIVE_PREFIX}-src.tar.gz" -C "$STAGE_BASE" "$ARCHIVE_PREFIX"
           (cd "$STAGE_BASE" && zip -rq "$DIST_DIR/${ARCHIVE_PREFIX}-src.zip" "$ARCHIVE_PREFIX")
           (cd "$DIST_DIR" && sha256sum "${ARCHIVE_PREFIX}-src.tar.gz" "${ARCHIVE_PREFIX}-src.zip" > "${ARCHIVE_PREFIX}-SHA256SUMS.txt")
@@ -145,6 +184,9 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Defense-in-depth gate before publishing: reject env/key files, compiled
+          # binaries, and embedded private keys or service-account JSON so every
+          # release stays strictly source-only and credential-free.
           while IFS= read -r -d '' f; do
             case "$f" in
               *.env|*.env.*|*.pem|*.key|*.p12|*.pfx)
@@ -177,6 +219,8 @@ jobs:
           IS_PRERELEASE: ${{ steps.package.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          # Explicitly document the version.go stamp in the release notes so anyone
+          # comparing the packaged archive against the raw git tag expects that diff.
           release_args=(
             "$TAG_NAME"
             "$DIST_DIR"/*
