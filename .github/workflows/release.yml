@@ -97,6 +97,39 @@ jobs:
             --exclude='./.git/*' \
             -C "$TOOL" . | tar -xf - -C "$STAGE_DIR/$TOOL"
 
+          # Stamp the tagged release version into internal/version/version.go when present
+          # so builds from source archives report the exact release version without -ldflags.
+          VERSION_FILE="$STAGE_DIR/$TOOL/internal/version/version.go"
+          if [ "$TOOL" = "firesync" ] && [ ! -f "$VERSION_FILE" ]; then
+            echo "Expected version file missing for $TOOL: $VERSION_FILE" >&2
+            exit 1
+          fi
+          if [ -f "$VERSION_FILE" ]; then
+            if [ -L "$VERSION_FILE" ]; then
+              echo "Refusing to stamp symlinked version file: $VERSION_FILE" >&2
+              exit 1
+            fi
+            RELEASE_VERSION="${VERSION#v}"
+            VERSION_LINE_REGEX='^var Version = (defaultVersion|"[^"]*")$'
+            MATCH_COUNT="$(grep -Ec "$VERSION_LINE_REGEX" "$VERSION_FILE" || true)"
+            if [ "$MATCH_COUNT" -ne 1 ]; then
+              echo "Expected exactly 1 'var Version = ...' declaration in $VERSION_FILE (found $MATCH_COUNT)" >&2
+              exit 1
+            fi
+            sed -i -E "s#${VERSION_LINE_REGEX}#var Version = \"${RELEASE_VERSION}\"#" "$VERSION_FILE"
+            if ! grep -Fxq "var Version = \"${RELEASE_VERSION}\"" "$VERSION_FILE"; then
+              echo "Failed to stamp release version ${RELEASE_VERSION} into $VERSION_FILE" >&2
+              exit 1
+            fi
+            if command -v gofmt >/dev/null 2>&1; then
+              gofmt -e "$VERSION_FILE" >/dev/null
+              if [ -n "$(gofmt -s -l "$VERSION_FILE")" ]; then
+                echo "Stamped version file is not gofmt-clean: $VERSION_FILE" >&2
+                exit 1
+              fi
+            fi
+          fi
+
           tar -czf "$DIST_DIR/${ARCHIVE_PREFIX}-src.tar.gz" -C "$STAGE_BASE" "$ARCHIVE_PREFIX"
           (cd "$STAGE_BASE" && zip -rq "$DIST_DIR/${ARCHIVE_PREFIX}-src.zip" "$ARCHIVE_PREFIX")
           (cd "$DIST_DIR" && sha256sum "${ARCHIVE_PREFIX}-src.tar.gz" "${ARCHIVE_PREFIX}-src.zip" > "${ARCHIVE_PREFIX}-SHA256SUMS.txt")
@@ -148,7 +181,7 @@ jobs:
             "$TAG_NAME"
             "$DIST_DIR"/*
             --title "$TAG_NAME"
-            --notes "Source-only distribution for \`$TAG_NAME\`. Build from source following the tool README; no precompiled binaries are included."
+            --notes "Source-only distribution for \`$TAG_NAME\`. Build from source following the tool README; no precompiled binaries are included. Note: \`internal/version/version.go\` (when present) is stamped with \`$TAG_NAME\` during archive packaging."
             --generate-notes
           )
           if [ "$IS_PRERELEASE" = "true" ]; then

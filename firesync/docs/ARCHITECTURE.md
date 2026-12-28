@@ -109,6 +109,7 @@ What to know:
 firesync/
 ├── cmd/firesync/        # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
 ├── internal/state/      # Shared state directory constants, normalization, creation helpers, and legacy root-state checks
+├── internal/version/    # FireSync version resolution for target handshake metadata
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
 ├── pkg/logger/          # Logging

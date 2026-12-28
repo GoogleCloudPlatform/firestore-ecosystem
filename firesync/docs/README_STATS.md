@@ -388,6 +388,7 @@ On non-dry-run runs (defaulting to `<stateDir>/metrics.json`, or `.firesync/metr
 - Zero connection strings, passwords, OAuth tokens, collection names, or customer document payloads appear anywhere in `/status` or the status file (`metrics.json` / `-metrics-file`).
 - No `/debug/pprof` or config inspection endpoints are exposed.
 - Status files are written atomically via `os.CreateTemp` (`0600` owner-only permissions on Unix) + `os.Rename`.
+- On target connections, FireSync sets the standard MongoDB handshake `appName` (`client.application.name`) to `goog-firesync/<version>/m=<mode>`, where `<version>` is the stamped release version (or `dev` on unreleased builds) and `<mode>` is a short code: `bf` (`backfill-only`), `cdc` (`cdc-only`), `dry` (`-dry-run`), `dlq` (`retry-dlq`), or `idx` (`indexOnly` runs and async index builds). Any user-supplied `?appName=` value is preserved comma-delimited within MongoDB's 128-byte limit (keeping `key=value` options intact ahead of plain labels). Source connections (including `capture-resume-token`) leave `appName` untouched, and FireSync makes no outbound telemetry calls to external endpoints.
 
 ### Operational Recipes
 

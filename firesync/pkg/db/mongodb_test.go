@@ -213,7 +213,7 @@ func TestBuildClientOptions_EnforcesTLS12Minimum(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := buildClientOptions(tc.uri, 1, 4, 10*time.Second, tc.socketTimeout, nil)
+			opts := buildClientOptions(tc.uri, 1, 4, 10*time.Second, tc.socketTimeout, nil, "")
 			if err := opts.Validate(); err != nil {
 				t.Fatalf("opts.Validate() error = %v", err)
 			}
