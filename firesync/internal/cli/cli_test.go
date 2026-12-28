@@ -747,6 +747,9 @@ func TestLeafCommands_JSONMode_EmitNotImplementedEnvelope(t *testing.T) {
 	t.Parallel()
 
 	for _, cmd := range leafCommands {
+		if cmd.group == "verify" && cmd.leaf == "start" {
+			continue
+		}
 		wantCmd := cmd.group + " " + cmd.leaf
 		wantFullName := "firesync " + wantCmd
 
@@ -969,7 +972,7 @@ func TestHelpAndBareParents_WithJSONFlag_RenderCanonicalHelp(t *testing.T) {
 func TestVerifyStartCommand(t *testing.T) {
 	t.Parallel()
 
-	t.Run("help_exposes_config_and_help_flags_and_rejects_version", func(t *testing.T) {
+	t.Run("help_exposes_only_config_and_help_flags_and_rejects_version", func(t *testing.T) {
 		t.Parallel()
 
 		code, out, errOut := executeCLI(t, "verify", "start", "--help")
@@ -979,10 +982,30 @@ func TestVerifyStartCommand(t *testing.T) {
 		if errOut != "" {
 			t.Fatalf("Execute(verify start --help) stderr = %q, want empty", errOut)
 		}
-		for _, want := range []string{"--config", "-c", "--help, -h"} {
-			if !strings.Contains(out, want) {
-				t.Errorf("verify start --help missing %q:\n%s", want, out)
-			}
+
+		globalHeader := "GLOBAL OPTIONS:\n"
+		globalIdx := strings.Index(out, globalHeader)
+		if globalIdx == -1 {
+			t.Fatalf("verify start --help missing GLOBAL OPTIONS section:\n%s", out)
+		}
+		optionsHeader := "OPTIONS:\n"
+		optionsIdx := strings.Index(out, optionsHeader)
+		if optionsIdx == -1 || optionsIdx > globalIdx {
+			t.Fatalf("verify start --help missing OPTIONS section before GLOBAL OPTIONS:\n%s", out)
+		}
+		optionLines := strings.Split(strings.TrimSpace(out[optionsIdx+len(optionsHeader):globalIdx]), "\n")
+		if len(optionLines) != 2 {
+			t.Fatalf("verify start --help OPTIONS lines = %q, want exactly 2 lines (--config and --help)", optionLines)
+		}
+		if !strings.Contains(optionLines[0], "--config") || !strings.Contains(optionLines[0], "-c") {
+			t.Errorf("first option line = %q, want --config/-c", optionLines[0])
+		}
+		if !strings.HasPrefix(strings.TrimSpace(optionLines[1]), "--help, -h") {
+			t.Errorf("second option line = %q, want --help, -h", optionLines[1])
+		}
+		globalBody := strings.TrimSpace(out[globalIdx+len(globalHeader):])
+		if !strings.HasPrefix(globalBody, "--json") || strings.Contains(globalBody, "\n") {
+			t.Errorf("GLOBAL OPTIONS = %q, want single line with --json only", globalBody)
 		}
 
 		for _, versionFlag := range []string{"-v", "--version"} {
@@ -997,17 +1020,67 @@ func TestVerifyStartCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("whitespace_config_returns_usage_error", func(t *testing.T) {
+	t.Run("missing_required_config_flag_returns_usage_error", func(t *testing.T) {
 		t.Parallel()
 
-		code, out, errOut := executeCLI(t, "verify", "start", "--config", "   \t ")
+		code, out, errOut := executeCLI(t, "verify", "start")
 		if code != cli.ExitCodeUsage {
-			t.Fatalf("Execute(whitespace --config) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeUsage, errOut)
+			t.Fatalf("Execute(verify start) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeUsage, errOut)
 		}
 		if out != "" {
 			t.Errorf("stdout = %q, want empty", out)
 		}
-		assertSingleLineStderr(t, errOut, "invalid --config", "whitespace-only")
+		assertSingleLineStderr(t, errOut, "firesync:", "config")
+	})
+
+	t.Run("empty_or_whitespace_config_returns_usage_error", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{name: "empty", val: ""},
+			{name: "whitespace", val: "   \t "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				code, out, errOut := executeCLI(t, "verify", "start", "--config", tc.val)
+				if code != cli.ExitCodeUsage {
+					t.Fatalf("Execute(--config %q) exit code = %d, want %d; stderr = %q", tc.val, code, cli.ExitCodeUsage, errOut)
+				}
+				if out != "" {
+					t.Errorf("stdout = %q, want empty", out)
+				}
+				assertSingleLineStderr(t, errOut, "invalid --config", "empty or whitespace-only")
+			})
+		}
+	})
+
+	t.Run("missing_config_value_and_extra_positional_args_return_usage_error", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "missing_value", args: []string{"verify", "start", "--config"}},
+			{name: "trailing_positional_arg", args: []string{"verify", "start", "--config", "config.json", "extra"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				code, out, errOut := executeCLI(t, tc.args...)
+				if code != cli.ExitCodeUsage {
+					t.Fatalf("Execute(%q) exit code = %d, want %d; stderr = %q", tc.args, code, cli.ExitCodeUsage, errOut)
+				}
+				if out != "" {
+					t.Errorf("stdout = %q, want empty", out)
+				}
+				assertSingleLineStderr(t, errOut, "firesync:")
+			})
+		}
 	})
 
 	t.Run("missing_config_file_returns_runtime_error", func(t *testing.T) {
@@ -1066,5 +1139,14 @@ func TestVerifyStartCommand(t *testing.T) {
 			t.Errorf("stdout = %q, want empty", out)
 		}
 		assertSingleLineStderr(t, errOut, "firesync verify start", cli.ErrNotImplemented.Error())
+
+		jCode, jOut, jErr := executeCLI(t, "--json", "verify", "start", "-c", cfgPath)
+		if jCode != cli.ExitCodeRuntime {
+			t.Fatalf("Execute(--json verify start -c valid) exit code = %d, want %d; stderr = %q", jCode, cli.ExitCodeRuntime, jErr)
+		}
+		errDetail := assertJSONErrorEnvelope(t, jOut, jErr, "verify start", output.CodeNotImplemented)
+		if !strings.Contains(errDetail.Message, "firesync verify start") || !strings.Contains(errDetail.Message, cli.ErrNotImplemented.Error()) {
+			t.Errorf("Error.Message = %q, want substrings %q and %q", errDetail.Message, "firesync verify start", cli.ErrNotImplemented.Error())
+		}
 	})
 }

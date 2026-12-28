@@ -98,7 +98,7 @@ type Config struct {
 	// Explicit opt-in required to allow plaintext or weakened-TLS database URIs
 	AllowInsecureTransport bool `json:"allowInsecureTransport,omitempty"`
 
-	// Optional verification configuration (-mode=verify)
+	// Optional verification configuration for firesync verify
 	Verify VerifyConfig `json:"verify,omitzero"`
 }
 
@@ -108,7 +108,7 @@ const (
 	VerifyOnUnresolvedDLQFail           = "fail"
 )
 
-// VerifyConfig holds tuning settings for FireSync's verification mode (-mode=verify).
+// VerifyConfig holds tuning settings for firesync verify.
 // Zero values defer to the verifier package's defaults.
 type VerifyConfig struct {
 	Workers                    int    `json:"workers,omitempty"`                    // Number of concurrent workers verifying partitions in parallel (0 uses verifier default)

@@ -35,10 +35,10 @@ func newVerifyCommand() *ucli.Command {
 				Usage: "Start offline parity verification",
 				Flags: []ucli.Flag{
 					&ucli.StringFlag{
-						Name:    flagConfig,
-						Aliases: []string{"c"},
-						Value:   config.DefaultConfigPath,
-						Usage:   "Path to configuration file",
+						Name:     flagConfig,
+						Aliases:  []string{"c"},
+						Required: true,
+						Usage:    "Path to configuration file",
 					},
 				},
 				Action: runVerifyStart,
@@ -58,7 +58,7 @@ func newVerifyCommand() *ucli.Command {
 func runVerifyStart(ctx context.Context, cmd *ucli.Command) error {
 	cfgPath := cmd.String(flagConfig)
 	if strings.TrimSpace(cfgPath) == "" {
-		return usageErrorf("invalid --%s: path must not be whitespace-only", flagConfig)
+		return usageErrorf("invalid --%s: path must not be empty or whitespace-only", flagConfig)
 	}
 	if _, err := config.LoadConfig(cfgPath); err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)

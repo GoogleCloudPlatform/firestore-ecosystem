@@ -132,3 +132,20 @@ telemetry:
   # Optional file path for periodic atomic JSON telemetry snapshots.
   # When omitted or empty, non-dry-run runs default to "<stateDir>/metrics.json".
   metricsFile: ""
+
+# Optional offline parity verification settings (`firesync verify start`).
+verify:
+  # Number of concurrent workers verifying partitions in parallel (omit for verifier default).
+  workers: 16
+  # Number of documents read and compared per batch (omit for verifier default).
+  batchSize: 500
+  # Upper bound on partitions planned per collection (omit for verifier default).
+  maxPartitionsPerCollection: 128
+  # Target minimum number of documents per partition (omit for verifier default).
+  minDocsPerPartition: 10000
+  # Maximum mismatches to tolerate before stopping early (0 = no limit).
+  maxMismatches: 0
+  # Percentage of documents to compare (0..100; 100 = full compare, 0 = count-only).
+  samplePercent: 100
+  # Behavior when unresolved DLQ records exist: exclude_and_warn (default) | fail.
+  onUnresolvedDlq: exclude_and_warn
