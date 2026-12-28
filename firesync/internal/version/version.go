@@ -12,17 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package version resolves the FireSync semantic version string, supporting
-// release-stamped source archives, -ldflags overrides, and versioned
-// "go install" builds.
+// Package version resolves and validates the FireSync semantic version string.
+//
+// Versioning rules (matching AGENTS.md and .github/workflows/release.yml):
+//   - Valid versions are bare SemVer 2.0.0 strings without "+build" metadata:
+//     MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-<prerelease> (for example,
+//     "0.2.0" or "0.2.0-rc.1").
+//   - A single leading lowercase "v" (as emitted by git tags and Go module
+//     build info) is stripped on input ("v0.2.0" -> "0.2.0").
+//   - Unreleased, dirty ("+dirty"), or non-SemVer builds resolve to "dev".
 package version
 
 import (
+	"regexp"
 	"runtime/debug"
 	"strings"
 )
 
 const defaultVersion = "dev"
+
+// semverRE matches bare SemVer 2.0.0 without "+build" metadata, mirroring the
+// tag validation grammar in .github/workflows/release.yml.
+var semverRE = regexp.MustCompile(
+	`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$`,
+)
 
 // Version is the semantic version of FireSync without a leading "v".
 // Keep this as a single-line ungrouped `var Version = ...` declaration:
@@ -30,50 +43,50 @@ const defaultVersion = "dev"
 // stamps this exact line when packaging source release archives.
 var Version = defaultVersion
 
-// Current returns the normalized FireSync version (without a leading "v" or
-// "+build" metadata), preferring an explicit Version value, then Go module
-// build info, and finally "dev".
+// Current returns the validated bare SemVer string for FireSync, or "dev" for
+// unreleased, dirty, or non-SemVer builds.
 func Current() string {
 	return resolve(Version, debug.ReadBuildInfo)
 }
 
-// resolve picks the most specific available version in priority order:
-//  1. An explicit non-"dev" Version (stamped by release.yml or -ldflags),
-//     e.g. "v0.2.0-rc.1+dirty" -> "0.2.0-rc.1".
-//  2. Go module build info when installed from a versioned tag,
-//     e.g. "go install .../firesync/cmd/firesync@v0.2.0" -> "0.2.0".
-//  3. "dev" for local/unreleased checkouts where build info reports "(devel)".
+// resolve picks the FireSync version in priority order:
+//  1. An explicit Version (stamped by release.yml or -ldflags), when set to
+//     something other than "" or "dev". Invalid/dirty explicit values fall
+//     back directly to "dev" rather than inheriting Go build info.
+//  2. Go module build info when installed from a clean versioned tag
+//     (e.g. "go install .../firesync/cmd/firesync@v0.2.0" -> "0.2.0").
+//  3. "dev" for local, "(devel)", or "+dirty" builds.
 func resolve(explicit string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
-	if v := normalize(explicit); v != "" && v != defaultVersion {
-		return v
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" && trimmed != defaultVersion {
+		if v := Normalize(trimmed); v != "" {
+			return v
+		}
+		return defaultVersion
 	}
 	if readBuildInfo != nil {
 		if info, ok := readBuildInfo(); ok && info != nil {
-			raw := strings.TrimSpace(info.Main.Version)
-			if raw != "" && raw != "(devel)" {
-				if v := normalize(raw); v != "" {
-					return v
-				}
+			if v := Normalize(info.Main.Version); v != "" {
+				return v
 			}
 		}
 	}
 	return defaultVersion
 }
 
-// normalize trims whitespace, drops SemVer "+build" metadata, and strips a
-// single leading "v"/"V" when followed by a digit.
+// Normalize strips whitespace and at most one leading lowercase "v", returning
+// the bare SemVer 2.0.0 string when valid (without "+build" metadata) or ""
+// otherwise.
 //
 // Examples:
 //   - "v0.2.0"            -> "0.2.0"
-//   - "v0.2.0-rc.1+dirty" -> "0.2.0-rc.1"
-//   - "vdev"              -> "vdev"
-func normalize(raw string) string {
-	s := strings.TrimSpace(raw)
-	if before, _, found := strings.Cut(s, "+"); found {
-		s = strings.TrimSpace(before)
-	}
-	if len(s) >= 2 && (s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' {
-		s = s[1:]
+//   - "0.2.0-rc.1"        -> "0.2.0-rc.1"
+//   - "v0.2.0-rc.1+dirty" -> ""
+//   - "(devel)"           -> ""
+func Normalize(raw string) string {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if !semverRE.MatchString(s) {
+		return ""
 	}
 	return s
 }

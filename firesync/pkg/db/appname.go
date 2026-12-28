@@ -16,6 +16,8 @@ package db
 
 import (
 	"strings"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/version"
 )
 
 const (
@@ -54,16 +56,9 @@ const (
 
 // targetAppNameToken builds the FireSync handshake identifier for ver and mode
 // as "goog-firesync/<ver>/m=<mode>" (or "goog-firesync/<ver>" when mode is
-// empty).
+// empty). Invalid or dirty versions fall back to "dev" via version.Normalize.
 func targetAppNameToken(ver string, mode TargetAppMode) string {
-	rawVer := strings.TrimSpace(ver)
-	if before, _, found := strings.Cut(rawVer, "+"); found {
-		rawVer = strings.TrimSpace(before)
-	}
-	if len(rawVer) >= 2 && (rawVer[0] == 'v' || rawVer[0] == 'V') && rawVer[1] >= '0' && rawVer[1] <= '9' {
-		rawVer = rawVer[1:]
-	}
-	v := sanitizeTokenSegment(rawVer, maxAppNameVersionBytes)
+	v := sanitizeTokenSegment(version.Normalize(ver), maxAppNameVersionBytes)
 	if v == "" {
 		v = "dev"
 	}

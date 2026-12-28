@@ -44,8 +44,8 @@ func TestTargetAppNameToken(t *testing.T) {
 			want: "goog-firesync/1.0.1/m=bf",
 		},
 		{
-			name: "strips_leading_v_and_build_metadata",
-			ver:  "v0.2.0-rc.1+dirty",
+			name: "strips_leading_lowercase_v",
+			ver:  "v0.2.0-rc.1",
 			mode: AppModeCDC,
 			want: "goog-firesync/0.2.0-rc.1/m=cdc",
 		},
@@ -56,10 +56,16 @@ func TestTargetAppNameToken(t *testing.T) {
 			want: "goog-firesync/0.2.1-0.20260415123456-abcdef123456/m=bf",
 		},
 		{
-			name: "does_not_strip_v_before_non_digit",
+			name: "dirty_version_defaults_to_dev",
+			ver:  "v0.2.0-rc.1+dirty",
+			mode: AppModeCDC,
+			want: "goog-firesync/dev/m=cdc",
+		},
+		{
+			name: "non_semver_defaults_to_dev",
 			ver:  "vdev",
 			mode: AppModeBackfill,
-			want: "goog-firesync/vdev/m=bf",
+			want: "goog-firesync/dev/m=bf",
 		},
 		{
 			name: "empty_version_defaults_to_dev",
@@ -74,10 +80,10 @@ func TestTargetAppNameToken(t *testing.T) {
 			want: "goog-firesync/1.0.0",
 		},
 		{
-			name: "strips_delimiters_from_version_and_mode",
+			name: "strips_delimiters_from_mode_and_rejects_invalid_version",
 			ver:  "1.0.0|,; ",
 			mode: TargetAppMode("bf,bad|x"),
-			want: "goog-firesync/1.0.0/m=bfbadx",
+			want: "goog-firesync/dev/m=bfbadx",
 		},
 	}
 

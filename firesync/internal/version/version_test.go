@@ -43,10 +43,16 @@ func TestResolve(t *testing.T) {
 			want:      "1.2.3",
 		},
 		{
-			name:      "explicit_prerelease_and_build_meta_stripped",
-			explicit:  "v0.2.0-rc.1+dirty",
+			name:      "explicit_prerelease_accepted",
+			explicit:  "v0.2.0-rc.1",
 			buildInfo: noBuildInfo,
 			want:      "0.2.0-rc.1",
+		},
+		{
+			name:      "explicit_build_metadata_rejected_to_dev",
+			explicit:  "v0.2.0-rc.1+dirty",
+			buildInfo: buildInfoWith("v0.1.0"),
+			want:      "dev",
 		},
 		{
 			name:      "dev_falls_back_to_module_tag",
@@ -55,10 +61,10 @@ func TestResolve(t *testing.T) {
 			want:      "0.2.0",
 		},
 		{
-			name:      "empty_falls_back_to_module_tag_and_strips_build_meta",
+			name:      "dirty_module_build_info_returns_dev",
 			explicit:  "",
 			buildInfo: buildInfoWith("v0.2.0+dirty"),
-			want:      "0.2.0",
+			want:      "dev",
 		},
 		{
 			name:      "preserves_go_pseudo_version_from_build_info",
@@ -67,16 +73,22 @@ func TestResolve(t *testing.T) {
 			want:      "0.2.1-0.20260415123456-abcdef123456",
 		},
 		{
-			name:      "does_not_strip_v_before_non_digit",
+			name:      "non_semver_explicit_rejected_to_dev",
 			explicit:  "vdev",
 			buildInfo: buildInfoWith("v0.2.0"),
-			want:      "vdev",
+			want:      "dev",
 		},
 		{
-			name:      "does_not_double_strip_vV_prefix",
-			explicit:  "vV1.0.0",
+			name:      "uppercase_V_prefix_rejected_to_dev",
+			explicit:  "V1.0.0",
 			buildInfo: noBuildInfo,
-			want:      "vV1.0.0",
+			want:      "dev",
+		},
+		{
+			name:      "leading_zero_in_semver_rejected_to_dev",
+			explicit:  "0.02.0",
+			buildInfo: noBuildInfo,
+			want:      "dev",
 		},
 		{
 			name:      "devel_build_info_returns_dev",
@@ -105,9 +117,14 @@ func TestCurrent(t *testing.T) {
 	orig := Version
 	t.Cleanup(func() { Version = orig })
 
-	Version = "v1.2.3+build1"
+	Version = "v1.2.3"
 	if got := Current(); got != "1.2.3" {
 		t.Errorf("Current() with explicit Version = %q, want %q", got, "1.2.3")
+	}
+
+	Version = "v1.2.3+dirty"
+	if got := Current(); got != "dev" {
+		t.Errorf("Current() with dirty Version = %q, want %q", got, "dev")
 	}
 
 	Version = "dev"
