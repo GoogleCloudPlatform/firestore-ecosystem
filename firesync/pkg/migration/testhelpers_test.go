@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -31,19 +30,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongotest"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/db"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/address"
-	"go.mongodb.org/mongo-driver/mongo/description"
-	"go.mongodb.org/mongo-driver/mongo/options"
-	"go.mongodb.org/mongo-driver/x/bsonx/bsoncore"
-	"go.mongodb.org/mongo-driver/x/mongo/driver"
-	"go.mongodb.org/mongo-driver/x/mongo/driver/wiremessage"
 )
 
 type syncLogBuffer struct {
@@ -130,203 +125,82 @@ func (m *mockDLQ) Count() int64     { return atomic.LoadInt64(&m.count) }
 func (m *mockDLQ) FilePath() string { return m.filePath }
 func (m *mockDLQ) Close()           {}
 
-// opMsgHandler handles decoded OP_MSG commands for opMsgMongoDeployment.
-type opMsgHandler func(ctx context.Context, cmdName string, cmd bson.Raw, docSeqLen int) bson.D
+// Bridges to firesync/internal/mongotest so existing pkg/migration/*_test.go
+// files continue compiling without churn while the package is migrated.
+type opMsgHandler = mongotest.Handler
+type mockCollectionOption = mongotest.CollectionOption
 
-// opMsgMongoDeployment is a race-safe, context-aware in-memory driver.Deployment speaking OP_MSG.
-type opMsgMongoDeployment struct {
-	handler opMsgHandler
-	updates chan description.Topology
+type inMemoryMongoDeployment struct {
+	*mongotest.QueueDeployment
 }
 
-func newOpMsgMongoDeployment(handler opMsgHandler) *opMsgMongoDeployment {
-	updates := make(chan description.Topology, 1)
-	updates <- description.Topology{SessionTimeoutMinutes: 30, SessionTimeoutMinutesPtr: &mockSessionTimeout}
-	return &opMsgMongoDeployment{handler: handler, updates: updates}
+func newInMemoryMongoDeployment() *inMemoryMongoDeployment {
+	return &inMemoryMongoDeployment{QueueDeployment: mongotest.NewQueueDeployment()}
 }
 
-func (d *opMsgMongoDeployment) SelectServer(ctx context.Context, _ description.ServerSelector) (driver.Server, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return d, nil
+func (d *inMemoryMongoDeployment) enqueueResponse(resp bson.D) {
+	d.EnqueueResponse(resp)
 }
 
-func (d *opMsgMongoDeployment) Connection(ctx context.Context) (driver.Connection, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &opMsgConn{handler: d.handler}, nil
+type mockBTreeCollection struct {
+	inner      *mongotest.BTreeCollection
+	ids        []any
+	failStage2 bool
 }
 
-func (*opMsgMongoDeployment) Kind() description.TopologyKind         { return description.Single }
-func (*opMsgMongoDeployment) RTTMonitor() driver.RTTMonitor          { return zeroRTTMonitor{} }
-func (*opMsgMongoDeployment) Unsubscribe(*driver.Subscription) error { return nil }
-func (d *opMsgMongoDeployment) Subscribe() (*driver.Subscription, error) {
-	return &driver.Subscription{Updates: d.updates}, nil
+func newMockBTreeCollection(rawIDs []any, failSample, failMidpointProbes bool) *mockBTreeCollection {
+	inner := mongotest.NewBTreeCollection(rawIDs, failSample, failMidpointProbes)
+	return &mockBTreeCollection{
+		inner: inner,
+		ids:   inner.IDs,
+	}
 }
 
-type opMsgConn struct {
-	handler opMsgHandler
-	reply   bson.D
+func (m *mockBTreeCollection) respond(dbName, cmdName string, cmd bson.Raw) bson.D {
+	inner := *m.inner
+	inner.FailStage2 = m.failStage2
+	return inner.Respond(dbName, cmdName, cmd)
 }
-
-func decodeOpMsg(wm []byte) (string, bson.Raw, int, error) {
-	_, _, _, opCode, rem, ok := wiremessage.ReadHeader(wm)
-	if !ok || opCode != wiremessage.OpMsg {
-		return "", nil, 0, errors.New("unsupported wire message opcode")
-	}
-	flags, body, ok := wiremessage.ReadMsgFlags(rem)
-	if !ok {
-		return "", nil, 0, errors.New("malformed OP_MSG flags")
-	}
-	if flags&wiremessage.ChecksumPresent != 0 && len(body) >= 4 {
-		body = body[:len(body)-4]
-	}
-	var cmdRaw bson.Raw
-	var docSeqLen int
-	for len(body) > 0 {
-		stype, next, ok := wiremessage.ReadMsgSectionType(body)
-		if !ok {
-			return "", nil, 0, errors.New("malformed OP_MSG section")
-		}
-		switch stype {
-		case wiremessage.SingleDocument:
-			var doc bsoncore.Document
-			if doc, body, ok = wiremessage.ReadMsgSectionSingleDocument(next); !ok {
-				return "", nil, 0, errors.New("malformed OP_MSG document")
-			}
-			cmdRaw = bson.Raw(doc)
-		case wiremessage.DocumentSequence:
-			var docs []bsoncore.Document
-			if _, docs, body, ok = wiremessage.ReadMsgSectionDocumentSequence(next); !ok {
-				return "", nil, 0, errors.New("malformed OP_MSG sequence")
-			}
-			docSeqLen += len(docs)
-		default:
-			return "", nil, 0, errors.New("unknown OP_MSG section type")
-		}
-	}
-	var cmdName string
-	if elems, err := cmdRaw.Elements(); err == nil && len(elems) > 0 {
-		cmdName = elems[0].Key()
-	}
-	return cmdName, cmdRaw, docSeqLen, nil
-}
-
-func (c *opMsgConn) WriteWireMessage(ctx context.Context, wm []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cmdName, cmdRaw, docSeqLen, err := decodeOpMsg(wm)
-	if err != nil {
-		return err
-	}
-	switch cmdName {
-	case "ping", "endSessions", "killCursors":
-		c.reply = bson.D{{Key: "ok", Value: 1}}
-	default:
-		if c.handler != nil {
-			c.reply = c.handler(ctx, cmdName, cmdRaw, docSeqLen)
-		} else {
-			c.reply = bson.D{{Key: "ok", Value: 1}}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if c.reply == nil {
-		return io.EOF
-	}
-	return nil
-}
-
-func (c *opMsgConn) ReadWireMessage(ctx context.Context) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if c.reply == nil {
-		return nil, errors.New("no mock reply queued")
-	}
-	reply := c.reply
-	c.reply = nil
-
-	resBytes, err := bson.Marshal(reply)
-	if err != nil {
-		return nil, err
-	}
-	var dst []byte
-	idx, dst := wiremessage.AppendHeaderStart(dst, wiremessage.NextRequestID(), 0, wiremessage.OpMsg)
-	dst = wiremessage.AppendMsgFlags(dst, 0)
-	dst = wiremessage.AppendMsgSectionType(dst, wiremessage.SingleDocument)
-	dst = append(dst, resBytes...)
-	return bsoncore.UpdateLength(dst, idx, int32(len(dst[idx:]))), nil
-}
-
-func (*opMsgConn) Description() description.Server { return mockServerDesc }
-func (*opMsgConn) Close() error                    { return nil }
-func (*opMsgConn) ID() string                      { return "opmsg-mock-conn" }
-func (*opMsgConn) ServerConnectionID() *int64      { return nil }
-func (*opMsgConn) DriverConnectionID() uint64      { return 1 }
-func (*opMsgConn) Address() address.Address        { return mockServerDesc.CanonicalAddr }
-func (*opMsgConn) Stale() bool                     { return false }
-func (*opMsgConn) OIDCTokenGenID() uint64          { return 0 }
-func (*opMsgConn) SetOIDCTokenGenID(uint64)        {}
-
-type mockCollectionConfig struct {
-	onSucceeded func(context.Context, *event.CommandSucceededEvent)
-	hasScan     bool
-	scanIDs     []any
-	failGetMore bool
-	onGetMore   func()
-}
-
-type mockCollectionOption func(*mockCollectionConfig)
 
 func withOnSucceeded(fn func(context.Context, *event.CommandSucceededEvent)) mockCollectionOption {
-	return func(c *mockCollectionConfig) { c.onSucceeded = fn }
+	return mongotest.WithOnSucceeded(fn)
 }
 
 func withScanCursor(ids []any, failGetMore bool, onGetMore func()) mockCollectionOption {
-	return func(c *mockCollectionConfig) {
-		c.hasScan, c.scanIDs, c.failGetMore, c.onGetMore = true, ids, failGetMore, onGetMore
-	}
+	return mongotest.WithScanCursor(ids, failGetMore, onGetMore)
 }
 
 func newScanCursorHandler(dbName, collName string, ids []any, failGetMore bool, onGetMore func()) opMsgHandler {
-	store := newMockBTreeCollection(ids, false, false)
-	ns := dbName + "." + collName
-	return func(_ context.Context, cmdName string, cmd bson.Raw, _ int) bson.D {
-		switch cmdName {
-		case "find":
-			if limitVal, hasLimit := cmd.Lookup("limit").AsInt64OK(); !hasLimit || limitVal != 1 {
-				var filter bson.D
-				if fVal, err := cmd.LookupErr("filter"); err == nil {
-					_ = fVal.Unmarshal(&filter)
-				}
-				batch := make([]bson.D, 0, len(store.ids))
-				for _, id := range store.ids {
-					if matchesIDFilter(id, filter) {
-						batch = append(batch, bson.D{{Key: "_id", Value: id}})
-					}
-				}
-				if failGetMore {
-					return bson.D{{Key: "ok", Value: 1}, {Key: "cursor", Value: bson.D{
-						{Key: "id", Value: int64(42)}, {Key: "ns", Value: ns}, {Key: "firstBatch", Value: batch},
-					}}}
-				}
-				return mockFirstBatchCursor(ns, batch)
-			}
-		case "getMore":
-			if onGetMore != nil {
-				onGetMore()
-			}
-			if failGetMore {
-				return mockCommandError(43, "CursorNotFound", "simulated cursor error")
-			}
-		}
-		return store.respond(dbName, cmdName, cmd)
-	}
+	return mongotest.NewScanCursorHandler(dbName, collName, ids, failGetMore, onGetMore)
+}
+
+func mockFirstBatchCursor(ns string, batch []bson.D) bson.D {
+	return mongotest.FirstBatchCursor(ns, batch)
+}
+
+func mockCommandError(code int32, name, msg string) bson.D {
+	return mongotest.CommandError(code, name, msg)
+}
+
+func isMidpointProbeFilter(filter bson.D) bool {
+	return mongotest.IsMidpointProbeFilter(filter)
+}
+
+func parseMockPipeline(cmd bson.Raw) []bson.D {
+	return mongotest.ParsePipeline(cmd)
+}
+
+func matchesIDFilter(id any, filter bson.D) bool {
+	return mongotest.MatchesIDFilter(id, filter)
+}
+
+func mustMakeOID(t *testing.T, sec uint32, procHex10 string, ctr uint32) primitive.ObjectID {
+	t.Helper()
+	return mongotest.MustMakeOID(t, sec, procHex10, ctr)
+}
+
+func getBSONValue(filter bson.D, key, op string) (any, error) {
+	return mongotest.GetBSONValue(filter, key, op)
 }
 
 func closeWithTimeout(fn func(context.Context) error) {
@@ -337,33 +211,12 @@ func closeWithTimeout(fn func(context.Context) error) {
 
 func connectMockClient(t *testing.T, handler opMsgHandler, onStarted func(context.Context, *event.CommandStartedEvent), onSucceeded func(context.Context, *event.CommandSucceededEvent)) *mongo.Client {
 	t.Helper()
-	clientOpts := options.Client()
-	clientOpts.Deployment = newOpMsgMongoDeployment(handler)
-	if onStarted != nil || onSucceeded != nil {
-		clientOpts.SetMonitor(&event.CommandMonitor{
-			Started:   onStarted,
-			Succeeded: onSucceeded,
-		})
-	}
-	client, err := mongo.Connect(t.Context(), clientOpts)
-	if err != nil {
-		t.Fatalf("mongo.Connect(mock) failed: %v", err)
-	}
-	return client
+	return mongotest.ConnectClient(t, handler, onStarted, onSucceeded)
 }
 
 func newMockCollection(t *testing.T, dbName, collName string, handler opMsgHandler, opts ...mockCollectionOption) *mongo.Collection {
 	t.Helper()
-	var cfg mockCollectionConfig
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	if handler == nil && cfg.hasScan {
-		handler = newScanCursorHandler(dbName, collName, cfg.scanIDs, cfg.failGetMore, cfg.onGetMore)
-	}
-	client := connectMockClient(t, handler, nil, cfg.onSucceeded)
-	t.Cleanup(func() { closeWithTimeout(client.Disconnect) })
-	return client.Database(dbName).Collection(collName)
+	return mongotest.NewCollection(t, dbName, collName, handler, opts...)
 }
 
 func newMonitoredMockDB(t *testing.T, dbName string, handler opMsgHandler, onStarted func(context.Context, *event.CommandStartedEvent)) *db.MongoDB {

@@ -16,31 +16,12 @@ package migration
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
-
-func getBSONValue(filter bson.D, key, op string) (any, error) {
-	for _, elem := range filter {
-		if elem.Key == key {
-			subD, ok := elem.Value.(bson.D)
-			if !ok {
-				return nil, fmt.Errorf("value for key %q is not bson.D", key)
-			}
-			for _, subElem := range subD {
-				if subElem.Key == op {
-					return subElem.Value, nil
-				}
-			}
-			return nil, fmt.Errorf("operator %q not found inside key %q", op, key)
-		}
-	}
-	return nil, fmt.Errorf("key %q not found in filter", key)
-}
 
 func TestCollectionPartitioner_FallbackForRegexAndMaxKey(t *testing.T) {
 	oid1, err := primitive.ObjectIDFromHex("60a000000000000000000001")

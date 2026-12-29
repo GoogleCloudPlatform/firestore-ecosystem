@@ -109,6 +109,7 @@ What to know:
 firesync/
 ├── cmd/firesync/                  # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
 ├── internal/bsonutil/             # Canonical BSON type classification, B-tree value ordering, and _id helpers
+├── internal/mongotest/            # Test-only OP_MSG wire harness and in-memory B-tree collection fake
 ├── internal/state/                # Shared state directory constants, normalization, creation helpers, and legacy root-state checks
 ├── internal/tools/sync/partition/ # 5-stage BSON _id range partitioner and present BSON type discovery
 ├── pkg/config/                    # Config file loading, validation, defaults, and the list of modes

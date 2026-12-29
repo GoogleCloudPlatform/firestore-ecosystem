@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/bsonutil"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongotest"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
@@ -36,20 +37,20 @@ func TestBuildTypeScopedPartitionFilters_StringAndNumericIDs(t *testing.T) {
 			t.Fatalf("buildTypeScopedPartitionFilters() len = %d, want 8", len(filters))
 		}
 
-		type0, err := getBSONValue(filters[0], "_id", "$type")
+		type0, err := mongotest.GetBSONValue(filters[0], "_id", "$type")
 		if err != nil || type0 != "string" {
 			t.Fatalf("filter[0] $type = %v (err=%v), want %q", type0, err, "string")
 		}
-		val0, err := getBSONValue(filters[0], "_id", "$lt")
+		val0, err := mongotest.GetBSONValue(filters[0], "_id", "$lt")
 		if err != nil || val0 != "id_0125" {
 			t.Errorf("filter[0] $lt = %v (err=%v), want %q", val0, err, "id_0125")
 		}
 
-		start1, err := getBSONValue(filters[1], "_id", "$gte")
+		start1, err := mongotest.GetBSONValue(filters[1], "_id", "$gte")
 		if err != nil {
 			t.Fatal(err)
 		}
-		end1, err := getBSONValue(filters[1], "_id", "$lt")
+		end1, err := mongotest.GetBSONValue(filters[1], "_id", "$lt")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,7 +58,7 @@ func TestBuildTypeScopedPartitionFilters_StringAndNumericIDs(t *testing.T) {
 			t.Errorf("filter[1] bounds = [%v, %v), want [id_0125, id_0250)", start1, end1)
 		}
 
-		start7, err := getBSONValue(filters[7], "_id", "$gte")
+		start7, err := mongotest.GetBSONValue(filters[7], "_id", "$gte")
 		if err != nil || start7 != "id_0875" {
 			t.Errorf("filter[7] $gte = %v (err=%v), want %q", start7, err, "id_0875")
 		}
@@ -74,22 +75,22 @@ func TestBuildTypeScopedPartitionFilters_StringAndNumericIDs(t *testing.T) {
 			t.Fatalf("buildTypeScopedPartitionFilters() len = %d, want 3", len(filters))
 		}
 
-		val0, err := getBSONValue(filters[0], "_id", "$lt")
+		val0, err := mongotest.GetBSONValue(filters[0], "_id", "$lt")
 		if err != nil || val0 != 40 {
 			t.Errorf("filter[0] $lt = %v (err=%v), want 40", val0, err)
 		}
-		start1, err := getBSONValue(filters[1], "_id", "$gte")
+		start1, err := mongotest.GetBSONValue(filters[1], "_id", "$gte")
 		if err != nil {
 			t.Fatalf("filter[1] $gte error = %v", err)
 		}
-		end1, err := getBSONValue(filters[1], "_id", "$lt")
+		end1, err := mongotest.GetBSONValue(filters[1], "_id", "$lt")
 		if err != nil {
 			t.Fatalf("filter[1] $lt error = %v", err)
 		}
 		if start1 != 40 || end1 != 80 {
 			t.Errorf("filter[1] bounds = [%v, %v), want [40, 80)", start1, end1)
 		}
-		start2, err := getBSONValue(filters[2], "_id", "$gte")
+		start2, err := mongotest.GetBSONValue(filters[2], "_id", "$gte")
 		if err != nil || start2 != 80 {
 			t.Errorf("filter[2] $gte = %v (err=%v), want 80", start2, err)
 		}
@@ -148,23 +149,15 @@ func TestMergeAndDeduplicateSamples_MixedInt64Float64Transitivity(t *testing.T) 
 }
 
 func TestBuildSingleTypeFallbackSlices_PreservesInteriorAnchors(t *testing.T) {
-	makeOID := func(sec uint32, ctr uint32) primitive.ObjectID {
-		oid, err := primitive.ObjectIDFromHex(fmt.Sprintf("%08x1111111111%06x", sec, ctr&0xFFFFFF))
-		if err != nil {
-			t.Fatalf("ObjectIDFromHex failed: %v", err)
-		}
-		return oid
-	}
-
 	// Outlier from 2020 + 59 anchors inside a recent 2026 burst, requesting 128 splits (> len(merged)).
 	// Subdividing existing intervals must keep burst density instead of reverting to linear [2020..2026].
-	oldOID := makeOID(1577836800, 1) // 2020-01-01
+	oldOID := mongotest.MustMakeOID(t, 1577836800, "1111111111", 1) // 2020-01-01
 	const burstStartSec uint32 = 1770000000
 	samples := make([]any, 0, 60)
 	for i := 0; i < 59; i++ {
-		samples = append(samples, makeOID(burstStartSec+uint32(i*60), uint32(i+1)))
+		samples = append(samples, mongotest.MustMakeOID(t, burstStartSec+uint32(i*60), "1111111111", uint32(i+1)))
 	}
-	maxOID := makeOID(burstStartSec+60*60, 999)
+	maxOID := mongotest.MustMakeOID(t, burstStartSec+60*60, "1111111111", 999)
 
 	splits := emitTypeScopedRangeFilters(
 		[]typeBounds{{bsonType: bsonutil.TypeObjectID, minKey: oldOID, maxKey: maxOID}},
@@ -175,11 +168,11 @@ func TestBuildSingleTypeFallbackSlices_PreservesInteriorAnchors(t *testing.T) {
 		t.Fatalf("emitTypeScopedRangeFilters(skewed ObjectId fallback) len = %d, want 128", len(splits))
 	}
 
-	burstFloor := makeOID(burstStartSec, 0)
+	burstFloor := mongotest.MustMakeOID(t, burstStartSec, "1111111111", 0)
 	burstSplits := 0
 	var prevOID primitive.ObjectID
 	for i, s := range splits {
-		if gteVal, err := getBSONValue(s, "_id", "$gte"); err == nil {
+		if gteVal, err := mongotest.GetBSONValue(s, "_id", "$gte"); err == nil {
 			oid := gteVal.(primitive.ObjectID)
 			if i > 1 && bytes.Compare(oid[:], prevOID[:]) <= 0 {
 				t.Fatalf("split %d $gte %s not strictly greater than previous %s", i, oid.Hex(), prevOID.Hex())
@@ -202,7 +195,7 @@ func TestBuildSingleTypeFallbackSlices_PreservesInteriorAnchors(t *testing.T) {
 	}
 	highNumSplits := 0
 	for _, s := range numSplits {
-		if gteVal, err := getBSONValue(s, "_id", "$gte"); err == nil {
+		if gteVal, err := mongotest.GetBSONValue(s, "_id", "$gte"); err == nil {
 			if v, ok := bsonutil.ToInt64(gteVal); ok && v >= 1_000_000 {
 				highNumSplits++
 			}
@@ -217,7 +210,7 @@ func TestBuildSingleTypeFallbackSlices_PreservesInteriorAnchors(t *testing.T) {
 	if len(dateSplits) != 4 {
 		t.Fatalf("buildSingleTypeFallbackSlices(date) len = %d, want 4", len(dateSplits))
 	}
-	if gteVal, err := getBSONValue(dateSplits[2], "_id", "$gte"); err != nil || gteVal != primitive.DateTime(1_000_000_000) {
+	if gteVal, err := mongotest.GetBSONValue(dateSplits[2], "_id", "$gte"); err != nil || gteVal != primitive.DateTime(1_000_000_000) {
 		t.Errorf("dateSplits[2] $gte = %v (err=%v), want exact anchor 1000000000", gteVal, err)
 	}
 
@@ -226,7 +219,7 @@ func TestBuildSingleTypeFallbackSlices_PreservesInteriorAnchors(t *testing.T) {
 	if len(tsSplits) != 4 {
 		t.Fatalf("buildSingleTypeFallbackSlices(timestamp) len = %d, want 4", len(tsSplits))
 	}
-	if gteVal, err := getBSONValue(tsSplits[2], "_id", "$gte"); err != nil || gteVal != (primitive.Timestamp{T: 1_000_000, I: 1}) {
+	if gteVal, err := mongotest.GetBSONValue(tsSplits[2], "_id", "$gte"); err != nil || gteVal != (primitive.Timestamp{T: 1_000_000, I: 1}) {
 		t.Errorf("tsSplits[2] $gte = %v (err=%v), want exact anchor {T:1000000 I:1}", gteVal, err)
 	}
 
@@ -245,12 +238,12 @@ func TestProbedNumberSlices_ContiguousAndExactInt64(t *testing.T) {
 	}
 
 	for i, s := range slices {
-		if _, modErr := getBSONValue(s, "_id", "$mod"); modErr == nil {
+		if _, modErr := mongotest.GetBSONValue(s, "_id", "$mod"); modErr == nil {
 			t.Fatalf("slice %d unexpectedly used $mod: %v", i, s)
 		}
 	}
 
-	end0, err := getBSONValue(slices[0], "_id", "$lt")
+	end0, err := mongotest.GetBSONValue(slices[0], "_id", "$lt")
 	if err != nil {
 		t.Fatalf("missing $lt on slice 0: %v", err)
 	}
