@@ -1,0 +1,7 @@
+Job Inspection  [job-42]
+==========================================================================
+Summary
+  Job ID           : job-42
+  State            : [READY]
+  Query            : count > 0 && count < 100
+  Progress         : [██████░░░░░░░░░░░░░░░░░░]  25.0% (1,250 / 5,000 items)
