@@ -18,21 +18,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/bsonutil"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongotest"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
-
-func makeTestOID(t *testing.T, sec uint32, proc string, ctr uint32) primitive.ObjectID {
-	t.Helper()
-	oid, err := primitive.ObjectIDFromHex(fmt.Sprintf("%08x%s%06x", sec, proc, ctr&0xFFFFFF))
-	if err != nil {
-		t.Fatalf("ObjectIDFromHex failed: %v", err)
-	}
-	return oid
-}
 
 func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 	procs := []string{
@@ -41,16 +32,16 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 	}
 
 	t.Run("discovers_tail_burst_within_probe_cap", func(t *testing.T) {
-		minID := makeTestOID(t, 1000, procs[0], 1)
+		minID := mongotest.MustMakeOID(t, 1000, procs[0], 1)
 		sampled := make([]primitive.ObjectID, 0, 20)
 		for i := 0; i < 20; i++ {
-			sampled = append(sampled, makeTestOID(t, uint32(1000+i), procs[i%len(procs)], uint32(i+1)))
+			sampled = append(sampled, mongotest.MustMakeOID(t, uint32(1000+i), procs[i%len(procs)], uint32(i+1)))
 		}
-		maxID := makeTestOID(t, 5000, procs[9], 999)
+		maxID := mongotest.MustMakeOID(t, 5000, procs[9], 999)
 
 		tailTree := make([]primitive.ObjectID, 0, 200)
 		for i := 0; i < 200; i++ {
-			tailTree = append(tailTree, makeTestOID(t, uint32(4000+i*5), procs[i%len(procs)], uint32(100+i)))
+			tailTree = append(tailTree, mongotest.MustMakeOID(t, uint32(4000+i*5), procs[i%len(procs)], uint32(100+i)))
 		}
 
 		var midpointCalls int
@@ -91,11 +82,11 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 			t.Errorf("midpointCalls = %d, want in [1, %d]", midpointCalls, maxObjectIDGapProbes)
 		}
 
-		tailThreshold := makeTestOID(t, 4000, "0000000000", 0)
+		tailThreshold := mongotest.MustMakeOID(t, 4000, "0000000000", 0)
 		tailSplits := 0
 		var prev primitive.ObjectID
 		for i, f := range splits {
-			if gteVal, err := getBSONValue(f, "_id", "$gte"); err == nil {
+			if gteVal, err := mongotest.GetBSONValue(f, "_id", "$gte"); err == nil {
 				oid := gteVal.(primitive.ObjectID)
 				if i > 1 && bytes.Compare(oid[:], prev[:]) <= 0 {
 					t.Fatalf("split %d $gte %s not strictly greater than previous %s", i, oid.Hex(), prev.Hex())
@@ -112,8 +103,8 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 	})
 
 	t.Run("same_second_counter_interpolation_fallback", func(t *testing.T) {
-		sameSecLo := makeTestOID(t, 1715000000, "9988776655", 1000)
-		sameSecHi := makeTestOID(t, 1715000000, "9988776655", 16000)
+		sameSecLo := mongotest.MustMakeOID(t, 1715000000, "9988776655", 1000)
+		sameSecHi := mongotest.MustMakeOID(t, 1715000000, "9988776655", 16000)
 		sameSecSplits := emitTypeScopedRangeFilters(
 			[]typeBounds{{bsonType: bsonutil.TypeObjectID, minKey: sameSecLo, maxKey: sameSecHi}},
 			nil,
@@ -129,14 +120,14 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 		// (> totalSpan / numSplits) continue bisecting across multiple midpoint probes.
 		largeSample := make([]primitive.ObjectID, 0, 300)
 		for i := 0; i < 299; i++ {
-			largeSample = append(largeSample, makeTestOID(t, uint32(1000+i), procs[i%len(procs)], uint32(i+1)))
+			largeSample = append(largeSample, mongotest.MustMakeOID(t, uint32(1000+i), procs[i%len(procs)], uint32(i+1)))
 		}
-		largeSample = append(largeSample, makeTestOID(t, 50000, procs[0], 999))
+		largeSample = append(largeSample, mongotest.MustMakeOID(t, 50000, procs[0], 999))
 		largeSample = sortAndDedupObjectIDs(largeSample)
 
 		hiddenBursts := []primitive.ObjectID{
-			makeTestOID(t, 20000, procs[1], 10),
-			makeTestOID(t, 35000, procs[2], 20),
+			mongotest.MustMakeOID(t, 20000, procs[1], 10),
+			mongotest.MustMakeOID(t, 35000, procs[2], 20),
 		}
 		var largeSampleProbes int
 		refinedLarge, err := refineObjectIDGapsWithMidpointProbes(t.Context(), largeSample, 8, func(_ context.Context, lo, hi, midProbe primitive.ObjectID) (primitive.ObjectID, bool, error) {
@@ -168,7 +159,7 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 	t.Run("uniform_small_sample_early_exits_with_zero_probes", func(t *testing.T) {
 		uniformSmall := make([]primitive.ObjectID, 100)
 		for i := 0; i < 100; i++ {
-			uniformSmall[i] = makeTestOID(t, uint32(1000+i*10), procs[i%len(procs)], uint32(i+1))
+			uniformSmall[i] = mongotest.MustMakeOID(t, uint32(1000+i*10), procs[i%len(procs)], uint32(i+1))
 		}
 		var uniformSmallProbes int
 		refinedSmall, err := refineObjectIDGapsWithMidpointProbes(t.Context(), uniformSmall, 4, func(_ context.Context, _, _, _ primitive.ObjectID) (primitive.ObjectID, bool, error) {
@@ -188,8 +179,8 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 
 	t.Run("aborts_immediately_on_probe_error", func(t *testing.T) {
 		points := []primitive.ObjectID{
-			makeTestOID(t, 1000, procs[0], 1),
-			makeTestOID(t, 5000, procs[9], 999),
+			mongotest.MustMakeOID(t, 1000, procs[0], 1),
+			mongotest.MustMakeOID(t, 5000, procs[9], 999),
 		}
 		var errProbeCalls int
 		probeErr := errors.New("simulated MaxTimeMSExpired")
@@ -207,8 +198,8 @@ func TestRefineObjectIDGapsWithMidpointProbes(t *testing.T) {
 
 	t.Run("pre_canceled_context_returns_immediately", func(t *testing.T) {
 		points := []primitive.ObjectID{
-			makeTestOID(t, 1000, procs[0], 1),
-			makeTestOID(t, 5000, procs[9], 999),
+			mongotest.MustMakeOID(t, 1000, procs[0], 1),
+			mongotest.MustMakeOID(t, 5000, procs[9], 999),
 		}
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()

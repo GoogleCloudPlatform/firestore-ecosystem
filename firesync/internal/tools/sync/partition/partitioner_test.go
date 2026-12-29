@@ -15,29 +15,13 @@
 package partition
 
 import (
-	"fmt"
+	"context"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/mongotest"
+	"github.com/google/go-cmp/cmp"
 	"go.mongodb.org/mongo-driver/bson"
 )
-
-func getBSONValue(filter bson.D, key, op string) (any, error) {
-	for _, elem := range filter {
-		if elem.Key == key {
-			subD, ok := elem.Value.(bson.D)
-			if !ok {
-				return nil, fmt.Errorf("value for key %q is not bson.D", key)
-			}
-			for _, subElem := range subD {
-				if subElem.Key == op {
-					return subElem.Value, nil
-				}
-			}
-			return nil, fmt.Errorf("operator %q not found inside key %q", op, key)
-		}
-	}
-	return nil, fmt.Errorf("key %q not found in filter", key)
-}
 
 func TestCalculatePartitionCount(t *testing.T) {
 	tests := []struct {
@@ -84,9 +68,6 @@ func TestCollectionPartitioner_NilGuardsAndLogger(t *testing.T) {
 		if _, err := p.Partition(t.Context()); err == nil {
 			t.Fatal("(*CollectionPartitioner)(nil).Partition() error = nil, want error")
 		}
-		p.logger().Debugf("noop %d", 1)
-		p.logger().Infof("noop %d", 2)
-		p.logger().Warnf("noop %d", 3)
 	})
 
 	t.Run("zero_value_partitioner_returns_error", func(t *testing.T) {
@@ -94,17 +75,30 @@ func TestCollectionPartitioner_NilGuardsAndLogger(t *testing.T) {
 		if _, err := p.Partition(t.Context()); err == nil {
 			t.Fatal("(&CollectionPartitioner{}).Partition() error = nil, want error")
 		}
-		p.logger().Infof("noop")
 	})
 
-	t.Run("nil_collection_and_nil_logger_are_safe", func(t *testing.T) {
+	t.Run("nil_collection_returns_error", func(t *testing.T) {
 		p := NewCollectionPartitioner(nil, nil, 8, 100, 64, "auto")
 		if _, err := p.Partition(t.Context()); err == nil {
 			t.Fatal("NewCollectionPartitioner(nil, nil, ...).Partition() error = nil, want error")
 		}
-		p.logger().Debugf("noop")
-		p.logger().Infof("noop")
-		p.logger().Warnf("noop")
+	})
+
+	t.Run("nil_logger_executes_partition_without_panic", func(t *testing.T) {
+		coll := mongotest.NewCollection(t, "src", "small", func(_ context.Context, cmdName string, _ bson.Raw, _ int) bson.D {
+			if cmdName == "count" {
+				return bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: int64(5)}}
+			}
+			return bson.D{{Key: "ok", Value: 1}}
+		})
+		p := NewCollectionPartitioner(coll, nil, 4, 100, 64, "objectid")
+		got, err := p.Partition(t.Context())
+		if err != nil {
+			t.Fatalf("Partition() with nil logger error = %v", err)
+		}
+		if diff := cmp.Diff([]bson.D{{}}, got); diff != "" {
+			t.Errorf("Partition() mismatch (-want +got):\n%s", diff)
+		}
 	})
 }
 
