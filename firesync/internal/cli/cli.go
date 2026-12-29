@@ -122,6 +122,13 @@ func commandName(cmd *ucli.Command) string {
 // Normal runs use the built-in --json flag, but flag parsing stops at an
 // unknown flag or command (e.g. "firesync foo --json"), so this fallback lets
 // usage errors still return JSON.
+//
+// Caveat: this raw token scan up to "--" does not know which flags take values
+// and does not mirror StopOnNthArg, so passing "--json" as a flag value (for
+// example "--config --json") or trailing "--json=false" after an unexpected
+// positional argument can mismatch strict flag parsing. Follow-up PRs that add
+// value-taking CLI flags (such as --config or --filter) should make this check
+// flag-aware.
 func wantsJSON(args []string) (bool, bool) {
 	var jsonMode, seen bool
 	for _, arg := range args {

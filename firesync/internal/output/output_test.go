@@ -233,6 +233,27 @@ func TestWriter_Render(t *testing.T) {
 		}
 	})
 
+	t.Run("json_mode_normalizes_blank_and_whitespace_next_actions", func(t *testing.T) {
+		t.Parallel()
+		w, out, _ := newBufWriter(output.Config{JSON: true})
+
+		err := w.Render(output.Result{
+			Command:     "task check",
+			NextActions: []string{"", "   ", "  firesync sync status  ", "\t"},
+		})
+		if err != nil {
+			t.Fatalf("Render() unexpected error: %v", err)
+		}
+
+		var env output.Envelope
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("json.Unmarshal error: %v", err)
+		}
+		if diff := cmp.Diff([]string{"firesync sync status"}, env.NextActions); diff != "" {
+			t.Errorf("NextActions mismatch (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("json_mode_disables_html_escaping", func(t *testing.T) {
 		t.Parallel()
 		w, out, _ := newBufWriter(output.Config{JSON: true})
@@ -498,6 +519,34 @@ func TestWriter_EmitError_JSONMode(t *testing.T) {
 		}
 		if diff := cmp.Diff(wantEnv, env); diff != "" {
 			t.Errorf("fallback envelope mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("whitespace_remediation_and_blank_next_actions_normalized_in_json", func(t *testing.T) {
+		t.Parallel()
+		w, out, errOut := newBufWriter(output.Config{JSON: true})
+
+		w.EmitError("job run", &output.CommandError{
+			Code:        "FAILED",
+			Message:     "step failed",
+			Remediation: "   \t  ",
+			NextActions: []string{"", "   ", "\t"},
+		})
+		if errOut.Len() != 0 {
+			t.Errorf("stderr = %q, want empty", errOut.String())
+		}
+
+		raw := decodeRawEnvelope(t, out.Bytes())
+		errObj, ok := raw["error"].(map[string]any)
+		if !ok {
+			t.Fatalf("error field = %#v, want object", raw["error"])
+		}
+		if _, exists := errObj["remediation"]; exists {
+			t.Errorf("whitespace-only remediation should be omitted from JSON, got %#v", errObj)
+		}
+		actions, ok := raw["next_actions"].([]any)
+		if !ok || len(actions) != 0 {
+			t.Errorf("next_actions = %#v, want empty []", raw["next_actions"])
 		}
 	})
 

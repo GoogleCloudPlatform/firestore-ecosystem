@@ -37,11 +37,15 @@ type WatchConfig struct {
 }
 
 // Watch polls fn immediately and then on each tick until fn returns done,
-// returns a non-cancellation error, ctx is canceled/expired, or cfg.Ticks closes.
+// returns an error, ctx is canceled/expired, or cfg.Ticks closes. Canceling ctx
+// (context.Canceled) exits cleanly with nil, whereas context.DeadlineExceeded
+// and callback errors—including callback-originated context.Canceled when ctx
+// itself is still active—are returned non-nil.
 //
 // Because this package uses Go stdlib only (no TIOCGWINSZ ioctl or alternate-screen
 // mode), interactive redraw tracks logical line counts and assumes callers keep
-// rendered lines within terminal width to avoid soft-wrap cursor drift.
+// rendered lines within terminal width and terminal height to avoid soft-wrap
+// or scroll-induced cursor drift.
 func Watch(ctx context.Context, w io.Writer, cfg WatchConfig, fn WatchFunc) error {
 	if fn == nil {
 		return ErrNilWatchFunc
@@ -69,22 +73,22 @@ func Watch(ctx context.Context, w io.Writer, cfg WatchConfig, fn WatchFunc) erro
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return watchCtxErr(err)
+			return watchCtxErr(ctx, err)
 		}
 
 		report, done, err := fn(ctx)
 		if err != nil {
-			return watchCtxErr(err)
+			return watchCtxErr(ctx, err)
 		}
 
 		if report != nil {
 			if rendered := report.String(cfg.Options); rendered != "" {
 				payload := formatWatchFrame(rendered, cfg.Options.Interactive, hasRendered, prevLines)
-				if _, writeErr := w.Write([]byte(payload)); writeErr != nil {
+				if _, writeErr := io.WriteString(w, payload); writeErr != nil {
 					return writeErr
 				}
 				hasRendered = true
-				prevLines = logicalLines(rendered)
+				prevLines = strings.Count(rendered, "\n")
 			}
 		}
 
@@ -94,7 +98,7 @@ func Watch(ctx context.Context, w io.Writer, cfg WatchConfig, fn WatchFunc) erro
 
 		select {
 		case <-ctx.Done():
-			return watchCtxErr(ctx.Err())
+			return watchCtxErr(ctx, ctx.Err())
 		case _, ok := <-ticks:
 			if !ok {
 				return nil
@@ -110,27 +114,15 @@ func formatWatchFrame(rendered string, interactive, hasRendered bool, prevLines 
 	if !interactive {
 		return "\n" + rendered
 	}
-	// Guard prevLines > 0 because ANSI CSI 0A (\x1b[0A) is treated as 1 line up
-	// by many terminals instead of 0.
-	if prevLines > 0 {
-		return fmt.Sprintf("\x1b[%dA\r\x1b[J%s", prevLines, rendered)
-	}
-	return "\r\x1b[J" + rendered
+	// Report.String always terminates non-empty frames with '\n', so prevLines >= 1.
+	return fmt.Sprintf("\x1b[%dA\r\x1b[J%s", prevLines, rendered)
 }
 
-func logicalLines(s string) int {
-	if s == "" {
-		return 0
+func watchCtxErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
 	}
-	n := strings.Count(s, "\n")
-	if !strings.HasSuffix(s, "\n") {
-		n++
-	}
-	return n
-}
-
-func watchCtxErr(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
 		return nil
 	}
 	return err

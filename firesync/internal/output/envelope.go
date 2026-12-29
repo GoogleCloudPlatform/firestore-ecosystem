@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 )
 
 const (
@@ -120,13 +121,16 @@ func IsEmitted(err error) bool {
 	return errors.As(err, &emitted)
 }
 
-// nonNilActions returns an empty non-nil []string{} when actions is empty so
-// JSON encodes [] instead of null.
-func nonNilActions(actions []string) []string {
-	if len(actions) == 0 {
-		return []string{}
+// normalizeActions trims entries, drops blank items, and returns a non-nil
+// empty slice when no non-blank actions remain so JSON encodes [] instead of null.
+func normalizeActions(actions []string) []string {
+	out := make([]string, 0, len(actions))
+	for _, a := range actions {
+		if trimmed := strings.TrimSpace(a); trimmed != "" {
+			out = append(out, trimmed)
+		}
 	}
-	return actions
+	return out
 }
 
 func encodeEnvelopeJSON(env Envelope) ([]byte, error) {
@@ -138,6 +142,21 @@ func encodeEnvelopeJSON(env Envelope) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func encodeErrorEnvelope(env Envelope, compact bool) ([]byte, error) {
+	encode := encodeEnvelopeJSON
+	if compact {
+		encode = func(e Envelope) ([]byte, error) {
+			return encodeCompactJSONLine(e)
+		}
+	}
+	payload, err := encode(env)
+	if err != nil {
+		env.Data = nil
+		payload, err = encode(env)
+	}
+	return payload, err
 }
 
 func encodeCompactJSONLine(v any) ([]byte, error) {

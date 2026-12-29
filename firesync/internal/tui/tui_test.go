@@ -221,6 +221,18 @@ func TestStripANSIAndVisibleWidth(t *testing.T) {
 			wantWidth: 3,
 		},
 		{
+			name:      "malformed_csi_stops_before_newline",
+			input:     "foo\x1b[1\nbar",
+			wantStrip: "foo\nbar",
+			wantWidth: 6,
+		},
+		{
+			name:      "malformed_csi_followed_by_valid_sgr",
+			input:     "\x1b[1\x1b[31mhi\x1b[0m",
+			wantStrip: "hi",
+			wantWidth: 2,
+		},
+		{
 			name:      "bare_csi_introducer",
 			input:     "\x1b[",
 			wantStrip: "",

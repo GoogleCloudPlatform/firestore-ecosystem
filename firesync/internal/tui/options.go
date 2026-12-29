@@ -30,7 +30,8 @@ import (
 const (
 	// DefaultWidth is the default horizontal rule width in columns.
 	DefaultWidth = 74
-	// MaxAutoWidth caps COLUMNS values accepted by AutoOptions.
+	// MaxAutoWidth is the maximum COLUMNS value accepted by AutoOptions
+	// (larger values fall back to DefaultWidth).
 	MaxAutoWidth = 1000
 	// DefaultLabelWidth is the minimum aligned label width for KVList blocks.
 	DefaultLabelWidth = 16
@@ -41,7 +42,10 @@ const (
 )
 
 // Options controls terminal rendering behaviour. The zero value renders plain,
-// non-interactive UTF-8 output at DefaultWidth (74 cols) with no ANSI escapes.
+// non-interactive UTF-8 output at DefaultWidth (74 cols) with no package-emitted
+// ANSI escapes. Caller-provided strings in Text, KV, Row, and Header are passed
+// through verbatim, so untrusted text containing control characters or escapes
+// should be sanitized upstream.
 type Options struct {
 	Color       bool // Emit ANSI SGR color/style escapes.
 	Interactive bool // Enable in-place ANSI cursor redraw in Watch.
@@ -71,7 +75,10 @@ const (
 // (defaults to os.Getenv when nil).
 //   - TTY detection checks w.(interface{ Stat() (os.FileInfo, error) }) for
 //     os.ModeCharDevice (handling nil and typed-nil *os.File safely; stat errors
-//     fail closed to non-TTY).
+//     fail closed to non-TTY). Note that os.ModeCharDevice is also true for
+//     non-TTY character devices such as /dev/null (NUL) and legacy Windows
+//     conhost.exe consoles without VT processing enabled, so callers needing
+//     strict PTY/VT guarantees should respect TERM=dumb or pass explicit Options.
 //   - Interactive is true iff w is a TTY and strings.EqualFold(strings.TrimSpace(getenv("TERM")), "dumb") is false.
 //   - Color is true iff Interactive && getenv("NO_COLOR") == "" (any non-empty
 //     value including "0" or "1" disables color per no-color.org).
@@ -118,8 +125,9 @@ func isTTY(w io.Writer) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// StripANSI removes ANSI CSI escape sequences (ESC '[' ... 0x40..0x7E) safely,
-// handling unterminated escapes without panic or infinite loop.
+// StripANSI removes ANSI CSI escape sequences (ESC '[' [0x20..0x3F]* 0x40..0x7E)
+// safely, handling malformed or unterminated escapes without panic, infinite
+// loop, or consuming past non-CSI bytes such as newlines.
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
@@ -129,11 +137,10 @@ func StripANSI(s string) string {
 	for i := 0; i < len(s); {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			j := i + 2
-			for j < len(s) {
-				if s[j] >= 0x40 && s[j] <= 0x7E {
-					j++
-					break
-				}
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3F {
+				j++
+			}
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7E {
 				j++
 			}
 			i = j

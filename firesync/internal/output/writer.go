@@ -123,7 +123,7 @@ func (w *Writer) Render(res Result) error {
 			Status:        StatusOK,
 			Data:          res.Data,
 			Error:         nil,
-			NextActions:   nonNilActions(res.NextActions),
+			NextActions:   normalizeActions(res.NextActions),
 		}
 		return writeAtomicJSON(ew.out, env)
 	}
@@ -137,6 +137,10 @@ func (w *Writer) Render(res Result) error {
 // or formatted diagnostic text on Err (in human mode), returning an error
 // marked as emitted while preserving Unwrap and exit-code interfaces.
 func (w *Writer) EmitError(command string, err error) error {
+	return w.effective().emitError(command, err, false)
+}
+
+func (w *Writer) emitError(command string, err error, compactJSON bool) error {
 	if err == nil {
 		return nil
 	}
@@ -144,7 +148,6 @@ func (w *Writer) EmitError(command string, err error) error {
 		return err
 	}
 
-	ew := w.effective()
 	code := CodeInternalError
 	var remediation string
 	var data any
@@ -160,7 +163,10 @@ func (w *Writer) EmitError(command string, err error) error {
 		nextActions = ce.NextActions
 	}
 
-	if ew.jsonMode {
+	remediation = strings.TrimSpace(remediation)
+	nextActions = normalizeActions(nextActions)
+
+	if w.jsonMode {
 		env := Envelope{
 			OutputVersion: OutputVersion,
 			Command:       command,
@@ -171,46 +177,35 @@ func (w *Writer) EmitError(command string, err error) error {
 				Message:     err.Error(),
 				Remediation: remediation,
 			},
-			NextActions: nonNilActions(nextActions),
+			NextActions: nextActions,
 		}
-		payload, encErr := encodeEnvelopeJSON(env)
-		if encErr != nil {
-			env.Data = nil
-			payload, encErr = encodeEnvelopeJSON(env)
-		}
-		if encErr == nil {
-			_, _ = ew.out.Write(payload)
+		if payload, encErr := encodeErrorEnvelope(env, compactJSON); encErr == nil {
+			_, _ = w.out.Write(payload)
 		}
 		return &emittedError{err: err}
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString(ew.errorPrefix)
+	buf.WriteString(w.errorPrefix)
 	buf.WriteString(": ")
 	buf.WriteString(err.Error())
 	buf.WriteByte('\n')
 
-	if strings.TrimSpace(remediation) != "" {
+	if remediation != "" {
 		buf.WriteString("Remediation: ")
 		buf.WriteString(remediation)
 		buf.WriteByte('\n')
 	}
 
-	var filteredActions []string
-	for _, a := range nextActions {
-		if strings.TrimSpace(a) != "" {
-			filteredActions = append(filteredActions, a)
-		}
-	}
-	if len(filteredActions) > 0 {
+	if len(nextActions) > 0 {
 		buf.WriteString("Next actions:\n")
-		for _, a := range filteredActions {
+		for _, a := range nextActions {
 			buf.WriteString("  ")
 			buf.WriteString(a)
 			buf.WriteByte('\n')
 		}
 	}
 
-	_, _ = ew.errOut.Write(buf.Bytes())
+	_, _ = w.errOut.Write(buf.Bytes())
 	return &emittedError{err: err}
 }

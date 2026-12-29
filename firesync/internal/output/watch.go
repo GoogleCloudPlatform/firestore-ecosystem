@@ -34,14 +34,26 @@ type WatchFrame struct {
 // WatchFunc produces the next frame for (*Writer).Watch.
 type WatchFunc func(ctx context.Context) (frame WatchFrame, done bool, err error)
 
-// WatchConfig configures polling cadence and optional external ticks for Watch.
+// WatchConfig configures polling cadence, optional command metadata, and optional external ticks for Watch.
 type WatchConfig struct {
+	Command  string           // Command name populated in compact JSON error envelopes (e.g. "sync status").
 	Interval time.Duration    // Polling period when Ticks == nil; <= 0 defaults to tui.DefaultWatchInterval (2s).
 	Ticks    <-chan time.Time // Optional external tick stream; closing Ticks stops Watch cleanly with nil.
 }
 
 // Watch polls fn immediately and then on each tick until fn returns done,
-// returns a non-cancellation error, ctx is canceled/expired, or cfg.Ticks closes.
+// returns an error, ctx is canceled/expired, or cfg.Ticks closes.
+//
+// Canceling ctx (context.Canceled) exits cleanly with nil, whereas
+// context.DeadlineExceeded and callback errors—including callback-originated
+// context.Canceled when ctx itself is still active—are returned non-nil.
+//
+// In JSON mode, every tick writes one compact NDJSON line to Out. If polling,
+// deadline expiration, or JSON encoding fails mid-stream, Watch emits a single
+// compact 6-key error Envelope line to Out and returns the error marked as
+// emitted (so callers like cli.Execute do not append multi-line indented JSON
+// onto the NDJSON stream). Write errors to Out are also returned marked as
+// emitted without attempting a second write to the failed stream.
 func (w *Writer) Watch(ctx context.Context, cfg WatchConfig, fn WatchFunc) error {
 	if fn == nil {
 		return ErrNilWatchFunc
@@ -80,22 +92,27 @@ func (w *Writer) Watch(ctx context.Context, cfg WatchConfig, fn WatchFunc) error
 	}
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return watchCtxErr(err)
+		if err := watchCtxErr(ctx, ctx.Err()); err != nil {
+			return ew.emitError(cfg.Command, err, true)
+		} else if ctx.Err() != nil {
+			return nil
 		}
 
 		frame, done, err := fn(ctx)
 		if err != nil {
-			return watchCtxErr(err)
+			if retErr := watchCtxErr(ctx, err); retErr != nil {
+				return ew.emitError(cfg.Command, retErr, true)
+			}
+			return nil
 		}
 
 		if frame.Data != nil {
 			line, encErr := encodeCompactJSONLine(frame.Data)
 			if encErr != nil {
-				return encErr
+				return ew.emitError(cfg.Command, encErr, true)
 			}
 			if _, writeErr := ew.out.Write(line); writeErr != nil {
-				return writeErr
+				return &emittedError{err: writeErr}
 			}
 		}
 
@@ -105,7 +122,10 @@ func (w *Writer) Watch(ctx context.Context, cfg WatchConfig, fn WatchFunc) error
 
 		select {
 		case <-ctx.Done():
-			return watchCtxErr(ctx.Err())
+			if retErr := watchCtxErr(ctx, ctx.Err()); retErr != nil {
+				return ew.emitError(cfg.Command, retErr, true)
+			}
+			return nil
 		case _, ok := <-ticks:
 			if !ok {
 				return nil
@@ -114,8 +134,11 @@ func (w *Writer) Watch(ctx context.Context, cfg WatchConfig, fn WatchFunc) error
 	}
 }
 
-func watchCtxErr(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) {
+func watchCtxErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
 		return nil
 	}
 	return err

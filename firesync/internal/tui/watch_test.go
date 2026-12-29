@@ -199,16 +199,35 @@ func TestWatch_Cancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("wrapped_context_canceled_from_callback", func(t *testing.T) {
+	t.Run("wrapped_context_canceled_from_callback_when_ctx_canceled", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
 		rec := &frameRecorder{}
-		err := tui.Watch(context.Background(), rec, tui.WatchConfig{
+		err := tui.Watch(ctx, rec, tui.WatchConfig{
 			Ticks: make(chan time.Time),
 		}, func(context.Context) (*tui.Report, bool, error) {
+			cancel()
 			return &tui.Report{Header: tui.Header{Title: "Ignored"}}, true, fmt.Errorf("aborted: %w", context.Canceled)
 		})
 		if err != nil {
-			t.Errorf("Watch() err = %v, want nil on wrapped context.Canceled", err)
+			t.Errorf("Watch() err = %v, want nil when ctx is canceled", err)
+		}
+		if len(rec.Frames()) != 0 {
+			t.Errorf("writes = %d, want 0 when callback errors", len(rec.Frames()))
+		}
+	})
+
+	t.Run("callback_context_canceled_when_ctx_active_propagates", func(t *testing.T) {
+		t.Parallel()
+		rec := &frameRecorder{}
+		cbErr := fmt.Errorf("downstream rpc canceled: %w", context.Canceled)
+		err := tui.Watch(context.Background(), rec, tui.WatchConfig{
+			Ticks: make(chan time.Time),
+		}, func(context.Context) (*tui.Report, bool, error) {
+			return &tui.Report{Header: tui.Header{Title: "Ignored"}}, true, cbErr
+		})
+		if !errors.Is(err, cbErr) {
+			t.Errorf("Watch() err = %v, want %v when outer ctx is still active", err, cbErr)
 		}
 		if len(rec.Frames()) != 0 {
 			t.Errorf("writes = %d, want 0 when callback errors", len(rec.Frames()))
