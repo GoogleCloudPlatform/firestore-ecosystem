@@ -1,0 +1,134 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# yaml-language-server: $schema=./sync-config.v1.schema.json
+# Optional editor header above enables autocomplete, hover docs, and strict validation.
+# Quote YAML-sensitive strings like "(default)" or ""; avoid YAML anchors/aliases.
+
+# Required: sync configuration format version (must be 1).
+syncConfigVersion: 1
+
+# Required: sync specification.
+# Changes to source.database, target.database, or collections are detected against saved
+# state; such runs cannot be resumed and require restarting a new FireSync run using
+# `firesync sync reset`.
+spec:
+  # Local directory (default ".firesync", created 0700) storing state snapshots, checkpoints,
+  # resume tokens, DLQ ledgers, lock file, and default metrics.json.
+  stateDir: .firesync
+
+  # Source MongoDB connection and database (replica set or sharded cluster; MongoDB 4.0.21+,
+  # 4.2.10+, 4.4.2+, or 5.0+). Plaintext URIs are disallowed in config; always reference an
+  # owner-read-only file. TLS 1.2+ is enforced by default (use CLI --allow-insecure-transport
+  # for local dev only).
+  source:
+    # Required: path to a 0600 file containing the MongoDB URI (re-read on restart so
+    # credentials can be rotated without editing config; TLS/mTLS options go in URI query params).
+    connectionStringFile: /run/secrets/source_mongo_uri
+    # Required: source MongoDB database name.
+    database: orders
+
+  # Target Cloud Firestore (with MongoDB compatibility) connection and database.
+  target:
+    # Required: path to a 0600 file containing the target Firestore connection URI.
+    connectionStringFile: /run/secrets/target_firestore_uri
+    # Required: target Firestore database ID, e.g., "(default)" or "orders-db".
+    database: orders-db
+
+  # Optional collection allowlist and rename map.
+  # Omit `collections` (or omit `include`) to migrate all collections in the source database.
+  collections:
+    include:
+      - customers
+      - orders
+    # Optional source -> target rename map (omit for same-name copy).
+    # Renaming two source collections to the same target name is rejected.
+    rename:
+      customers: app_customers
+
+# --- RUNTIME TUNING ---
+# All sections below are optional and safe to adjust across restarts (fixed while running).
+
+# Initial bulk copy settings.
+backfill:
+  # Max collections migrated concurrently during backfill (default: 4).
+  concurrentCollections: 4
+  read:
+    # Total concurrent reader goroutines (cursors) shared across active backfill collections
+    # (default: 8). Work-stealing range splits are managed and persisted internally in stateDir.
+    workers: 8
+    # Max documents requested per MongoDB cursor find/getMore fetch (default: 8192).
+    # MongoDB automatically caps each wire response at 16 MB; lower on low-RAM hosts with large docs.
+    batchSize: 8192
+  write:
+    # Total concurrent writer goroutines shared across active backfill collections (default: 16).
+    workers: 16
+    # Documents written per target BulkWrite batch (>= 1; default: 128).
+    # Lower for large documents to avoid RPC payload limits.
+    batchSize: 128
+    # Optional global write-QPS ramp-up throttler to warm up Firestore autoscaling smoothly.
+    # Automatically disables once the rate limit reaches 100,000 QPS.
+    rampUp:
+      enabled: true
+      # Initial global write-QPS ceiling when backfill begins (>= 1; default: 2000).
+      startQps: 2000
+      # Global QPS increase per minute during ramp-up (default: 10000).
+      rampRatePerMin: 10000
+
+# Live Change Data Capture (change stream) settings.
+# Batch grouping, write ordering, flush intervals, and checkpointing are managed internally.
+cdc:
+  read:
+    # Number of parallel database-wide change-stream partitions (default: 1).
+    # Safe to rescale across restarts (replays from the oldest partition watermark, provided
+    # all partition checkpoints exist with valid timestamps within MongoDB's oplog window).
+    streamPartitions: 4
+    # Max change events requested per change-stream getMore fetch (default: 8192).
+    # MongoDB automatically caps each wire response at 16 MB; lower on low-RAM hosts with large docs.
+    batchSize: 8192
+    # Strategy for obtaining full documents on MongoDB update events:
+    #   updateLookup (default) — point lookup against source collection (MongoDB 4.0.21+/4.2.10+/4.4.2+/5.0+)
+    #   postImage              — read MongoDB 6.0+ post-images from changeStreamPreAndPostImages
+    #                            (maps to MongoDB fullDocument: "required"; fails fast if disabled on collection)
+    fullDocumentMode: updateLookup
+  write:
+    # Total concurrent writer goroutines applying CDC batches (default: 16).
+    workers: 16
+    # Max operations grouped into a single target write batch (>= 1; default: 128).
+    batchSize: 128
+
+# Shared retry policy for transient target Firestore write errors in both backfill and CDC writers
+# (exponential backoff with contention/connection delays and per-document fallback to DLQ are managed internally).
+retry:
+  # Max retry attempts for retryable target write errors before routing failed docs to DLQ (>= 1; default: 5).
+  maxRetries: 5
+
+# Logging and periodic progress summaries.
+logging:
+  # Verbosity: debug | info (default) | warn | error.
+  level: info
+  # Optional log file path; omitted/empty logs to stdout only (when set, logs to both stdout and this file).
+  file: ""
+  # Interval (minutes) for periodic throughput and lag stats logs (default: 5).
+  statsIntervalMinutes: 5
+
+# Optional HTTP and JSON-file telemetry export.
+telemetry:
+  # Optional HTTP server bind address for live /status metrics (e.g., "127.0.0.1:9090"; "" disables).
+  httpAddr: ""
+  # Safety guard: must explicitly set true to bind telemetry.httpAddr to a non-loopback interface.
+  allowNonLoopback: false
+  # Optional file path for periodic atomic JSON telemetry snapshots.
+  # When omitted or empty, non-dry-run runs default to "<stateDir>/metrics.json".
+  metricsFile: ""

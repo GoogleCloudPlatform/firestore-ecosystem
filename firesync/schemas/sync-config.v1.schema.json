@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/GoogleCloudPlatform/firestore-ecosystem/main/firesync/schemas/sync-config.v1.schema.json",
+  "title": "FireSync v1 Sync Configuration",
+  "description": "Configuration schema (syncConfigVersion 1) for FireSync MongoDB-to-Firestore sync runs, separating the sync specification (spec) from operational runtime tuning.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "syncConfigVersion",
+    "spec"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional JSON Schema URI or relative path for editor autocomplete and CI validation (used in JSON configs; YAML configs use the # yaml-language-server comment header)."
+    },
+    "syncConfigVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Sync configuration format version. Must be 1 for v1 configurations."
+    },
+    "spec": {
+      "type": "object",
+      "description": "Sync specification for a single source-to-target database pair. Changes to source.database, target.database, or collections are detected against saved state; such runs cannot be resumed and require restarting a new FireSync run using `firesync sync reset`.",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "target"
+      ],
+      "properties": {
+        "stateDir": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "default": ".firesync",
+          "description": "Local directory path (created 0700) storing state snapshots, checkpoints, resume tokens, DLQ ledgers, lock file, and default metrics.json."
+        },
+        "source": {
+          "$ref": "#/$defs/sourceEndpoint",
+          "description": "Source MongoDB connection and database."
+        },
+        "target": {
+          "$ref": "#/$defs/targetEndpoint",
+          "description": "Target Cloud Firestore (with MongoDB compatibility) connection and database."
+        },
+        "collections": {
+          "$ref": "#/$defs/collectionsConfig",
+          "description": "Optional collection allowlist and source-to-target rename mapping. Omit to migrate all collections in the source database."
+        }
+      }
+    },
+    "backfill": {
+      "type": "object",
+      "description": "Runtime tuning for initial bulk copy (adjustable across restarts; fixed while running).",
+      "additionalProperties": false,
+      "properties": {
+        "concurrentCollections": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4,
+          "description": "Maximum number of collections migrated concurrently during backfill."
+        },
+        "read": {
+          "$ref": "#/$defs/backfillRead",
+          "description": "Source MongoDB read settings during backfill."
+        },
+        "write": {
+          "$ref": "#/$defs/backfillWrite",
+          "description": "Target Firestore write settings during backfill."
+        }
+      }
+    },
+    "cdc": {
+      "type": "object",
+      "description": "Runtime tuning for live Change Data Capture (adjustable across restarts; fixed while running). Batch grouping, write ordering, flush intervals, and checkpointing are managed internally.",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "$ref": "#/$defs/cdcRead",
+          "description": "Source MongoDB change-stream read settings."
+        },
+        "write": {
+          "$ref": "#/$defs/cdcWrite",
+          "description": "Target Firestore write settings during CDC."
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "description": "Shared retry policy for transient target Firestore write errors in both backfill and CDC writers (exponential backoff with contention/connection delays and per-document fallback to DLQ are managed internally).",
+      "additionalProperties": false,
+      "properties": {
+        "maxRetries": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum retry attempts for retryable target write errors before falling back to per-document handling and routing failed documents to the DLQ."
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "description": "Logging verbosity, optional log file output, and periodic progress reporting.",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "description": "Minimum log severity."
+        },
+        "file": {
+          "type": "string",
+          "default": "",
+          "description": "Optional log file path. Omitted or empty logs to stdout only; when set, logs to both stdout and this file."
+        },
+        "statsIntervalMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Interval in minutes between periodic throughput and lag stats log summaries."
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "description": "Optional HTTP live metrics server and periodic JSON metrics snapshot export.",
+      "additionalProperties": false,
+      "properties": {
+        "httpAddr": {
+          "type": "string",
+          "default": "",
+          "description": "Optional HTTP server listen address for live /status metrics (e.g., \"127.0.0.1:9090\"; empty string disables)."
+        },
+        "allowNonLoopback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Safety guard: must explicitly set true to bind telemetry.httpAddr to a non-loopback interface."
+        },
+        "metricsFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional file path for periodic atomic JSON telemetry status snapshots. When omitted or empty, non-dry-run runs default to \"<stateDir>/metrics.json\"."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sourceEndpoint": {
+      "type": "object",
+      "description": "Source MongoDB endpoint (replica set or sharded cluster; MongoDB 4.0.21+, 4.2.10+, 4.4.2+, or 5.0+). Credentials must be stored in an owner-read-only file (plaintext URIs are disallowed in config); TLS 1.2+ is enforced by default (insecure transport opt-in is CLI-only via --allow-insecure-transport).",
+      "additionalProperties": false,
+      "required": [
+        "connectionStringFile",
+        "database"
+      ],
+      "properties": {
+        "connectionStringFile": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "description": "Path to a 0600 file containing the source MongoDB connection URI (re-read on restart so credentials can be rotated without editing config; TLS/mTLS options go in URI query parameters)."
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "description": "Source MongoDB database name (v1 migrates one database per config)."
+        }
+      }
+    },
+    "targetEndpoint": {
+      "type": "object",
+      "description": "Target Cloud Firestore (with MongoDB compatibility) endpoint. Credentials must be stored in an owner-read-only file.",
+      "additionalProperties": false,
+      "required": [
+        "connectionStringFile",
+        "database"
+      ],
+      "properties": {
+        "connectionStringFile": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "description": "Path to a 0600 file containing the target Firestore connection URI (re-read on restart)."
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "description": "Target Firestore database ID (e.g., \"(default)\" or \"orders-db\")."
+        }
+      }
+    },
+    "collectionsConfig": {
+      "type": "object",
+      "description": "Collection allowlist and optional source-to-target rename overrides.",
+      "additionalProperties": false,
+      "properties": {
+        "include": {
+          "type": "array",
+          "description": "Optional allowlist of source collection names. Omit to migrate all collections in the source database.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
+          }
+        },
+        "rename": {
+          "type": "object",
+          "description": "Optional source-to-target collection rename map (omit for same-name copy). Renaming two source collections to the same target name is rejected.",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
+          }
+        }
+      }
+    },
+    "backfillRead": {
+      "type": "object",
+      "description": "Source MongoDB read concurrency and cursor fetch settings during backfill.",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8,
+          "description": "Total concurrent reader goroutines (cursors) shared across active backfill collections. Work-stealing range splits are managed and persisted internally in stateDir."
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8192,
+          "description": "Maximum documents requested per MongoDB cursor find/getMore fetch. MongoDB automatically caps each wire response at 16 MB; lower on memory-constrained hosts with large documents."
+        }
+      }
+    },
+    "backfillWrite": {
+      "type": "object",
+      "description": "Target Firestore write concurrency, batching, and ramp-up settings during backfill.",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16,
+          "description": "Total concurrent writer goroutines shared across active backfill collections."
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 128,
+          "description": "Documents written per target BulkWrite batch (lower for large documents to avoid RPC payload limits)."
+        },
+        "rampUp": {
+          "$ref": "#/$defs/backfillRampUp",
+          "description": "Optional global write-QPS ramp-up throttler to warm up Firestore autoscaling smoothly. Automatically disables once the rate limit reaches 100,000 QPS."
+        }
+      }
+    },
+    "backfillRampUp": {
+      "type": "object",
+      "description": "Optional global write-QPS ramp-up throttler for initial backfill. Automatically disables once the rate limit reaches 100,000 QPS.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable write-QPS ramp-up throttling during backfill."
+        },
+        "startQps": {
+          "type": "number",
+          "minimum": 1,
+          "default": 2000,
+          "description": "Initial global write-QPS ceiling when backfill begins."
+        },
+        "rampRatePerMin": {
+          "type": "number",
+          "minimum": 1,
+          "default": 10000,
+          "description": "Global write-QPS increase per minute during ramp-up."
+        }
+      }
+    },
+    "cdcRead": {
+      "type": "object",
+      "description": "Source MongoDB change-stream read settings during CDC.",
+      "additionalProperties": false,
+      "properties": {
+        "streamPartitions": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Number of parallel database-wide change-stream partitions. Safe to rescale across restarts (replays from the oldest partition watermark, provided all partition checkpoints exist with valid timestamps within MongoDB's oplog retention window)."
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8192,
+          "description": "Maximum change events requested per change-stream getMore fetch. MongoDB automatically caps each wire response at 16 MB; lower on memory-constrained hosts with large documents."
+        },
+        "fullDocumentMode": {
+          "type": "string",
+          "enum": [
+            "updateLookup",
+            "postImage"
+          ],
+          "default": "updateLookup",
+          "description": "Strategy for obtaining full documents on MongoDB update events: updateLookup (default; point lookup against source collection on MongoDB 4.0.21+/4.2.10+/4.4.2+/5.0+) or postImage (MongoDB 6.0+ post-images from changeStreamPreAndPostImages; maps to MongoDB driver fullDocument: \"required\" and fails fast if disabled on any migrated collection)."
+        }
+      }
+    },
+    "cdcWrite": {
+      "type": "object",
+      "description": "Target Firestore write concurrency and batching settings during CDC.",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16,
+          "description": "Total concurrent writer goroutines applying CDC batches."
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 128,
+          "description": "Maximum operations grouped into a single target write batch (lower for large documents to avoid RPC payload limits)."
+        }
+      }
+    }
+  }
+}
