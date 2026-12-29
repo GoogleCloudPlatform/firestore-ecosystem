@@ -138,20 +138,42 @@ func TestWatch_JSON(t *testing.T) {
 		}
 	})
 
-	t.Run("error_wins_over_non_nil_data_and_done", func(t *testing.T) {
+	t.Run("error_wins_over_non_nil_data_and_done_emits_compact_ndjson_error", func(t *testing.T) {
 		t.Parallel()
 		rec := &frameRecorder{}
 		w := output.NewWriter(output.Config{JSON: true, Out: rec})
 		sentinel := errors.New("poll failed")
 
-		err := w.Watch(context.Background(), output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
+		err := w.Watch(context.Background(), output.WatchConfig{
+			Command: "sync status",
+			Ticks:   make(chan time.Time),
+		}, func(context.Context) (output.WatchFrame, bool, error) {
 			return output.WatchFrame{Data: map[string]int{"ignored": 1}}, true, sentinel
 		})
 		if !errors.Is(err, sentinel) {
 			t.Errorf("Watch() err = %v, want %v", err, sentinel)
 		}
-		if len(rec.Frames()) != 0 {
-			t.Errorf("writes = %d, want 0 when err != nil", len(rec.Frames()))
+		if !output.IsEmitted(err) {
+			t.Error("Watch() error in JSON mode must be marked emitted")
+		}
+
+		// Calling EmitError afterwards (as cli.Execute does) must be a no-op
+		// so pretty-printed multi-line JSON is never appended to the NDJSON stream.
+		_ = w.EmitError("sync status", err)
+
+		frames := rec.Frames()
+		if len(frames) != 1 {
+			t.Fatalf("writes = %d, want 1 compact NDJSON error frame: %#v", len(frames), frames)
+		}
+		if strings.Count(frames[0], "\n") != 1 || !strings.HasSuffix(frames[0], "\n") {
+			t.Fatalf("error frame is not single-line NDJSON: %q", frames[0])
+		}
+		var env output.Envelope
+		if err := json.Unmarshal([]byte(frames[0]), &env); err != nil {
+			t.Fatalf("json.Unmarshal error frame failed: %v", err)
+		}
+		if env.Status != output.StatusError || env.Command != "sync status" || env.Error == nil || env.Error.Code != output.CodeInternalError || env.Error.Message != "poll failed" {
+			t.Errorf("unexpected error envelope: %+v", env)
 		}
 	})
 
@@ -198,44 +220,85 @@ func TestWatch_JSON(t *testing.T) {
 		}
 	})
 
-	t.Run("wrapped_context_canceled_from_callback", func(t *testing.T) {
+	t.Run("wrapped_context_canceled_from_callback_when_ctx_canceled", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
 		rec := &frameRecorder{}
 		w := output.NewWriter(output.Config{JSON: true, Out: rec})
 
-		err := w.Watch(context.Background(), output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
+		err := w.Watch(ctx, output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
+			cancel()
 			return output.WatchFrame{Data: map[string]int{"ignored": 1}}, true, fmt.Errorf("aborted: %w", context.Canceled)
 		})
 		if err != nil {
-			t.Errorf("Watch() err = %v, want nil on wrapped context.Canceled", err)
+			t.Errorf("Watch() err = %v, want nil when ctx is canceled", err)
 		}
 		if len(rec.Frames()) != 0 {
-			t.Errorf("writes = %d, want 0 when callback errors", len(rec.Frames()))
+			t.Errorf("writes = %d, want 0 when ctx is canceled", len(rec.Frames()))
 		}
 	})
 
-	t.Run("deadline_exceeded_propagates", func(t *testing.T) {
+	t.Run("callback_context_canceled_when_ctx_active_emits_error_and_propagates", func(t *testing.T) {
 		t.Parallel()
-		w := output.NewWriter(output.Config{JSON: true, Out: &frameRecorder{}})
+		rec := &frameRecorder{}
+		w := output.NewWriter(output.Config{JSON: true, Out: rec})
+		cbErr := fmt.Errorf("downstream rpc canceled: %w", context.Canceled)
+
+		err := w.Watch(context.Background(), output.WatchConfig{
+			Command: "sync status",
+			Ticks:   make(chan time.Time),
+		}, func(context.Context) (output.WatchFrame, bool, error) {
+			return output.WatchFrame{Data: map[string]int{"ignored": 1}}, true, cbErr
+		})
+		if !errors.Is(err, cbErr) {
+			t.Errorf("Watch() err = %v, want %v when outer ctx is active", err, cbErr)
+		}
+		if !output.IsEmitted(err) {
+			t.Error("Watch() error in JSON mode must be marked emitted")
+		}
+		frames := rec.Frames()
+		if len(frames) != 1 || strings.Count(frames[0], "\n") != 1 {
+			t.Fatalf("frames = %#v, want 1 single-line NDJSON error frame", frames)
+		}
+	})
+
+	t.Run("deadline_exceeded_emits_compact_error_and_propagates", func(t *testing.T) {
+		t.Parallel()
+		rec1 := &frameRecorder{}
+		w1 := output.NewWriter(output.Config{JSON: true, Out: rec1})
 
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
-		err := w.Watch(ctx, output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
+		err := w1.Watch(ctx, output.WatchConfig{Command: "sync status", Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
 			return output.WatchFrame{}, false, nil
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Watch(expired ctx) err = %v, want context.DeadlineExceeded", err)
 		}
+		if !output.IsEmitted(err) {
+			t.Error("Watch(expired ctx) error must be marked emitted")
+		}
+		if frames := rec1.Frames(); len(frames) != 1 || strings.Count(frames[0], "\n") != 1 {
+			t.Errorf("expired ctx frames = %#v, want 1 compact NDJSON error line", frames)
+		}
 
-		errFromFn := w.Watch(context.Background(), output.WatchConfig{Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
+		rec2 := &frameRecorder{}
+		w2 := output.NewWriter(output.Config{JSON: true, Out: rec2})
+		errFromFn := w2.Watch(context.Background(), output.WatchConfig{Command: "sync status", Ticks: make(chan time.Time)}, func(context.Context) (output.WatchFrame, bool, error) {
 			return output.WatchFrame{}, false, context.DeadlineExceeded
 		})
 		if !errors.Is(errFromFn, context.DeadlineExceeded) {
 			t.Errorf("Watch(fn deadline exceeded) err = %v, want context.DeadlineExceeded", errFromFn)
 		}
+		if !output.IsEmitted(errFromFn) {
+			t.Error("Watch(fn deadline exceeded) error must be marked emitted")
+		}
+		if frames := rec2.Frames(); len(frames) != 1 || strings.Count(frames[0], "\n") != 1 {
+			t.Errorf("fn deadline frames = %#v, want 1 compact NDJSON error line", frames)
+		}
 	})
 
-	t.Run("unmarshalable_frame_writes_zero_bytes_and_returns_error", func(t *testing.T) {
+	t.Run("unmarshalable_frame_preserves_prior_frames_and_emits_compact_ndjson_error", func(t *testing.T) {
 		t.Parallel()
 		badData := []struct {
 			name string
@@ -259,15 +322,31 @@ func TestWatch_JSON(t *testing.T) {
 				if err == nil {
 					t.Fatal("Watch() = nil, want marshal error")
 				}
+				if !output.IsEmitted(err) {
+					t.Error("Watch() encode error must be marked emitted")
+				}
 				frames := rec.Frames()
-				if len(frames) != 1 || frames[0] != "{\"ok\":1}\n" {
-					t.Errorf("frames = %#v, want only first valid frame", frames)
+				if len(frames) != 2 {
+					t.Fatalf("frames = %#v, want 1 valid tick + 1 compact NDJSON error line", frames)
+				}
+				if frames[0] != "{\"ok\":1}\n" {
+					t.Errorf("frame 0 = %q, want %q", frames[0], "{\"ok\":1}\n")
+				}
+				if strings.Count(frames[1], "\n") != 1 || !strings.HasSuffix(frames[1], "\n") {
+					t.Fatalf("frame 1 is not single-line NDJSON: %q", frames[1])
+				}
+				var env output.Envelope
+				if err := json.Unmarshal([]byte(frames[1]), &env); err != nil {
+					t.Fatalf("frame 1 invalid JSON %q: %v", frames[1], err)
+				}
+				if env.Status != output.StatusError {
+					t.Errorf("frame 1 status = %q, want %q", env.Status, output.StatusError)
 				}
 			})
 		}
 	})
 
-	t.Run("write_error_propagates_immediately", func(t *testing.T) {
+	t.Run("write_error_propagates_immediately_and_marks_emitted", func(t *testing.T) {
 		t.Parallel()
 		wantErr := errors.New("disk full")
 		w := output.NewWriter(output.Config{JSON: true, Out: errWriter{err: wantErr}})
@@ -279,6 +358,9 @@ func TestWatch_JSON(t *testing.T) {
 		})
 		if !errors.Is(err, wantErr) {
 			t.Errorf("Watch() err = %v, want %v", err, wantErr)
+		}
+		if !output.IsEmitted(err) {
+			t.Error("Watch() write error in JSON mode must be marked emitted")
 		}
 		if calls != 1 {
 			t.Errorf("fn called %d times, want 1", calls)
