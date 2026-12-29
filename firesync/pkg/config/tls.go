@@ -36,8 +36,32 @@ func IsValidMongoConnectionString(uri string) bool {
 	}
 
 	authority := rest
+	afterAuthority := ""
 	if delimIdx := strings.IndexAny(rest, authorityDelimiters); delimIdx != -1 {
 		authority = rest[:delimIdx]
+		afterAuthority = rest[delimIdx:]
+	}
+	if afterAuthority != "" {
+		switch afterAuthority[0] {
+		case '#':
+			// MongoDB URIs do not treat '#' as an authority/fragment delimiter.
+			return false
+		case '?':
+			// Reject '@' in slashless query strings so unescaped '?' in passwords
+			// with numeric prefixes (for example "alice:1234?pw@host:27017/db")
+			// cannot masquerade as host:port and escape redaction.
+			if strings.Contains(afterAuthority, "@") {
+				return false
+			}
+		case '/':
+			// Reject '@' in the path segment so unescaped '/' in passwords with
+			// numeric prefixes (for example "alice:1234/pw@host:27017/db") fails
+			// validation and redaction fails closed.
+			pathPart, _, _ := strings.Cut(afterAuthority, "?")
+			if strings.Contains(pathPart, "@") {
+				return false
+			}
+		}
 	}
 
 	hostList := authority
@@ -140,13 +164,13 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 	}
 
 	sanitized := SanitizeConnectionString(trimmed)
-	// Parse the raw query string rather than the redacted copy so malformed
+	// Parse the raw query string directly (without cutting on '#', matching
+	// MongoDB's connstring parser) so '#' cannot hide TLS options and malformed
 	// percent-escapes in sensitive values are still rejected.
-	withoutFragment, _, _ := strings.Cut(trimmed, "#")
-	_, query, hasQuery := strings.Cut(withoutFragment, "?")
+	_, query, hasQuery := strings.Cut(trimmed, "?")
 
 	tlsEnabled := isSRV
-	var tlsOpt, sslOpt *bool
+	var explicitTLS *bool
 	var tlsInsecure, allowInvalidCerts, allowInvalidHosts bool
 
 	if hasQuery && query != "" {
@@ -172,19 +196,15 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 			}
 
 			switch strings.ToLower(key) {
-			case "tls":
+			case "tls", "ssl":
 				b, err := parseTransportBool(key, val, sanitized)
 				if err != nil {
 					return nil, err
 				}
-				tlsOpt = &b
-				tlsEnabled = b
-			case "ssl":
-				b, err := parseTransportBool(key, val, sanitized)
-				if err != nil {
-					return nil, err
+				if explicitTLS != nil && *explicitTLS != b {
+					return nil, fmt.Errorf("invalid connection string %q: conflicting tls and ssl options", sanitized)
 				}
-				sslOpt = &b
+				explicitTLS = &b
 				tlsEnabled = b
 			case "tlscafile", "sslcertificateauthorityfile",
 				"tlscertificatekeyfile", "sslclientcertificatekeyfile",
@@ -211,10 +231,6 @@ func InspectConnectionTransport(uri string) ([]string, error) {
 				allowInvalidHosts = b
 			}
 		}
-	}
-
-	if tlsOpt != nil && sslOpt != nil && *tlsOpt != *sslOpt {
-		return nil, fmt.Errorf("invalid connection string %q: conflicting tls and ssl options", sanitized)
 	}
 
 	var issues []string

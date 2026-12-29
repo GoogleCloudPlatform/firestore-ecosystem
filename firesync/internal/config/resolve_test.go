@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/config"
 )
@@ -748,6 +749,16 @@ func TestResolveConnections_TransportSecurityPolicy(t *testing.T) {
 				wantSub: "conflicting tls and ssl options",
 			},
 			{
+				name:    "conflicting duplicate tls=false and tls=true",
+				uri:     "mongodb://alice:" + srcSecret + "@source.example.com:27017/orders?tls=false&tls=true",
+				wantSub: "conflicting tls and ssl options",
+			},
+			{
+				name:    "conflicting duplicate ssl=false and ssl=true",
+				uri:     "mongodb://alice:" + srcSecret + "@source.example.com:27017/orders?ssl=false&ssl=true",
+				wantSub: "conflicting tls and ssl options",
+			},
+			{
 				name:    "invalid tls boolean",
 				uri:     "mongodb://alice:" + srcSecret + "@source.example.com:27017/orders?tls=maybe",
 				wantSub: `invalid boolean value "maybe"`,
@@ -775,13 +786,50 @@ func TestResolveConnections_TransportSecurityPolicy(t *testing.T) {
 			})
 		}
 	})
+	t.Run("hash in query value cannot bypass TLS 1.2+ policy", func(t *testing.T) {
+		bypassURIs := []struct {
+			name    string
+			uri     string
+			wantSub string
+		}{
+			{
+				name:    "srv with hash before tls=false",
+				uri:     "mongodb+srv://alice:" + srcSecret + "@source.example.net/orders?appName=a#b&tls=false",
+				wantSub: "TLS is disabled",
+			},
+			{
+				name:    "tls=true with hash before tlsInsecure=true",
+				uri:     "mongodb://alice:" + srcSecret + "@source.example.com:27017/orders?tls=true&appName=a#b&tlsInsecure=true",
+				wantSub: "tlsInsecure=true",
+			},
+		}
+
+		dstFile := writeSecretFile(t, "tls-dst.uri", validTargetSRVURI, 0o600)
+		for _, tc := range bypassURIs {
+			t.Run(tc.name, func(t *testing.T) {
+				srcFile := writeSecretFile(t, "hash-bypass.uri", tc.uri, 0o600)
+				cfg := newTestSyncConfig(srcFile, dstFile)
+
+				_, err := cfg.ResolveConnections(config.ResolveOptions{AllowInsecureTransport: false})
+				if err == nil {
+					t.Fatalf("ResolveConnections(%s) succeeded, want transport policy rejection", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.wantSub) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantSub)
+				}
+				if strings.Contains(err.Error(), srcSecret) {
+					t.Fatalf("error leaked source password: %v", err)
+				}
+			})
+		}
+	})
 }
 
 func TestResolveConnections_RedactsSensitiveQueryParams(t *testing.T) {
 	validDst := writeSecretFile(t, "tls-dst.uri", validTargetSRVURI, 0o600)
 
 	t.Run("masks sensitive query params in policy errors and warnings while preserving raw URI on success", func(t *testing.T) {
-		srcURI := "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=false&tlsCertificateKeyFilePassword=key-pass-99;sslClientCertificateKeyPassword=ssl-pass-88&authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#frag"
+		srcURI := "mongodb://alice:user-pw-1@source.example.com:27017/orders?tls=false&tlsCertificateKeyFilePassword=key-pass-99#key-suffix;sslClientCertificateKeyPassword=ssl-pass-88&authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#tok-suffix"
 		srcFile := writeSecretFile(t, "sensitive-query.uri", srcURI, 0o600)
 		cfg := newTestSyncConfig(srcFile, validDst)
 
@@ -789,12 +837,12 @@ func TestResolveConnections_RedactsSensitiveQueryParams(t *testing.T) {
 		if err == nil {
 			t.Fatal("ResolveConnections(AllowInsecureTransport: false) succeeded, want transport policy error")
 		}
-		for _, secret := range []string{"user-pw-1", "key-pass-99", "ssl-pass-88", "aws-tok-77"} {
+		for _, secret := range []string{"user-pw-1", "key-pass-99", "key-suffix", "ssl-pass-88", "aws-tok-77", "tok-suffix"} {
 			if strings.Contains(err.Error(), secret) {
 				t.Errorf("policy error leaked %q: %q", secret, err.Error())
 			}
 		}
-		wantMasked := "mongodb://alice:*****@source.example.com:27017/orders?tls=false&tlsCertificateKeyFilePassword=*****;sslClientCertificateKeyPassword=*****&authMechanismProperties=*****#frag"
+		wantMasked := "mongodb://alice:*****@source.example.com:27017/orders?tls=false&tlsCertificateKeyFilePassword=*****;sslClientCertificateKeyPassword=*****&authMechanismProperties=*****"
 		if !strings.Contains(err.Error(), wantMasked) {
 			t.Errorf("policy error = %q, want masked URI %q", err.Error(), wantMasked)
 		}
@@ -809,7 +857,7 @@ func TestResolveConnections_RedactsSensitiveQueryParams(t *testing.T) {
 		if len(res.Warnings) != 1 {
 			t.Fatalf("len(Warnings) = %d, want 1: %v", len(res.Warnings), res.Warnings)
 		}
-		for _, secret := range []string{"user-pw-1", "key-pass-99", "ssl-pass-88", "aws-tok-77"} {
+		for _, secret := range []string{"user-pw-1", "key-pass-99", "key-suffix", "ssl-pass-88", "aws-tok-77", "tok-suffix"} {
 			if strings.Contains(res.Warnings[0], secret) {
 				t.Errorf("warning leaked %q: %q", secret, res.Warnings[0])
 			}
@@ -897,7 +945,7 @@ func TestResolveConnections_RedactsSensitiveQueryParams(t *testing.T) {
 func TestResolvedConnections_RedactionAndSerialization(t *testing.T) {
 	t.Run("masks URI credentials and sensitive query params in String and GoString", func(t *testing.T) {
 		res := config.ResolvedConnections{
-			SourceURI: "mongodb://alice:src-pass-123@source.example.com:27017/orders?tls=true&tlsCertificateKeyFilePassword=key-pass-99;authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#frag",
+			SourceURI: "mongodb://alice:src-pass-123@source.example.com:27017/orders?tls=true&tlsCertificateKeyFilePassword=key-pass-99#key-suffix;authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#tok-suffix",
 			TargetURI: "mongodb+srv://access_token:p@ss-word-456@target.example.net/orders?sslClientCertificateKeyPassword=ssl-pass-88&retryWrites=false",
 			Warnings:  []string{"example warning"},
 		}
@@ -915,9 +963,9 @@ func TestResolvedConnections_RedactionAndSerialization(t *testing.T) {
 			{verb: "ptr %#v", out: fmt.Sprintf("%#v", &res)},
 		}
 
-		wantSrc := "mongodb://alice:*****@source.example.com:27017/orders?tls=true&tlsCertificateKeyFilePassword=*****;authMechanismProperties=*****#frag"
+		wantSrc := "mongodb://alice:*****@source.example.com:27017/orders?tls=true&tlsCertificateKeyFilePassword=*****;authMechanismProperties=*****"
 		wantDst := "mongodb+srv://access_token:*****@target.example.net/orders?sslClientCertificateKeyPassword=*****&retryWrites=false"
-		secrets := []string{"src-pass-123", "p@ss-word-456", "key-pass-99", "aws-tok-77", "ssl-pass-88"}
+		secrets := []string{"src-pass-123", "p@ss-word-456", "key-pass-99", "key-suffix", "aws-tok-77", "tok-suffix", "ssl-pass-88"}
 
 		for _, f := range formats {
 			for _, secret := range secrets {
@@ -946,6 +994,9 @@ func TestResolvedConnections_RedactionAndSerialization(t *testing.T) {
 			{name: "empty scheme with separator", raw: "://raw-secret-value", secret: "raw-secret-value"},
 			{name: "mongodb missing @", raw: "mongodb://alice:missing-at-secret", secret: "missing-at-secret"},
 			{name: "mongodb unescaped slash in password", raw: "mongodb://alice:pa/slash-secret@host:27017/orders", secret: "slash-secret"},
+			{name: "mongodb numeric password prefix before slash", raw: "mongodb://alice:1234/slash-secret@host:27017/orders?tls=false", secret: "slash-secret"},
+			{name: "mongodb numeric password prefix before query", raw: "mongodb://alice:1234?query-secret@host:27017/orders", secret: "query-secret"},
+			{name: "mongodb numeric password prefix before hash", raw: "mongodb://alice:1234#hash-secret@host:27017/orders", secret: "hash-secret"},
 			{name: "mongodb+srv hostless credentials", raw: "mongodb+srv://alice:hostless-secret@", secret: "hostless-secret"},
 			{name: "mongodb+srv explicit port", raw: "mongodb+srv://alice:srv-port-secret@cluster.example.net:27017/orders", secret: "srv-port-secret"},
 			{name: "mongodb+srv multiple hosts", raw: "mongodb+srv://alice:srv-multi-secret@h1.example.net,h2.example.net/orders", secret: "srv-multi-secret"},
@@ -1003,6 +1054,27 @@ func TestResolvedConnections_RedactionAndSerialization(t *testing.T) {
 		}
 		if want := `{"warnings":["sanitized warning"]}`; out != want {
 			t.Errorf("json.Marshal(ResolvedConnections) = %s, want %s", out, want)
+		}
+	})
+
+	t.Run("yaml.Marshal omits SourceURI and TargetURI", func(t *testing.T) {
+		res := config.ResolvedConnections{
+			SourceURI: "mongodb://alice:yaml-src-secret@source.example.com:27017/orders?tls=true",
+			TargetURI: "mongodb+srv://bob:yaml-dst-secret@target.example.net/orders",
+			Warnings:  []string{"sanitized warning"},
+		}
+		data, err := yaml.Marshal(res)
+		if err != nil {
+			t.Fatalf("yaml.Marshal(ResolvedConnections) failed: %v", err)
+		}
+		out := string(data)
+		for _, forbidden := range []string{"yaml-src-secret", "yaml-dst-secret", "source.example.com", "target.example.net"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("yaml.Marshal leaked %q: %s", forbidden, out)
+			}
+		}
+		if want := "warnings:\n    - sanitized warning\n"; out != want {
+			t.Errorf("yaml.Marshal(ResolvedConnections) = %q, want %q", out, want)
 		}
 	})
 }

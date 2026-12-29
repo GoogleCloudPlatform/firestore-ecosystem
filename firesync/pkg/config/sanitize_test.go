@@ -148,9 +148,14 @@ func TestSanitizeConnectionString(t *testing.T) {
 			want: "://alice:*****@host:27017/db",
 		},
 		{
-			name: "sensitive_query_params_with_amp_semicolon_and_fragment",
-			uri:  "mongodb://alice:s3cr3t@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99;sslClientCertificateKeyPassword=ssl-pass-88&authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#frag",
-			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****;sslClientCertificateKeyPassword=*****&authMechanismProperties=*****#frag",
+			name: "sensitive_query_params_with_amp_semicolon_and_hash_in_value",
+			uri:  "mongodb://alice:s3cr3t@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99;sslClientCertificateKeyPassword=ssl-pass-88&authMechanismProperties=AWS_SESSION_TOKEN:aws-tok-77#tok-suffix",
+			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****;sslClientCertificateKeyPassword=*****&authMechanismProperties=*****",
+		},
+		{
+			name: "hash_inside_keyfile_password_before_next_param",
+			uri:  "mongodb://alice:s3cr3t@host:27017/db?tls=false&tlsCertificateKeyFilePassword=part1#part2-secret&replicaSet=rs0",
+			want: "mongodb://alice:*****@host:27017/db?tls=false&tlsCertificateKeyFilePassword=*****&replicaSet=rs0",
 		},
 		{
 			name: "sensitive_query_params_without_userinfo",
@@ -190,13 +195,13 @@ func TestRedactMongoConnectionString(t *testing.T) {
 			want: "",
 		},
 		{
-			name: "valid_mongodb_masks_password_and_sensitive_query",
-			uri:  "mongodb://alice:p@ss-123@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99#frag",
-			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****#frag",
+			name: "valid_mongodb_masks_password_and_sensitive_query_with_hash",
+			uri:  "mongodb://alice:p@ss-123@host:27017/db?tls=true&tlsCertificateKeyFilePassword=key-pass-99#part2-secret",
+			want: "mongodb://alice:*****@host:27017/db?tls=true&tlsCertificateKeyFilePassword=*****",
 		},
 		{
-			name: "valid_mongodb_srv_masks_password_and_auth_props",
-			uri:  "mongodb+srv://bob:srv-secret@cluster.example.net/db?authMechanismProperties=AWS_SESSION_TOKEN:tok-77",
+			name: "valid_mongodb_srv_masks_password_and_auth_props_with_hash",
+			uri:  "mongodb+srv://bob:srv-secret@cluster.example.net/db?authMechanismProperties=AWS_SESSION_TOKEN:tok-77#tok-secret",
 			want: "mongodb+srv://bob:*****@cluster.example.net/db?authMechanismProperties=*****",
 		},
 		{
@@ -222,6 +227,21 @@ func TestRedactMongoConnectionString(t *testing.T) {
 		{
 			name: "unescaped_slash_in_password_redacted",
 			uri:  "mongodb://alice:pa/ss@host:27017/db",
+			want: "[REDACTED]",
+		},
+		{
+			name: "numeric_password_prefix_before_slash_redacted",
+			uri:  "mongodb://alice:1234/secret-pw@host:27017/orders?tls=false",
+			want: "[REDACTED]",
+		},
+		{
+			name: "numeric_password_prefix_before_question_mark_redacted",
+			uri:  "mongodb://alice:1234?secret-pw@host:27017/orders",
+			want: "[REDACTED]",
+		},
+		{
+			name: "numeric_password_prefix_before_hash_redacted",
+			uri:  "mongodb://alice:1234#secret-pw@host:27017/orders",
 			want: "[REDACTED]",
 		},
 		{

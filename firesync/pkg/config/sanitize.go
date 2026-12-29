@@ -80,8 +80,10 @@ func RedactMongoConnectionString(uri string) string {
 }
 
 func sanitizeQueryParams(uri string) string {
-	beforeFrag, frag, hasFrag := strings.Cut(uri, "#")
-	base, query, hasQuery := strings.Cut(beforeFrag, "?")
+	// MongoDB connection strings do not treat '#' as a fragment delimiter, so
+	// scan the entire query string verbatim to avoid leaking secret suffixes
+	// containing '#'.
+	base, query, hasQuery := strings.Cut(uri, "?")
 	if !hasQuery || query == "" {
 		return uri
 	}
@@ -110,10 +112,6 @@ func sanitizeQueryParams(uri string) string {
 		start = i + 1
 	}
 
-	if hasFrag {
-		b.WriteByte('#')
-		b.WriteString(frag)
-	}
 	return b.String()
 }
 

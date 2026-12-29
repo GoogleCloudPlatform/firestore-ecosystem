@@ -42,9 +42,9 @@ type ResolveOptions struct {
 // warnings (such as overly permissive file modes or insecure transport) produced
 // during resolution.
 type ResolvedConnections struct {
-	SourceURI string   `json:"-"`
-	TargetURI string   `json:"-"`
-	Warnings  []string `json:"warnings,omitempty"`
+	SourceURI string   `yaml:"-" json:"-"`
+	TargetURI string   `yaml:"-" json:"-"`
+	Warnings  []string `yaml:"warnings,omitempty" json:"warnings,omitempty"`
 }
 
 // String returns a redacted representation of r safe for logging.
