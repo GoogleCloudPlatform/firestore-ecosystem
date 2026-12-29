@@ -32,10 +32,6 @@ func toInt64(v any) (int64, bool) {
 	return bsonutil.ToInt64(v)
 }
 
-func toFloat64(v any) (float64, bool) {
-	return bsonutil.ToFloat64(v)
-}
-
 func isNaNValue(v any) bool {
 	return bsonutil.IsNaN(v)
 }

@@ -28,9 +28,9 @@ import (
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/bsonutil"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tools/sync/partition"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // BSONType aliases bsonutil.Type to preserve source and type compatibility for
@@ -368,125 +368,22 @@ func GetBSONType(val any) BSONType {
 // TODO: Remove this re-export once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 var CandidateBSONTypes = bsonutil.CandidateTypes()
 
-// isPartitionableBSONType reports whether t is a range-partitionable BSON _id type in CandidateBSONTypes.
-func isPartitionableBSONType(t BSONType) bool {
-	return bsonutil.IsPartitionable(t)
-}
-
-// discoverableBSONTypes extends CandidateBSONTypes with trailing types (regex, maxKey) that sort
-// after timestamp in MongoDB's B-tree comparison order so unpartitioned fallback checkpointing
-// and resumption never silently drop those _id types.
-var discoverableBSONTypes = bsonutil.DiscoverableTypes()
-
 // DiscoverPresentBSONTypeCounts probes discoverable BSON _id types using index-covered endpoint seeks and targeted CountDocuments queries.
+//
+// Re-exported from internal/tools/sync/partition to preserve compatibility for
+// legacy pkg/migration callers and tests during the incremental migration.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func DiscoverPresentBSONTypeCounts(ctx context.Context, collection *mongo.Collection, limit int64) (map[BSONType]int64, error) {
-	if collection == nil {
-		return nil, fmt.Errorf("collection cannot be nil")
-	}
-	if limit <= 0 {
-		limit = 2000
-	}
-
-	discoverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	// Step 1: Fast O(1) index endpoint seeks (Global Min & Max _id)
-	var minDoc, maxDoc bson.M
-	errMin := collection.FindOne(discoverCtx, bson.D{}, options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}}).SetSort(bson.D{{Key: "_id", Value: 1}})).Decode(&minDoc)
-	errMax := collection.FindOne(discoverCtx, bson.D{}, options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}}).SetSort(bson.D{{Key: "_id", Value: -1}})).Decode(&maxDoc)
-
-	// If collection is empty, return empty map immediately (0 count queries)
-	if errors.Is(errMin, mongo.ErrNoDocuments) || errors.Is(errMax, mongo.ErrNoDocuments) {
-		return make(map[BSONType]int64), nil
-	}
-
-	if errMin == nil && errMax == nil && len(minDoc) > 0 && len(maxDoc) > 0 {
-		minType := GetBSONType(minDoc["_id"])
-		maxType := GetBSONType(maxDoc["_id"])
-
-		// Homogeneous collection: min and max BSON types are identical
-		if minType != "" && minType == maxType {
-			typeCounts := make(map[BSONType]int64, 1)
-			if limit == 1 {
-				// Caller only checks for type presence; minDoc already confirms existence
-				typeCounts[minType] = 1
-				return typeCounts, nil
-			}
-			filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: string(minType)}}}}
-			cnt, err := collection.CountDocuments(discoverCtx, filter, options.Count().SetLimit(limit))
-			if err != nil {
-				return nil, fmt.Errorf("failed to probe BSON type '%s': %w", minType, err)
-			}
-			if cnt > 0 {
-				typeCounts[minType] = cnt
-			}
-			return typeCounts, nil
-		}
-
-		// Mixed collection: only probe types between minType and maxType in canonical BSON order
-		minIdx, maxIdx := -1, -1
-		for i, t := range discoverableBSONTypes {
-			if t == minType {
-				minIdx = i
-			}
-			if t == maxType {
-				maxIdx = i
-			}
-			if minIdx != -1 && maxIdx != -1 {
-				break
-			}
-		}
-		if minIdx != -1 && maxIdx != -1 && minIdx < maxIdx {
-			typeCounts := make(map[BSONType]int64)
-			for i := minIdx; i <= maxIdx; i++ {
-				candType := discoverableBSONTypes[i]
-				if limit == 1 && (candType == minType || candType == maxType) {
-					// minDoc/maxDoc already confirm presence for the boundary types
-					typeCounts[candType] = 1
-					continue
-				}
-				filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: string(candType)}}}}
-				cnt, err := collection.CountDocuments(discoverCtx, filter, options.Count().SetLimit(limit))
-				if err != nil {
-					return nil, fmt.Errorf("failed to probe BSON type '%s': %w", candType, err)
-				}
-				if cnt > 0 {
-					typeCounts[candType] = cnt
-				}
-			}
-			return typeCounts, nil
-		}
-	}
-
-	// Fallback to legacy probe across all discoverable types if index seek fails
-	typeCounts := make(map[BSONType]int64)
-	countOpts := options.Count().SetLimit(limit)
-	for _, bType := range discoverableBSONTypes {
-		filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: string(bType)}}}}
-		cnt, err := collection.CountDocuments(discoverCtx, filter, countOpts)
-		if err != nil {
-			return nil, fmt.Errorf("failed to probe BSON type '%s': %w", bType, err)
-		}
-		if cnt > 0 {
-			typeCounts[bType] = cnt
-		}
-	}
-
-	return typeCounts, nil
+	return partition.DiscoverPresentBSONTypeCounts(ctx, collection, limit)
 }
 
 // DiscoverPresentBSONTypes returns the unique canonical BSONTypes of the _id field present in the collection.
+//
+// Re-exported from internal/tools/sync/partition to preserve compatibility for
+// legacy pkg/migration callers and tests during the incremental migration.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func DiscoverPresentBSONTypes(ctx context.Context, collection *mongo.Collection) ([]BSONType, error) {
-	counts, err := DiscoverPresentBSONTypeCounts(ctx, collection, 1)
-	if err != nil {
-		return nil, err
-	}
-
-	var types []BSONType
-	for _, bType := range discoverableBSONTypes {
-		if counts[bType] > 0 {
-			types = append(types, bType)
-		}
-	}
-	return types, nil
+	return partition.DiscoverPresentBSONTypes(ctx, collection)
 }
