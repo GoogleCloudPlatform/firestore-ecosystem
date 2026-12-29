@@ -108,6 +108,7 @@ What to know:
 ```text
 firesync/
 ├── cmd/firesync/        # CLI entry point (main.go lifecycle, cli.go flags/validation, rlimit*.go)
+├── internal/bsonutil/   # Canonical BSON type classification, B-tree value ordering, and _id helpers
 ├── internal/state/      # Shared state directory constants, normalization, creation helpers, and legacy root-state checks
 ├── pkg/config/          # Config file loading, validation, defaults, and the list of modes
 ├── pkg/db/              # MongoDB client wrapper (connections, index builds)
@@ -124,7 +125,7 @@ Main files in `pkg/migration/`:
 | Area | Files |
 |---|---|
 | Orchestration | `migrator.go` (modes, backfill orchestration, state handling), `migrationstate.go` (initial migration state file) |
-| Backfill | `backfill_parallel.go` (work-stealing parallel backfill), `parallel_read.go` (split planning), `backfill_reader.go` (split cursors), `backfill_checkpoint.go`, `backfill_tracker.go`, `backfill_resumption.go` (checkpoints and resume), `bson_compare.go` (BSON ordering), `throttler.go` (write ramp-up) |
+| Backfill | `backfill_parallel.go` (work-stealing parallel backfill), `parallel_read.go` (split planning), `backfill_reader.go` (split cursors), `backfill_checkpoint.go`, `backfill_tracker.go`, `backfill_resumption.go` (checkpoints and resume), `bson_compare.go` (legacy facade delegating BSON ordering to `internal/bsonutil/`), `throttler.go` (write ramp-up) |
 | CDC | `client_stream.go` (client-level change streams), `parallel.go` (event distribution, workers, partition tracking), `resumetoken.go` (resume tokens), `prereq_check.go` (source version/topology checks), `utils.go` (partition pipeline helpers) |
 | Reliability | `retry.go` (retries, backoff, batch splitting), `dlq.go` (dead letter queue) |
 | Data handling | `transform.go` (field and `_id` transformations), `compatibility.go` (dry-run compatibility checks) |
