@@ -18,6 +18,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -51,6 +52,9 @@ type CollectionPartitioner struct {
 }
 
 // NewCollectionPartitioner creates a new collection partitioner.
+// A nil log defaults to a silent no-op logger. idTypeForPartition is retained
+// only for debug logging and legacy config compatibility; partitioning always
+// discovers active _id BSON types automatically.
 func NewCollectionPartitioner(sourceCollection *mongo.Collection, log Logger, maxPartitions, minDocsPerPartition, sampleSize int, idTypeForPartition string) *CollectionPartitioner {
 	if log == nil {
 		log = noopLogger{}
@@ -65,7 +69,8 @@ func NewCollectionPartitioner(sourceCollection *mongo.Collection, log Logger, ma
 	}
 }
 
-// CalculatePartitionCount calculates the optimal split count based on document count, min docs per partition, and max partitions.
+// CalculatePartitionCount returns floor(totalCount / max(1, minDocsPerPartition))
+// clamped to [1, max(1, maxPartitions)], returning 1 when totalCount < minDocsPerPartition.
 func CalculatePartitionCount(totalCount int64, minDocsPerPartition, maxPartitions int) int {
 	if minDocsPerPartition <= 0 {
 		minDocsPerPartition = 1
@@ -86,8 +91,19 @@ func CalculatePartitionCount(totalCount int64, minDocsPerPartition, maxPartition
 	return int(splits)
 }
 
-// CalculatePartitionCount calculates the optimal split count for the partitioner's configured settings.
+func (p *CollectionPartitioner) logger() Logger {
+	if p == nil || p.log == nil {
+		return noopLogger{}
+	}
+	return p.log
+}
+
+// CalculatePartitionCount returns floor(count / max(1, p.minDocsPerPartition))
+// clamped to [1, max(1, p.maxPartitions)], or 1 when p is nil.
 func (p *CollectionPartitioner) CalculatePartitionCount(count int64) int {
+	if p == nil {
+		return 1
+	}
 	return CalculatePartitionCount(count, p.minDocsPerPartition, p.maxPartitions)
 }
 
@@ -116,6 +132,10 @@ func SimpleIDCollation() *options.Collation {
 //     deduplicate cut-points in MongoDB B-tree order and emit half-open
 //     [$gte, $lt) $type range filters (with contiguous interpolation fallbacks).
 func (p *CollectionPartitioner) Partition(ctx context.Context) ([]bson.D, error) {
+	if p == nil || p.sourceCollection == nil {
+		return nil, errors.New("source collection cannot be nil")
+	}
+
 	// Stage 1. - Estimate collection size from metadata and calculate target split budget.
 	estimatedCount, partitionCount, err := p.estimateSplitBudget(ctx)
 	if err != nil {
@@ -164,9 +184,9 @@ func (p *CollectionPartitioner) estimateSplitBudget(ctx context.Context) (int64,
 	}
 
 	partitionCount := p.CalculatePartitionCount(count)
-	p.log.Infof("Partitioning collection %s (~%d documents) into up to %d splits", p.sourceCollection.Name(), count, partitionCount)
+	p.logger().Infof("Partitioning collection %s (~%d documents) into up to %d splits", p.sourceCollection.Name(), count, partitionCount)
 	if p.idTypeForPartition != "" && p.idTypeForPartition != "auto" {
-		p.log.Debugf("Collection %s configured with idTypeForPartition=%q; using unified type-isolated partitioning across discovered _id types", p.sourceCollection.Name(), p.idTypeForPartition)
+		p.logger().Debugf("Collection %s configured with idTypeForPartition=%q; using unified type-isolated partitioning across discovered _id types", p.sourceCollection.Name(), p.idTypeForPartition)
 	}
 	return count, partitionCount, nil
 }

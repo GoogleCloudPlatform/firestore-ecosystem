@@ -61,12 +61,12 @@ func buildSplitsForTypeBucket(tb typeBounds, rawSamples []any, numSplits int) []
 	return buildSingleTypeFallbackSlices(tb.bsonType, tb.minKey, tb.maxKey, merged, numSplits)
 }
 
-func mergeAndDeduplicateSamples(minKey any, sortedSamples []any, maxKey any) []any {
-	combined := make([]any, 0, len(sortedSamples)+2)
+func mergeAndDeduplicateSamples(minKey any, rawSamples []any, maxKey any) []any {
+	combined := make([]any, 0, len(rawSamples)+2)
 	if minKey != nil {
 		combined = append(combined, minKey)
 	}
-	combined = append(combined, sortedSamples...)
+	combined = append(combined, rawSamples...)
 	if maxKey != nil {
 		combined = append(combined, maxKey)
 	}

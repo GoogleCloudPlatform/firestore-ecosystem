@@ -62,7 +62,7 @@ func (p *CollectionPartitioner) discoverActiveTypeBounds(ctx context.Context, es
 	}
 	if hasUnlistedType || len(activeTypes) == 0 {
 		if hasUnlistedType {
-			p.log.Infof("Detected unlisted or NaN BSON _id value in %s; falling back to single unpartitioned scan for full coverage", p.sourceCollection.Name())
+			p.logger().Infof("Detected unlisted or NaN BSON _id value in %s; falling back to single unpartitioned scan for full coverage", p.sourceCollection.Name())
 		}
 		return nil, true, nil
 	}
@@ -200,7 +200,11 @@ func findExtremeID(ctx context.Context, coll *mongo.Collection, filter bson.D, s
 	return doc.ID, true, nil
 }
 
-// DiscoverPresentBSONTypeCounts probes discoverable BSON _id types using index-covered endpoint seeks and targeted CountDocuments queries.
+// DiscoverPresentBSONTypeCounts probes discoverable BSON _id types using index-covered
+// endpoint seeks and targeted CountDocuments queries (capped at limit, defaulting to 2000
+// when limit <= 0). Returns an error if collection is nil. When limit == 1, boundary types
+// confirmed by the endpoint seeks skip CountDocuments. FindOne probes intentionally omit a
+// custom collation to preserve legacy query behavior.
 func DiscoverPresentBSONTypeCounts(ctx context.Context, collection *mongo.Collection, limit int64) (map[bsonutil.Type]int64, error) {
 	if collection == nil {
 		return nil, fmt.Errorf("collection cannot be nil")

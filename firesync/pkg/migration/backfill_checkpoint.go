@@ -368,22 +368,22 @@ func GetBSONType(val any) BSONType {
 // TODO: Remove this re-export once legacy pkg/migration is retired and firesync/e2e no longer depends on pkg/migration.
 var CandidateBSONTypes = bsonutil.CandidateTypes()
 
-// isPartitionableBSONType reports whether t is a range-partitionable BSON _id type in CandidateBSONTypes.
-func isPartitionableBSONType(t BSONType) bool {
-	return bsonutil.IsPartitionable(t)
-}
-
-// discoverableBSONTypes extends CandidateBSONTypes with trailing types (regex, maxKey) that sort
-// after timestamp in MongoDB's B-tree comparison order so unpartitioned fallback checkpointing
-// and resumption never silently drop those _id types.
-var discoverableBSONTypes = bsonutil.DiscoverableTypes()
-
 // DiscoverPresentBSONTypeCounts probes discoverable BSON _id types using index-covered endpoint seeks and targeted CountDocuments queries.
+//
+// Re-exported from internal/tools/sync/partition to preserve compatibility for
+// legacy pkg/migration callers and tests during the incremental migration.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func DiscoverPresentBSONTypeCounts(ctx context.Context, collection *mongo.Collection, limit int64) (map[BSONType]int64, error) {
 	return partition.DiscoverPresentBSONTypeCounts(ctx, collection, limit)
 }
 
 // DiscoverPresentBSONTypes returns the unique canonical BSONTypes of the _id field present in the collection.
+//
+// Re-exported from internal/tools/sync/partition to preserve compatibility for
+// legacy pkg/migration callers and tests during the incremental migration.
+//
+// TODO: Remove this re-export once legacy pkg/migration is retired.
 func DiscoverPresentBSONTypes(ctx context.Context, collection *mongo.Collection) ([]BSONType, error) {
 	return partition.DiscoverPresentBSONTypes(ctx, collection)
 }

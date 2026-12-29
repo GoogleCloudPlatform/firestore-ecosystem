@@ -123,3 +123,178 @@ func TestCollectionPartitioner_FallbackForRegexAndMaxKey(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionPartitioner_FacadeGuardsAndNilLogger(t *testing.T) {
+	t.Run("nil_and_zero_receivers_fail_safely", func(t *testing.T) {
+		var nilPart *CollectionPartitioner
+		if got := nilPart.CalculatePartitionCount(1000); got != 1 {
+			t.Errorf("(*CollectionPartitioner)(nil).CalculatePartitionCount(1000) = %d, want 1", got)
+		}
+		if _, err := nilPart.Partition(t.Context()); err == nil {
+			t.Error("(*CollectionPartitioner)(nil).Partition() error = nil, want error")
+		}
+		if _, err := nilPart.RecommendIDPartitioning(t.Context()); err == nil {
+			t.Error("(*CollectionPartitioner)(nil).RecommendIDPartitioning() error = nil, want error")
+		}
+
+		zeroPart := &CollectionPartitioner{}
+		if got := zeroPart.CalculatePartitionCount(1000); got != 1 {
+			t.Errorf("(&CollectionPartitioner{}).CalculatePartitionCount(1000) = %d, want 1", got)
+		}
+		if _, err := zeroPart.Partition(t.Context()); err == nil {
+			t.Error("(&CollectionPartitioner{}).Partition() error = nil, want error")
+		}
+		if _, err := zeroPart.RecommendIDPartitioning(t.Context()); err == nil {
+			t.Error("(&CollectionPartitioner{}).RecommendIDPartitioning() error = nil, want error")
+		}
+	})
+
+	t.Run("typed_nil_logger_does_not_panic_during_partition_or_recommend", func(t *testing.T) {
+		sampleOID, err := primitive.ObjectIDFromHex("60a000000000000000000001")
+		if err != nil {
+			t.Fatalf("ObjectIDFromHex error = %v", err)
+		}
+		coll := newMockCollection(t, "src", "small", func(_ context.Context, cmdName string, _ bson.Raw, _ int) bson.D {
+			switch cmdName {
+			case "count":
+				return bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: int64(5)}}
+			case "aggregate":
+				return mockFirstBatchCursor("src.small", []bson.D{{{Key: "_id", Value: sampleOID}}})
+			default:
+				return bson.D{{Key: "ok", Value: 1}}
+			}
+		})
+
+		// Pass explicit nil *logger.Logger to verify NewCollectionPartitioner does not wrap a typed nil.
+		p := NewCollectionPartitioner(coll, nil, 4, 100, 64, "objectid")
+		if got := CalculatePartitionCount(500, 100, 4); got != 4 {
+			t.Errorf("CalculatePartitionCount(500, 100, 4) = %d, want 4", got)
+		}
+		if got := p.CalculatePartitionCount(500); got != 4 {
+			t.Errorf("p.CalculatePartitionCount(500) = %d, want 4", got)
+		}
+
+		splits, err := p.Partition(t.Context())
+		if err != nil {
+			t.Fatalf("Partition() with nil logger error = %v", err)
+		}
+		if diff := cmp.Diff([]bson.D{{}}, splits); diff != "" {
+			t.Errorf("Partition() mismatch (-want +got):\n%s", diff)
+		}
+
+		rec, err := p.RecommendIDPartitioning(t.Context())
+		if err != nil {
+			t.Fatalf("RecommendIDPartitioning() with nil logger error = %v", err)
+		}
+		if rec != "objectid" {
+			t.Errorf("RecommendIDPartitioning() = %q, want %q", rec, "objectid")
+		}
+	})
+}
+
+func TestCollectionPartitioner_CheckpointRoundTripCompatibility(t *testing.T) {
+	t.Run("unsampled_int64_above_2_to_53_round_trips_through_checkpoints", func(t *testing.T) {
+		minLarge := int64(1<<53) + 1
+		maxLarge := int64(1<<53) + 101
+		coll := newMockCollection(t, "src", "bigints", func(_ context.Context, cmdName string, cmd bson.Raw, _ int) bson.D {
+			switch cmdName {
+			case "count":
+				return bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: int64(400)}}
+			case "find":
+				sortDir := 1
+				if sVal, err := cmd.LookupErr("sort", "_id"); err == nil {
+					if d, ok := sVal.AsInt64OK(); ok && d < 0 {
+						sortDir = -1
+					}
+				}
+				id := minLarge
+				if sortDir < 0 {
+					id = maxLarge
+				}
+				return mockFirstBatchCursor("src.bigints", []bson.D{{{Key: "_id", Value: id}}})
+			case "aggregate":
+				return mockCommandError(28799, "SampleFailed", "simulated $sample failure")
+			default:
+				return bson.D{{Key: "ok", Value: 1}}
+			}
+		})
+
+		p := NewCollectionPartitioner(coll, newDiscardLogger(), 4, 50, 64, "auto")
+		splits, err := p.Partition(t.Context())
+		if err != nil {
+			t.Fatalf("Partition() error = %v", err)
+		}
+		if len(splits) != 4 {
+			t.Fatalf("Partition() len = %d, want 4", len(splits))
+		}
+		for i, s := range splits {
+			if _, modErr := getBSONValue(s, "_id", "$mod"); modErr == nil {
+				t.Fatalf("split %d unexpectedly used $mod: %v", i, s)
+			}
+			cp := &PartitionCheckpoint{
+				PartitionIndex: i,
+				TotalSplits:    len(splits),
+				TypeProgress:   ExtractTypeRangeBoundariesFromFilter(s),
+			}
+			rebuilt, err := BuildPartitionFilterFromCheckpoint(cp)
+			if err != nil {
+				t.Fatalf("split %d failed BuildPartitionFilterFromCheckpoint: %v (filter=%v)", i, err, s)
+			}
+			if len(rebuilt) == 0 {
+				t.Fatalf("split %d rebuilt empty filter", i)
+			}
+		}
+		if end0, err := getBSONValue(splits[0], "_id", "$lt"); err != nil || end0 != minLarge+25 {
+			t.Errorf("splits[0] $lt = %v (err=%v), want exact int64 %d", end0, err, minLarge+25)
+		}
+	})
+
+	t.Run("mixed_bool_string_objectId_splits_round_trip_through_checkpoints", func(t *testing.T) {
+		oidMin, _ := primitive.ObjectIDFromHex("600000000000000000000001")
+		oidMid, _ := primitive.ObjectIDFromHex("620000000000000000000050")
+		oidMax, _ := primitive.ObjectIDFromHex("650000000000000000000099")
+
+		ids := []any{"a", "m", "z", oidMin, oidMid, oidMax, false, true}
+		store := newMockBTreeCollection(ids, false, false)
+		coll := newMockCollection(t, "src", "mixed", func(_ context.Context, cmdName string, cmd bson.Raw, _ int) bson.D {
+			if cmdName == "count" {
+				return bson.D{{Key: "ok", Value: 1}, {Key: "n", Value: int64(500)}}
+			}
+			return store.respond("src", cmdName, cmd)
+		})
+
+		p := NewCollectionPartitioner(coll, newDiscardLogger(), 6, 50, 64, "auto")
+		splits, err := p.Partition(t.Context())
+		if err != nil {
+			t.Fatalf("Partition() error = %v", err)
+		}
+		if len(splits) < 3 {
+			t.Fatalf("Partition() len = %d, want >= 3 across string, objectId, and bool", len(splits))
+		}
+		seenTypes := make(map[string]bool)
+		for i, s := range splits {
+			if typeVal, err := getBSONValue(s, "_id", "$type"); err == nil {
+				if ts, ok := typeVal.(string); ok {
+					seenTypes[ts] = true
+				}
+			}
+			cp := &PartitionCheckpoint{
+				PartitionIndex: i,
+				TotalSplits:    len(splits),
+				TypeProgress:   ExtractTypeRangeBoundariesFromFilter(s),
+			}
+			rebuilt, err := BuildPartitionFilterFromCheckpoint(cp)
+			if err != nil {
+				t.Fatalf("split %d failed BuildPartitionFilterFromCheckpoint: %v (filter=%v)", i, err, s)
+			}
+			if len(rebuilt) == 0 {
+				t.Fatalf("split %d rebuilt empty filter", i)
+			}
+		}
+		for _, wantType := range []string{"string", "objectId", "bool"} {
+			if !seenTypes[wantType] {
+				t.Errorf("missing expected $type %q in emitted splits (seen=%v)", wantType, seenTypes)
+			}
+		}
+	})
+}

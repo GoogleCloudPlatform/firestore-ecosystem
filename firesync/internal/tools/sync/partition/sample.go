@@ -44,10 +44,10 @@ func (p *CollectionPartitioner) sampleAndAllocateTypeSplits(ctx context.Context,
 		if ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
 		}
-		p.log.Warnf("Collection-level $sample failed for %s (%v); using index-probed fallback splits", p.sourceCollection.Name(), err)
+		p.logger().Warnf("Collection-level $sample failed for %s (%v); using index-probed fallback splits", p.sourceCollection.Name(), err)
 		sampledByType = make(map[bsonutil.Type][]any)
 	} else if sawUnlistedSample {
-		p.log.Infof("Sampled unlisted or NaN BSON _id value in %s; falling back to single unpartitioned scan for full coverage", p.sourceCollection.Name())
+		p.logger().Infof("Sampled unlisted or NaN BSON _id value in %s; falling back to single unpartitioned scan for full coverage", p.sourceCollection.Name())
 		return nil, nil, true, nil
 	}
 
@@ -160,7 +160,7 @@ func allocateSplitsAcrossTypes(activeTypes []typeBounds, targetSplits int) map[b
 		return alloc
 	}
 
-	// Reconcile negative rounding drift by decrementing splittable types with alloc > 1 (lowest weight first).
+	// Reconcile negative rounding drift by decrementing splittable types with alloc > 1 (largest allocation first, breaking ties by lowest weight).
 	for diff < 0 {
 		victimIdx := -1
 		for i, tb := range splittable {

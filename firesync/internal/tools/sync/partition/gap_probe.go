@@ -70,7 +70,7 @@ func (p *CollectionPartitioner) refineSampledObjectIDGaps(ctx context.Context, a
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			p.log.Warnf("ObjectId midpoint gap probing stopped early for %s (%v); proceeding with %d cut-points", p.sourceCollection.Name(), err, len(refinedPoints))
+			p.logger().Warnf("ObjectId midpoint gap probing stopped early for %s (%v); proceeding with %d cut-points", p.sourceCollection.Name(), err, len(refinedPoints))
 		}
 		refined := make([]any, len(refinedPoints))
 		for i, oid := range refinedPoints {

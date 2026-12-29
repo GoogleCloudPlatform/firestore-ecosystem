@@ -78,14 +78,20 @@ func TestBuildTypeScopedPartitionFilters_StringAndNumericIDs(t *testing.T) {
 		if err != nil || val0 != 40 {
 			t.Errorf("filter[0] $lt = %v (err=%v), want 40", val0, err)
 		}
-		start1, _ := getBSONValue(filters[1], "_id", "$gte")
-		end1, _ := getBSONValue(filters[1], "_id", "$lt")
+		start1, err := getBSONValue(filters[1], "_id", "$gte")
+		if err != nil {
+			t.Fatalf("filter[1] $gte error = %v", err)
+		}
+		end1, err := getBSONValue(filters[1], "_id", "$lt")
+		if err != nil {
+			t.Fatalf("filter[1] $lt error = %v", err)
+		}
 		if start1 != 40 || end1 != 80 {
 			t.Errorf("filter[1] bounds = [%v, %v), want [40, 80)", start1, end1)
 		}
-		start2, _ := getBSONValue(filters[2], "_id", "$gte")
-		if start2 != 80 {
-			t.Errorf("filter[2] $gte = %v, want 80", start2)
+		start2, err := getBSONValue(filters[2], "_id", "$gte")
+		if err != nil || start2 != 80 {
+			t.Errorf("filter[2] $gte = %v (err=%v), want 80", start2, err)
 		}
 	})
 }
