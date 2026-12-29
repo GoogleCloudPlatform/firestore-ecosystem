@@ -419,6 +419,18 @@ spec:
 		{name: "struct section given sequence", raw: minimalSyncYAMLWithTopLevel("backfill: []"), wantErr: "cannot unmarshal !!seq into config.BackfillConfig"},
 		{name: "rename map given sequence", raw: minimalSyncYAMLWithSpec("collections:\n  rename: []"), wantErr: "cannot unmarshal !!seq into map[string]string"},
 		{name: "include slice given mapping", raw: minimalSyncYAMLWithSpec("collections:\n  include: {}"), wantErr: "cannot unmarshal !!map into []string"},
+		{name: "root null scalar", raw: "null\n", wantErr: "root must not be null"},
+		{name: "root document marker only", raw: "---\n", wantErr: "root must not be null"},
+		{name: "explicit null stateDir", raw: minimalSyncYAMLWithSpec("stateDir: null"), wantErr: "spec.stateDir must not be null"},
+		{name: "tilde null logging.level", raw: minimalSyncYAMLWithTopLevel("logging:\n  level: ~"), wantErr: "logging.level must not be null"},
+		{name: "bare empty backfill mapping key", raw: minimalSyncYAMLWithTopLevel("backfill:"), wantErr: "backfill must not be null"},
+		{name: "explicit null workers", raw: minimalSyncYAMLWithTopLevel("backfill:\n  read:\n    workers: null"), wantErr: "backfill.read.workers must not be null"},
+		{name: "explicit null in JSON", raw: `{"syncConfigVersion":1,"spec":{"stateDir":null,"source":{"connectionStringFile":"/a","database":"src"},"target":{"connectionStringFile":"/b","database":"dst"}}}`, wantErr: "spec.stateDir must not be null"},
+		{name: "explicit null in include array", raw: minimalSyncYAMLWithSpec("collections:\n  include: [orders, null]"), wantErr: "spec.collections.include[1] must not be null"},
+		{name: "explicit null in rename map", raw: minimalSyncYAMLWithSpec("collections:\n  rename:\n    orders: null"), wantErr: "spec.collections.rename.orders must not be null"},
+		{name: "YAML anchor and alias", raw: minimalSyncYAMLWithTopLevel("retry: &r\n  maxRetries: 3"), wantErr: "YAML anchors and aliases are not supported"},
+		{name: "YAML anchor on mapping key", raw: "syncConfigVersion: 1\n&s spec:\n  source: {connectionStringFile: /a, database: src}\n  target: {connectionStringFile: /b, database: dst}\n", wantErr: "YAML anchors and aliases are not supported"},
+		{name: "non-string mapping key in rename", raw: minimalSyncYAMLWithSpec("collections:\n  rename:\n    123: orders"), wantErr: `mapping key "123" must be a string, got !!int`},
 	}
 
 	for _, tc := range tests {
@@ -452,12 +464,15 @@ func TestParseSync_RejectsNumericAndBooleanTypeMismatches(t *testing.T) {
 	}{
 		{name: "workers quoted string", extra: "backfill:\n  read:\n    workers: \"8\"", wantErr: "cannot unmarshal !!str"},
 		{name: "workers bool", extra: "backfill:\n  read:\n    workers: true", wantErr: "cannot unmarshal !!bool"},
+		{name: "workers float in YAML", extra: "backfill:\n  read:\n    workers: 3.5", wantErr: "backfill.read.workers: cannot unmarshal !!float"},
 		{name: "workers int64 overflow", extra: "backfill:\n  read:\n    workers: 9223372036854775808", wantErr: "cannot unmarshal !!int"},
 		{name: "workers huge integer overflow", extra: "backfill:\n  read:\n    workers: 99999999999999999999", wantErr: "cannot unmarshal !!float"},
 		{name: "rampUp.enabled quoted string", extra: "backfill:\n  write:\n    rampUp:\n      enabled: \"true\"", wantErr: "cannot unmarshal !!str"},
 		{name: "rampUp.enabled integer", extra: "backfill:\n  write:\n    rampUp:\n      enabled: 1", wantErr: "cannot unmarshal !!int"},
 		{name: "startQps quoted string", extra: "backfill:\n  write:\n    rampUp:\n      startQps: \"2000\"", wantErr: "cannot unmarshal !!str"},
 		{name: "startQps bool", extra: "backfill:\n  write:\n    rampUp:\n      startQps: true", wantErr: "cannot unmarshal !!bool"},
+		{name: "unquoted bool in logging.level", extra: "logging:\n  level: true", wantErr: "logging.level must be a string, got !!bool"},
+		{name: "unquoted int in logging.file", extra: "logging:\n  file: 123", wantErr: "logging.file must be a string, got !!int"},
 	}
 
 	for _, tc := range tests {
@@ -471,6 +486,61 @@ func TestParseSync_RejectsNumericAndBooleanTypeMismatches(t *testing.T) {
 			}
 		})
 	}
+
+	rawStrictTests := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{
+			name:    "syncConfigVersion float in YAML",
+			raw:     "syncConfigVersion: 1.5\nspec:\n  source: {connectionStringFile: /a, database: src}\n  target: {connectionStringFile: /b, database: dst}\n",
+			wantErr: "syncConfigVersion: cannot unmarshal !!float",
+		},
+		{
+			name:    "workers float in JSON",
+			raw:     `{"syncConfigVersion":1,"spec":{"source":{"connectionStringFile":"/a","database":"src"},"target":{"connectionStringFile":"/b","database":"dst"}},"backfill":{"read":{"workers":3.5}}}`,
+			wantErr: "backfill.read.workers: cannot unmarshal !!float",
+		},
+		{
+			name:    "unquoted bool in spec.source.database",
+			raw:     "syncConfigVersion: 1\nspec:\n  source: {connectionStringFile: /a, database: true}\n  target: {connectionStringFile: /b, database: dst}\n",
+			wantErr: "spec.source.database must be a string, got !!bool",
+		},
+		{
+			name:    "unquoted int in collections.include",
+			raw:     minimalSyncYAMLWithSpec("collections:\n  include: [123]"),
+			wantErr: "spec.collections.include[0] must be a string, got !!int",
+		},
+		{
+			name:    "unquoted bool in collections.rename value",
+			raw:     minimalSyncYAMLWithSpec("collections:\n  rename:\n    orders: true"),
+			wantErr: "spec.collections.rename.orders must be a string, got !!bool",
+		},
+	}
+
+	for _, tc := range rawStrictTests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.ParseSync([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("ParseSync(%s) succeeded, want error containing %q", tc.name, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ParseSync(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("quoted numeric and boolean strings allowed in string fields", func(t *testing.T) {
+		raw := minimalSyncYAMLWithSpec("collections:\n  include: [\"123\", \"true\"]\n  rename:\n    \"123\": \"3.5\"")
+		cfg, err := config.ParseSync([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseSync(quoted strings) failed unexpectedly: %v", err)
+		}
+		if got := cfg.Sync.Spec.Collections.Rename["123"]; got != "3.5" {
+			t.Errorf("Rename[\"123\"] = %q, want %q", got, "3.5")
+		}
+	})
 }
 
 func TestParseSync_TopLevelAndSpecValidation(t *testing.T) {

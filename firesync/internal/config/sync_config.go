@@ -168,11 +168,36 @@ func defaultSyncConfig() SyncConfig {
 	}
 }
 
+var syncDecodeRules = decodeRules{
+	floatPaths: map[string]bool{
+		"backfill.write.rampUp.startQps":       true,
+		"backfill.write.rampUp.rampRatePerMin": true,
+	},
+	stringPaths: map[string]bool{
+		"$schema":                          true,
+		"spec.stateDir":                    true,
+		"spec.source.connectionStringFile": true,
+		"spec.source.database":             true,
+		"spec.target.connectionStringFile": true,
+		"spec.target.database":             true,
+		"spec.collections.include[]":       true,
+		"spec.collections.rename.*":        true,
+		"cdc.read.fullDocumentMode":        true,
+		"logging.level":                    true,
+		"logging.file":                     true,
+		"telemetry.httpAddr":               true,
+		"telemetry.metricsFile":            true,
+	},
+	wildcardMapPaths: map[string]bool{
+		"spec.collections.rename": true,
+	},
+}
+
 // LoadSync reads a YAML or JSON sync config file from path, applies defaults,
 // validates all schema and semantic rules offline, and returns a Config with Sync populated.
 func LoadSync(path string) (*Config, error) {
 	syncCfg := defaultSyncConfig()
-	if err := decodeStrictFile(path, &syncCfg); err != nil {
+	if err := decodeStrictFile(path, &syncCfg, syncDecodeRules); err != nil {
 		return nil, err
 	}
 	return cleanAndValidateSync(&syncCfg)
@@ -181,7 +206,7 @@ func LoadSync(path string) (*Config, error) {
 // ParseSync decodes YAML or JSON bytes into a validated Config with Sync populated.
 func ParseSync(data []byte) (*Config, error) {
 	syncCfg := defaultSyncConfig()
-	if err := decodeStrict(data, &syncCfg); err != nil {
+	if err := decodeStrict(data, &syncCfg, syncDecodeRules); err != nil {
 		return nil, err
 	}
 	return cleanAndValidateSync(&syncCfg)
