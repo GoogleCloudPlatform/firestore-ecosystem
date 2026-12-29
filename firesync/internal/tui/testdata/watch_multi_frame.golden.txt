@@ -1,0 +1,24 @@
+Batch Pipeline Status  [run-202604]
+==========================================================================
+Overview
+  Status           : [STARTING]
+
+Batch Pipeline Status  [run-202604]
+==========================================================================
+Overview
+  Job ID           : batch-4821
+  Status           : [RUNNING]
+  Source           : primary-cluster
+  Elapsed          : 12:34
+Throughput
+  Progress         : [█░░░░░░░░░░░░░░░░░░░░░░░]   3.3% (3,300 / 100,000 items)
+  Rate             : 1,250 items/s
+  Active Workers   : 16
+
+Batch Pipeline Status  [run-202604]
+==========================================================================
+Overview
+  Job ID           : batch-4821
+  Status           : [COMPLETED]
+  Progress         : [████████████████████████] 100.0% (100,000 / 100,000 items)
+  Elapsed          : 45:08
