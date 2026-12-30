@@ -17,7 +17,6 @@ package config
 import (
 	"encoding/json"
 	"math"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -374,68 +373,6 @@ func TestConfigSanitizedJSON(t *testing.T) {
 		}
 		if got != "" {
 			t.Errorf("SanitizedJSON() = %q on error, want empty string", got)
-		}
-	})
-
-	t.Run("verify_config_omitted_when_zero_and_preserved_when_set", func(t *testing.T) {
-		unsetCfg := &Config{SaveThreshold: 100}
-		unsetJSON, err := unsetCfg.SanitizedJSON()
-		if err != nil {
-			t.Fatalf("SanitizedJSON() error = %v, want nil", err)
-		}
-		if strings.Contains(unsetJSON, `"verify"`) {
-			t.Errorf("SanitizedJSON() unexpectedly included zero Verify block:\n%s", unsetJSON)
-		}
-
-		samplePct := 0
-		wantVerify := VerifyConfig{
-			Workers:                    16,
-			BatchSize:                  500,
-			MaxPartitionsPerCollection: 128,
-			MinDocsPerPartition:        10000,
-			MaxMismatches:              100,
-			SamplePercent:              &samplePct,
-			OnUnresolvedDLQ:            VerifyOnUnresolvedDLQFail,
-		}
-		setCfg := &Config{
-			SaveThreshold: 100,
-			Verify:        wantVerify,
-		}
-		gotSanitized := setCfg.Sanitized()
-		if !reflect.DeepEqual(gotSanitized.Verify, wantVerify) {
-			t.Errorf("Sanitized().Verify = %+v, want %+v", gotSanitized.Verify, wantVerify)
-		}
-		if gotSanitized.Verify.SamplePercent == setCfg.Verify.SamplePercent {
-			t.Errorf("Sanitized().Verify.SamplePercent aliased original pointer")
-		}
-		setJSON, err := setCfg.SanitizedJSON()
-		if err != nil {
-			t.Fatalf("SanitizedJSON() error = %v, want nil", err)
-		}
-		var decoded Config
-		if err := json.Unmarshal([]byte(setJSON), &decoded); err != nil {
-			t.Fatalf("json.Unmarshal(SanitizedJSON()) error = %v", err)
-		}
-		if !reflect.DeepEqual(decoded.Verify, wantVerify) {
-			t.Errorf("decoded Verify = %+v, want %+v", decoded.Verify, wantVerify)
-		}
-
-		// Verify that SamplePercent: &0 alone (all other fields zero) is preserved.
-		countOnly := 0
-		countOnlyCfg := &Config{
-			SaveThreshold: 100,
-			Verify:        VerifyConfig{SamplePercent: &countOnly},
-		}
-		countOnlyJSON, err := countOnlyCfg.SanitizedJSON()
-		if err != nil {
-			t.Fatalf("SanitizedJSON(countOnly) error = %v, want nil", err)
-		}
-		var decodedCountOnly Config
-		if err := json.Unmarshal([]byte(countOnlyJSON), &decodedCountOnly); err != nil {
-			t.Fatalf("json.Unmarshal(countOnlyJSON) error = %v", err)
-		}
-		if !reflect.DeepEqual(decodedCountOnly.Verify, countOnlyCfg.Verify) {
-			t.Errorf("decoded countOnly Verify = %+v, want %+v", decodedCountOnly.Verify, countOnlyCfg.Verify)
 		}
 	})
 }

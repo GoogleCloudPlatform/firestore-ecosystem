@@ -137,6 +137,15 @@ func TestLoadSync_ExampleConfig(t *testing.T) {
 				AllowNonLoopback: false,
 				MetricsFile:      "",
 			},
+			Verify: config.VerifyConfig{
+				Workers:                    32,
+				BatchSize:                  1000,
+				MaxPartitionsPerCollection: 512,
+				MinDocsPerPartition:        25000,
+				MaxMismatches:              0,
+				SamplePercent:              100,
+				OnUnresolvedDLQ:            config.VerifyOnUnresolvedDLQExcludeAndWarn,
+			},
 		},
 	}
 
@@ -215,6 +224,15 @@ spec:
 				StatsIntervalMinutes: 5,
 			},
 			Telemetry: config.TelemetryConfig{},
+			Verify: config.VerifyConfig{
+				Workers:                    32,
+				BatchSize:                  1000,
+				MaxPartitionsPerCollection: 512,
+				MinDocsPerPartition:        25000,
+				MaxMismatches:              0,
+				SamplePercent:              100,
+				OnUnresolvedDLQ:            config.VerifyOnUnresolvedDLQExcludeAndWarn,
+			},
 		},
 	}
 
@@ -855,4 +873,161 @@ func TestLoadSyncAndValidate_ErrorPathsAndNilSafety(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseSync_VerifyConfig(t *testing.T) {
+	t.Run("valid_cases", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			verify string
+			want   config.VerifyConfig
+		}{
+			{
+				name:   "omitted_uses_defaults",
+				verify: "",
+				want: config.VerifyConfig{
+					Workers:                    32,
+					BatchSize:                  1000,
+					MaxPartitionsPerCollection: 512,
+					MinDocsPerPartition:        25000,
+					MaxMismatches:              0,
+					SamplePercent:              100,
+					OnUnresolvedDLQ:            config.VerifyOnUnresolvedDLQExcludeAndWarn,
+				},
+			},
+			{
+				name: "all_fields_set",
+				verify: `verify:
+  workers: 16
+  batchSize: 500
+  maxPartitionsPerCollection: 256
+  minDocsPerPartition: 10000
+  maxMismatches: 100
+  samplePercent: 25
+  onUnresolvedDlq: fail`,
+				want: config.VerifyConfig{
+					Workers:                    16,
+					BatchSize:                  500,
+					MaxPartitionsPerCollection: 256,
+					MinDocsPerPartition:        10000,
+					MaxMismatches:              100,
+					SamplePercent:              25,
+					OnUnresolvedDLQ:            config.VerifyOnUnresolvedDLQFail,
+				},
+			},
+			{
+				name: "sample_percent_zero_count_only",
+				verify: `verify:
+  samplePercent: 0`,
+				want: config.VerifyConfig{
+					Workers:                    32,
+					BatchSize:                  1000,
+					MaxPartitionsPerCollection: 512,
+					MinDocsPerPartition:        25000,
+					MaxMismatches:              0,
+					SamplePercent:              0,
+					OnUnresolvedDLQ:            config.VerifyOnUnresolvedDLQExcludeAndWarn,
+				},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := config.ParseSync([]byte(minimalSyncYAMLWithTopLevel(tc.verify)))
+				if err != nil {
+					t.Fatalf("ParseSync(%s) unexpected error: %v", tc.name, err)
+				}
+				if diff := cmp.Diff(tc.want, cfg.Sync.Verify); diff != "" {
+					t.Errorf("ParseSync(%s) Verify mismatch (-want +got):\n%s", tc.name, diff)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_cases", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			verify  string
+			wantErr string
+		}{
+			{
+				name: "unknown_field",
+				verify: `verify:
+  unknownField: 1`,
+				wantErr: "unknownField",
+			},
+			{
+				name: "zero_workers",
+				verify: `verify:
+  workers: 0`,
+				wantErr: "verify.workers",
+			},
+			{
+				name: "negative_workers",
+				verify: `verify:
+  workers: -4`,
+				wantErr: "verify.workers",
+			},
+			{
+				name: "zero_batch_size",
+				verify: `verify:
+  batchSize: 0`,
+				wantErr: "verify.batchSize",
+			},
+			{
+				name: "zero_max_partitions",
+				verify: `verify:
+  maxPartitionsPerCollection: 0`,
+				wantErr: "verify.maxPartitionsPerCollection",
+			},
+			{
+				name: "zero_min_docs_per_partition",
+				verify: `verify:
+  minDocsPerPartition: 0`,
+				wantErr: "verify.minDocsPerPartition",
+			},
+			{
+				name: "negative_max_mismatches",
+				verify: `verify:
+  maxMismatches: -1`,
+				wantErr: "verify.maxMismatches",
+			},
+			{
+				name: "negative_sample_percent",
+				verify: `verify:
+  samplePercent: -1`,
+				wantErr: "verify.samplePercent",
+			},
+			{
+				name: "sample_percent_above_100",
+				verify: `verify:
+  samplePercent: 101`,
+				wantErr: "verify.samplePercent",
+			},
+			{
+				name: "invalid_on_unresolved_dlq",
+				verify: `verify:
+  onUnresolvedDlq: ignore`,
+				wantErr: "verify.onUnresolvedDlq",
+			},
+			{
+				name: "empty_on_unresolved_dlq",
+				verify: `verify:
+  onUnresolvedDlq: ""`,
+				wantErr: "verify.onUnresolvedDlq",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := config.ParseSync([]byte(minimalSyncYAMLWithTopLevel(tc.verify)))
+				if err == nil {
+					t.Fatalf("ParseSync(%s) succeeded, want error containing %q", tc.name, tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseSync(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
 }

@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/config"
 	ucli "github.com/urfave/cli/v3"
 )
 
@@ -35,10 +35,10 @@ func newVerifyCommand() *ucli.Command {
 				Usage: "Start offline parity verification",
 				Flags: []ucli.Flag{
 					&ucli.StringFlag{
-						Name:     flagConfig,
-						Aliases:  []string{"c"},
-						Required: true,
-						Usage:    "Path to configuration file",
+						Name:    flagConfig,
+						Aliases: []string{"c"},
+						Value:   config.DefaultSyncConfigPath,
+						Usage:   "Path to configuration file",
 					},
 				},
 				Action: runVerifyStart,
@@ -60,7 +60,7 @@ func runVerifyStart(ctx context.Context, cmd *ucli.Command) error {
 	if strings.TrimSpace(cfgPath) == "" {
 		return usageErrorf("invalid --%s: path must not be empty or whitespace-only", flagConfig)
 	}
-	if _, err := config.LoadConfig(cfgPath); err != nil {
+	if _, err := config.LoadSync(cfgPath); err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 	return unimplementedAction(ctx, cmd)

@@ -79,10 +79,6 @@ func (c *Config) Sanitized() *Config {
 	}
 
 	sanitized := *c
-	if c.Verify.SamplePercent != nil {
-		v := *c.Verify.SamplePercent
-		sanitized.Verify.SamplePercent = &v
-	}
 	if c.DatabasePairs != nil {
 		sanitized.DatabasePairs = make([]DatabasePair, len(c.DatabasePairs))
 		for i, pair := range c.DatabasePairs {

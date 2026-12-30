@@ -158,22 +158,26 @@
         "workers": {
           "type": "integer",
           "minimum": 1,
-          "description": "Number of concurrent workers verifying partitions in parallel. Omit to use the verifier default."
+          "default": 32,
+          "description": "Number of concurrent workers verifying partitions in parallel."
         },
         "batchSize": {
           "type": "integer",
           "minimum": 1,
-          "description": "Number of documents read and compared per batch. Omit to use the verifier default."
+          "default": 1000,
+          "description": "Number of documents read and compared per batch."
         },
         "maxPartitionsPerCollection": {
           "type": "integer",
           "minimum": 1,
-          "description": "Upper bound on partitions planned per collection during verification. Omit to use the verifier default."
+          "default": 512,
+          "description": "Upper bound on partitions planned per collection during verification."
         },
         "minDocsPerPartition": {
           "type": "integer",
           "minimum": 1,
-          "description": "Target minimum number of documents per verification partition. Omit to use the verifier default."
+          "default": 25000,
+          "description": "Target minimum number of documents per verification partition."
         },
         "maxMismatches": {
           "type": "integer",
