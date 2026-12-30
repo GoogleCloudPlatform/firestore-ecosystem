@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/db"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/telemetry"
 	"go.mongodb.org/mongo-driver/bson"
@@ -598,5 +599,31 @@ func TestBackfillOnlyCustomCheckpointDirIsolatesDLQ(t *testing.T) {
 	}
 	if want := fmt.Sprintf("1 document(s) from this run were written to the dead letter queue (%s)", dlqPath); !strings.Contains(logBuf.String(), want) {
 		t.Errorf("log output missing %q:\n%s", want, logBuf.String())
+	}
+}
+
+func TestTargetAppMode(t *testing.T) {
+	tests := []struct {
+		mode      config.Mode
+		dryRun    bool
+		indexOnly bool
+		want      db.TargetAppMode
+	}{
+		{mode: config.ModeBackfillOnly, dryRun: false, indexOnly: false, want: db.AppModeBackfill},
+		{mode: config.ModeCDCOnly, dryRun: false, indexOnly: false, want: db.AppModeCDC},
+		{mode: config.ModeBackfillAndCDC, dryRun: false, indexOnly: false, want: db.AppModeBackfillAndCDC},
+		{mode: config.ModeRetryDLQ, dryRun: false, indexOnly: false, want: db.AppModeRetryDLQ},
+		{mode: config.ModeBackfillOnly, dryRun: false, indexOnly: true, want: db.AppModeIndex},
+		{mode: config.ModeCDCOnly, dryRun: false, indexOnly: true, want: db.AppModeIndex},
+		{mode: config.ModeBackfillOnly, dryRun: true, indexOnly: false, want: db.AppModeDryRun},
+		{mode: config.ModeBackfillOnly, dryRun: true, indexOnly: true, want: db.AppModeDryRun},
+		{mode: config.ModeCDCOnly, dryRun: true, indexOnly: false, want: db.AppModeDryRun},
+		{mode: config.ModeCaptureResumeToken, dryRun: false, indexOnly: false, want: ""},
+	}
+
+	for _, tc := range tests {
+		if got := targetAppMode(tc.mode, tc.dryRun, tc.indexOnly); got != tc.want {
+			t.Errorf("targetAppMode(%q, dryRun=%v, indexOnly=%v) = %q, want %q", tc.mode, tc.dryRun, tc.indexOnly, got, tc.want)
+		}
 	}
 }

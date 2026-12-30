@@ -397,7 +397,7 @@ func (m *Migrator) processDatabasePair(ctx context.Context, pair config.Database
 
 	// Connect to target MongoDB
 	m.log.Infof("Connecting to target MongoDB at %s (MinPoolSize: %d, MaxPoolSize: %d, MaxIdleTime: %v)", config.SanitizeConnectionString(pair.Target.ConnectionString), m.config.TargetMinPoolSize, m.config.TargetMaxPoolSize, maxConnIdleTimeTarget)
-	targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(m.config.TargetMinPoolSize), uint64(m.config.TargetMaxPoolSize), maxConnIdleTimeTarget, incrementalStatsManager.GetTargetPoolMonitor(), m.log)
+	targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(m.config.TargetMinPoolSize), uint64(m.config.TargetMaxPoolSize), maxConnIdleTimeTarget, incrementalStatsManager.GetTargetPoolMonitor(), m.log, db.WithTargetAppName(targetAppMode(mode, m.DryRun, pair.Target.IndexOnly)))
 	if err != nil {
 		return fmt.Errorf("failed to connect to target MongoDB: %w", err)
 	}
@@ -2064,7 +2064,7 @@ func (m *Migrator) reprocessDLQ(ctx context.Context, databasePair config.Databas
 	if m.connectTargetDBFn != nil {
 		targetDB, err = m.connectTargetDBFn(databasePair)
 	} else {
-		targetDB, err = db.NewMongoDB(databasePair.Target.ConnectionString, databasePair.Target.Database, 1, 10, 0, nil, m.log)
+		targetDB, err = db.NewMongoDB(databasePair.Target.ConnectionString, databasePair.Target.Database, 1, 10, 0, nil, m.log, db.WithTargetAppName(targetAppMode(config.ModeRetryDLQ, m.DryRun, false)))
 	}
 	if err != nil {
 		return fmt.Errorf("failed to connect to target MongoDB: %w", err)
@@ -2370,4 +2370,30 @@ func isSystemError(err error) bool {
 		return false
 	}
 	return true
+}
+
+// targetAppMode maps a migration mode, dry-run flag, and index-only flag to
+// the compact mode identifier embedded in target MongoDB handshake metadata.
+// Dry-run takes precedence so non-writing runs stay distinct from live
+// migrations; index-only runs sync indexes without copying data; and
+// capture-resume-token only connects to the source database.
+func targetAppMode(mode config.Mode, dryRun, indexOnly bool) db.TargetAppMode {
+	if dryRun {
+		return db.AppModeDryRun
+	}
+	if indexOnly {
+		return db.AppModeIndex
+	}
+	switch mode {
+	case config.ModeBackfillOnly:
+		return db.AppModeBackfill
+	case config.ModeCDCOnly:
+		return db.AppModeCDC
+	case config.ModeBackfillAndCDC:
+		return db.AppModeBackfillAndCDC
+	case config.ModeRetryDLQ:
+		return db.AppModeRetryDLQ
+	default:
+		return ""
+	}
 }

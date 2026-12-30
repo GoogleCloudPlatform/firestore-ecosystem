@@ -163,7 +163,7 @@ A complete file that sets every top-level option is in [`sample_config.json`](..
 | `source.connectionString` | Yes | — | MongoDB connection string for the source. Must use TLS 1.2+ unless `allowInsecureTransport` / `-allow-insecure-transport` is set. The source must be a replica set or sharded cluster (`mongos`). |
 | `source.database` | Yes | — | Source database name. |
 | `source.replicationMethod` | No | `"changestream"` | Only `"changestream"` is supported. Any other value is rejected at startup. |
-| `target.connectionString` | Yes | — | Connection string for the target Firestore with MongoDB compatibility database. Must use TLS 1.2+ unless `allowInsecureTransport` / `-allow-insecure-transport` is set. |
+| `target.connectionString` | Yes | — | Connection string for the target Firestore with MongoDB compatibility database. Must use TLS 1.2+ unless `allowInsecureTransport` / `-allow-insecure-transport` is set. FireSync adds a `goog-firesync/<version>/m=<mode>` tag to the handshake `appName` while preserving user `?appName=` values (see [Privacy and Security Guarantees](README_STATS.md#privacy-and-security-guarantees)). |
 | `target.database` | Yes | — | Target database name: the Firestore database ID. |
 | `target.upsertMode` | No | `false` | Use upserts instead of inserts for every collection in this target, including auto-detected ones. When `true`, it turns on upserts for all collections; a collection-level `false` does not turn it off. |
 | `target.collections` | No | all collections | List of collections to migrate. If omitted, every source collection is migrated under the same name. |

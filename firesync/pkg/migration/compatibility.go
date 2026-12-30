@@ -46,8 +46,14 @@ func RunCompatibilityTest(ctx context.Context, cfg *config.Config, dryRun bool, 
 	for pairIdx, pair := range cfg.DatabasePairs {
 		log.Infof("[Pair %d] Connecting to target database: %s", pairIdx+1, pair.Target.Database)
 
-		// Establish connection to target
-		targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(cfg.TargetMinPoolSize), uint64(cfg.TargetMaxPoolSize), 0, nil, log)
+		// Establish connection to target; tag dry-run checks as m=dry so
+		// non-writing runs stay distinct from live migrations (non-dry-run
+		// calls leave mode empty and still send goog-firesync/<version>).
+		var compatAppMode db.TargetAppMode
+		if dryRun {
+			compatAppMode = db.AppModeDryRun
+		}
+		targetDB, err := db.NewMongoDB(pair.Target.ConnectionString, pair.Target.Database, uint64(cfg.TargetMinPoolSize), uint64(cfg.TargetMaxPoolSize), 0, nil, log, db.WithTargetAppName(compatAppMode))
 		if err != nil {
 			return fmt.Errorf("[Pair %d] failed to connect to target database: %w", pairIdx+1, err)
 		}

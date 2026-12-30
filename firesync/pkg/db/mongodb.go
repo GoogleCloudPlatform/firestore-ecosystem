@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/version"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -49,15 +50,42 @@ type MongoDB struct {
 	fullDocument   options.FullDocument // fullDocument mode for change streams (options.UpdateLookup, options.WhenAvailable, options.Required, options.Default)
 }
 
+// ConnectOption configures optional connection settings for NewMongoDB.
+type ConnectOption func(*connectConfig)
+
+type connectConfig struct {
+	targetAppMode TargetAppMode
+	setTargetApp  bool
+}
+
+// WithTargetAppName tags the MongoDB handshake appName with FireSync's
+// identifier and execution mode while preserving user-supplied appName values.
+// An empty mode still tags connections with "goog-firesync/<version>".
+func WithTargetAppName(mode TargetAppMode) ConnectOption {
+	return func(c *connectConfig) {
+		c.targetAppMode = mode
+		c.setTargetApp = true
+	}
+}
+
 // buildClientOptions constructs MongoDB driver options from connectionString and pool
 // parameters, enforcing TLS 1.2+ whenever TLS is enabled.
-func buildClientOptions(connectionString string, minPoolSize, maxPoolSize uint64, maxConnIdleTime, socketTimeout time.Duration, poolMonitor *event.PoolMonitor) *options.ClientOptions {
+func buildClientOptions(connectionString string, minPoolSize, maxPoolSize uint64, maxConnIdleTime, socketTimeout time.Duration, poolMonitor *event.PoolMonitor, fireSyncAppName string) *options.ClientOptions {
 	clientOptions := options.Client().
 		ApplyURI(connectionString).
 		SetMaxPoolSize(maxPoolSize).
 		SetMinPoolSize(minPoolSize).
 		SetConnectTimeout(30 * time.Second)
 
+	// Merge FireSync's tag after ApplyURI so URI ?appName= neither overwrites
+	// FireSync's identifier nor gets silently dropped.
+	if fireSyncAppName != "" {
+		existing := ""
+		if clientOptions.AppName != nil {
+			existing = *clientOptions.AppName
+		}
+		clientOptions.SetAppName(mergeTargetAppName(existing, fireSyncAppName))
+	}
 	if socketTimeout > 0 {
 		clientOptions.SetSocketTimeout(socketTimeout)
 	}
@@ -73,9 +101,21 @@ func buildClientOptions(connectionString string, minPoolSize, maxPoolSize uint64
 	return clientOptions
 }
 
-// NewMongoDB creates a new MongoDB connection with pool size and idle timeouts configured dynamically
-func NewMongoDB(connectionString, databaseName string, minPoolSize, maxPoolSize uint64, maxConnIdleTime time.Duration, poolMonitor *event.PoolMonitor, log *logger.Logger) (*MongoDB, error) {
-	clientOptions := buildClientOptions(connectionString, minPoolSize, maxPoolSize, maxConnIdleTime, 120*time.Second, poolMonitor)
+// NewMongoDB creates a new MongoDB connection with dynamic pool sizing, idle
+// timeouts, and optional ConnectOption settings (such as target appName tagging).
+func NewMongoDB(connectionString, databaseName string, minPoolSize, maxPoolSize uint64, maxConnIdleTime time.Duration, poolMonitor *event.PoolMonitor, log *logger.Logger, connectOpts ...ConnectOption) (*MongoDB, error) {
+	var cfg connectConfig
+	for _, opt := range connectOpts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var fireSyncAppName string
+	if cfg.setTargetApp {
+		fireSyncAppName = targetAppNameToken(version.Current(), cfg.targetAppMode)
+	}
+
+	clientOptions := buildClientOptions(connectionString, minPoolSize, maxPoolSize, maxConnIdleTime, 120*time.Second, poolMonitor, fireSyncAppName)
 
 	// Connect to MongoDB
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -339,9 +379,10 @@ func isContentionError(err error) bool {
 		strings.Contains(errLower, "too much contention")
 }
 
-// CreateIndexFromDefinitionAsync creates an index asynchronously in a goroutine.
-// It uses a dedicated MongoDB client with no socket timeout so index builds can run
-// as long as needed without being killed by the main client's 120-second socket timeout.
+// CreateIndexFromDefinitionAsync creates an index asynchronously on the target
+// database in a goroutine. It uses a dedicated MongoDB client with no socket
+// timeout (tagged with m=idx) so index builds can run as long as needed without
+// being killed by the main client's 120-second socket timeout.
 //
 // Throttling: A semaphore serializes index builds to prevent Firestore
 // cross-transaction contention. Goroutines queue up and execute according to the
@@ -355,6 +396,10 @@ func isContentionError(err error) bool {
 func (m *MongoDB) CreateIndexFromDefinitionAsync(connectionString, collectionName string, indexDef bson.M) {
 	// Extract index name for logging
 	indexName, _ := indexDef["name"].(string)
+
+	// Resolve version synchronously before spawning the background goroutine so
+	// callers or tests overriding version.Version do not race with async builds.
+	indexAppName := targetAppNameToken(version.Current(), AppModeIndex)
 
 	// Track this goroutine so callers can wait for all index builds to finish
 	m.indexWg.Add(1)
@@ -371,8 +416,10 @@ func (m *MongoDB) CreateIndexFromDefinitionAsync(connectionString, collectionNam
 
 		startTime := time.Now()
 
-		// Create a dedicated client with no socket timeout for long-running index builds
-		clientOptions := buildClientOptions(connectionString, 1, 4, 0, 0, nil)
+		// Create a dedicated target client with no socket timeout for
+		// long-running index builds, tagged with m=idx so async index traffic
+		// is still attributed to FireSync.
+		clientOptions := buildClientOptions(connectionString, 1, 4, 0, 0, nil, indexAppName)
 		// Intentionally NO SetSocketTimeout — index builds can take hours
 
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
