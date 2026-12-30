@@ -27,10 +27,14 @@ import (
 
 // SyncConfig v1 schema version, allowed full-document modes, and default tuning values.
 const (
-	SyncConfigVersion1 = 1
+	SyncConfigVersion1    = 1
+	DefaultSyncConfigPath = "firesync.yaml"
 
 	FullDocumentModeUpdateLookup = "updateLookup"
 	FullDocumentModePostImage    = "postImage"
+
+	VerifyOnUnresolvedDLQExcludeAndWarn = "exclude_and_warn"
+	VerifyOnUnresolvedDLQFail           = "fail"
 
 	DefaultBackfillConcurrentCollections = 4
 	DefaultBackfillReadWorkers           = 8
@@ -46,6 +50,14 @@ const (
 	DefaultCDCWriteBatchSize   = 128
 
 	DefaultRetryMaxRetries = 5
+
+	DefaultVerifyWorkers                    = 32
+	DefaultVerifyBatchSize                  = 1000
+	DefaultVerifyMaxPartitionsPerCollection = 512
+	DefaultVerifyMinDocsPerPartition        = 25000
+	DefaultVerifyMaxMismatches              = 0
+	DefaultVerifySamplePercent              = 100
+	DefaultVerifyOnUnresolvedDLQ            = VerifyOnUnresolvedDLQExcludeAndWarn
 )
 
 // SyncConfig defines a FireSync v1 sync configuration matching sync-config.v1.schema.json.
@@ -58,6 +70,7 @@ type SyncConfig struct {
 	Retry             RetryConfig     `yaml:"retry" json:"retry"`
 	Logging           LoggingConfig   `yaml:"logging" json:"logging"`
 	Telemetry         TelemetryConfig `yaml:"telemetry" json:"telemetry"`
+	Verify            VerifyConfig    `yaml:"verify" json:"verify"`
 }
 
 // SyncSpec identifies the source database, target database, collection scope,
@@ -129,6 +142,17 @@ type RetryConfig struct {
 	MaxRetries int `yaml:"maxRetries" json:"maxRetries"`
 }
 
+// VerifyConfig configures offline parity verification (`firesync verify start`).
+type VerifyConfig struct {
+	Workers                    int    `yaml:"workers" json:"workers"`
+	BatchSize                  int    `yaml:"batchSize" json:"batchSize"`
+	MaxPartitionsPerCollection int    `yaml:"maxPartitionsPerCollection" json:"maxPartitionsPerCollection"`
+	MinDocsPerPartition        int    `yaml:"minDocsPerPartition" json:"minDocsPerPartition"`
+	MaxMismatches              int    `yaml:"maxMismatches" json:"maxMismatches"`
+	SamplePercent              int    `yaml:"samplePercent" json:"samplePercent"`
+	OnUnresolvedDLQ            string `yaml:"onUnresolvedDlq" json:"onUnresolvedDlq"`
+}
+
 func defaultSyncConfig() SyncConfig {
 	return SyncConfig{
 		Spec: SyncSpec{
@@ -165,6 +189,15 @@ func defaultSyncConfig() SyncConfig {
 			MaxRetries: DefaultRetryMaxRetries,
 		},
 		Logging: defaultLoggingConfig(),
+		Verify: VerifyConfig{
+			Workers:                    DefaultVerifyWorkers,
+			BatchSize:                  DefaultVerifyBatchSize,
+			MaxPartitionsPerCollection: DefaultVerifyMaxPartitionsPerCollection,
+			MinDocsPerPartition:        DefaultVerifyMinDocsPerPartition,
+			MaxMismatches:              DefaultVerifyMaxMismatches,
+			SamplePercent:              DefaultVerifySamplePercent,
+			OnUnresolvedDLQ:            DefaultVerifyOnUnresolvedDLQ,
+		},
 	}
 }
 
@@ -238,6 +271,9 @@ func (c *SyncConfig) Validate() error {
 		return err
 	}
 	if err := validateTelemetry(c.Telemetry); err != nil {
+		return err
+	}
+	if err := validateVerify(c.Verify); err != nil {
 		return err
 	}
 	return nil
@@ -354,6 +390,34 @@ func validateCDC(c CDCConfig) error {
 	}
 	if c.Write.BatchSize < 1 {
 		return fmt.Errorf("cdc.write.batchSize must be >= 1, got %d", c.Write.BatchSize)
+	}
+	return nil
+}
+
+func validateVerify(v VerifyConfig) error {
+	if v.Workers < 1 {
+		return fmt.Errorf("verify.workers must be >= 1, got %d", v.Workers)
+	}
+	if v.BatchSize < 1 {
+		return fmt.Errorf("verify.batchSize must be >= 1, got %d", v.BatchSize)
+	}
+	if v.MaxPartitionsPerCollection < 1 {
+		return fmt.Errorf("verify.maxPartitionsPerCollection must be >= 1, got %d", v.MaxPartitionsPerCollection)
+	}
+	if v.MinDocsPerPartition < 1 {
+		return fmt.Errorf("verify.minDocsPerPartition must be >= 1, got %d", v.MinDocsPerPartition)
+	}
+	if v.MaxMismatches < 0 {
+		return fmt.Errorf("verify.maxMismatches must be >= 0, got %d", v.MaxMismatches)
+	}
+	if v.SamplePercent < 0 || v.SamplePercent > 100 {
+		return fmt.Errorf("verify.samplePercent must be between 0 and 100, got %d", v.SamplePercent)
+	}
+	switch v.OnUnresolvedDLQ {
+	case VerifyOnUnresolvedDLQExcludeAndWarn, VerifyOnUnresolvedDLQFail:
+	default:
+		return fmt.Errorf("verify.onUnresolvedDlq must be %q or %q, got %q",
+			VerifyOnUnresolvedDLQExcludeAndWarn, VerifyOnUnresolvedDLQFail, v.OnUnresolvedDLQ)
 	}
 	return nil
 }

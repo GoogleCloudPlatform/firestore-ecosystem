@@ -149,6 +149,59 @@
           "description": "Optional file path for periodic atomic JSON telemetry status snapshots. When omitted or empty, non-dry-run runs default to \"<stateDir>/metrics.json\"."
         }
       }
+    },
+    "verify": {
+      "type": "object",
+      "description": "Optional runtime tuning for offline parity verification (`firesync verify start`).",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 32,
+          "description": "Number of concurrent workers verifying partitions in parallel."
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "Number of documents read and compared per batch."
+        },
+        "maxPartitionsPerCollection": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 512,
+          "description": "Upper bound on partitions planned per collection during verification."
+        },
+        "minDocsPerPartition": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 25000,
+          "description": "Target minimum number of documents per verification partition."
+        },
+        "maxMismatches": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Maximum mismatches to tolerate before stopping verification early (0 means no limit)."
+        },
+        "samplePercent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 100,
+          "description": "Percentage of documents to compare (0..100; 100 for full compare, 0 for count-only)."
+        },
+        "onUnresolvedDlq": {
+          "type": "string",
+          "enum": [
+            "exclude_and_warn",
+            "fail"
+          ],
+          "default": "exclude_and_warn",
+          "description": "Behavior when unresolved DLQ records exist: exclude_and_warn (default) or fail."
+        }
+      }
     }
   },
   "$defs": {
