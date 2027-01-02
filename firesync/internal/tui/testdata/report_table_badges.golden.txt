@@ -1,0 +1,13 @@
+Subsystem Health Report  [node-a]
+==========================================================================
+Summary
+  Region           : us-central1
+  Checked At       : 2026-04-01T12:00:00Z
+  Note: 1 subsystem reported a failure.
+Checks
+  Subsystem     State   Latency  Details
+  ------------  ------  -------  ------------------
+  API Gateway   [PASS]  12ms     healthy
+  Cache Layer   [WARN]  145ms    elevated miss rate
+  Task Queue    [FAIL]  timeout
+  Metrics Sink  [PASS]           nominal

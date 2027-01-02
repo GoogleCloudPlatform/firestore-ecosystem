@@ -1,0 +1,6 @@
+Execution
+  Mode                 : streaming
+  Batch Size           : 500
+Resilience
+  Checkpoint Interval  : 00:30
+  Snapshot Compression : zstd

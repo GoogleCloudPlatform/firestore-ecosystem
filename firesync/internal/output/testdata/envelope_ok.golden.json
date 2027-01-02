@@ -1,0 +1,17 @@
+{
+  "output_version": 1,
+  "command": "job inspect",
+  "status": "ok",
+  "data": {
+    "id": "job-42",
+    "state": "READY",
+    "query": "count > 0 && count < 100",
+    "processed": 1250,
+    "total": 5000
+  },
+  "error": null,
+  "next_actions": [
+    "job run --id job-42",
+    "job logs --id job-42"
+  ]
+}
