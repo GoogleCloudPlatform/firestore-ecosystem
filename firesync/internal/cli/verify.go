@@ -17,9 +17,13 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/output"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/tools/verify"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	ucli "github.com/urfave/cli/v3"
 )
 
@@ -60,8 +64,39 @@ func runVerifyStart(ctx context.Context, cmd *ucli.Command) error {
 	if strings.TrimSpace(cfgPath) == "" {
 		return usageErrorf("invalid --%s: path must not be empty or whitespace-only", flagConfig)
 	}
-	if _, err := config.LoadSync(cfgPath); err != nil {
+	cfg, err := config.LoadSync(cfgPath)
+	if err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
-	return unimplementedAction(ctx, cmd)
+
+	jsonMode := cmd.Bool("json")
+	log := logger.New()
+	if jsonMode {
+		log.SetOutput(io.Discard)
+	} else {
+		log.SetOutput(cmd.Root().Writer)
+	}
+
+	v := verify.New(cfg.Sync, verify.OptionsFromConfig(cfg.Sync), log)
+	summary, err := v.Run(ctx)
+	if err != nil {
+		return err
+	}
+	if summary.Status != verify.StatusMatch {
+		return fmt.Errorf("verification completed with status %s (missing_in_target=%d, extra_in_target=%d)",
+			summary.Status, summary.TotalMissingInTarget, summary.TotalExtraInTarget)
+	}
+	if jsonMode {
+		w := output.NewWriter(output.Config{
+			JSON:        true,
+			Out:         cmd.Root().Writer,
+			Err:         cmd.Root().ErrWriter,
+			ErrorPrefix: programName,
+		})
+		return w.Render(output.Result{
+			Command: "verify start",
+			Data:    summary,
+		})
+	}
+	return nil
 }

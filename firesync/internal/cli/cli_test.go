@@ -1113,12 +1113,13 @@ verify:
 		}
 		assertSingleLineStderr(t, errOut, "verify.samplePercent")
 	})
+}
 
-	t.Run("valid_config_reaches_not_implemented_stub", func(t *testing.T) {
-		t.Parallel()
+func TestVerifyStartCommand_RunsVerifier(t *testing.T) {
+	t.Chdir(t.TempDir())
 
-		cfgPath := filepath.Join(t.TempDir(), "valid_verify.yaml")
-		const validYAML = `syncConfigVersion: 1
+	cfgPath := filepath.Join(t.TempDir(), "valid_verify.yaml")
+	const validYAML = `syncConfigVersion: 1
 spec:
   source:
     connectionStringFile: /run/secrets/source_mongo_uri
@@ -1132,34 +1133,29 @@ verify:
   samplePercent: 100
   onUnresolvedDlq: exclude_and_warn
 `
-		if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
-			t.Fatalf("os.WriteFile: %v", err)
-		}
+	if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
 
-		var runOut, runErr bytes.Buffer
-		err := cli.Run(t.Context(), []string{"verify", "start", "--config", cfgPath}, &runOut, &runErr)
-		if !errors.Is(err, cli.ErrNotImplemented) {
-			t.Fatalf("Run(verify start --config valid) err = %v, want errors.Is(_, cli.ErrNotImplemented)", err)
-		}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
-		code, out, errOut := executeCLI(t, "verify", "start", "-c", cfgPath)
-		if code != cli.ExitCodeRuntime {
-			t.Fatalf("Execute(verify start -c valid) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
-		}
-		if out != "" {
-			t.Errorf("stdout = %q, want empty", out)
-		}
-		assertSingleLineStderr(t, errOut, "firesync verify start", cli.ErrNotImplemented.Error())
+	var stdout, stderr bytes.Buffer
+	code := cli.Execute(ctx, []string{"verify", "start", "-c", cfgPath}, &stdout, &stderr)
+	if code != cli.ExitCodeRuntime {
+		t.Fatalf("Execute(verify start, canceled ctx) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, stderr.String())
+	}
+	assertSingleLineStderr(t, stderr.String(), "verification completed with status INCOMPLETE")
 
-		jCode, jOut, jErr := executeCLI(t, "--json", "verify", "start", "-c", cfgPath)
-		if jCode != cli.ExitCodeRuntime {
-			t.Fatalf("Execute(--json verify start -c valid) exit code = %d, want %d; stderr = %q", jCode, cli.ExitCodeRuntime, jErr)
-		}
-		errDetail := assertJSONErrorEnvelope(t, jOut, jErr, "verify start", output.CodeNotImplemented)
-		if !strings.Contains(errDetail.Message, "firesync verify start") || !strings.Contains(errDetail.Message, cli.ErrNotImplemented.Error()) {
-			t.Errorf("Error.Message = %q, want substrings %q and %q", errDetail.Message, "firesync verify start", cli.ErrNotImplemented.Error())
-		}
-	})
+	var jOut, jErr bytes.Buffer
+	jCode := cli.Execute(ctx, []string{"--json", "verify", "start", "-c", cfgPath}, &jOut, &jErr)
+	if jCode != cli.ExitCodeRuntime {
+		t.Fatalf("Execute(--json verify start, canceled ctx) exit code = %d, want %d; stderr = %q", jCode, cli.ExitCodeRuntime, jErr.String())
+	}
+	errDetail := assertJSONErrorEnvelope(t, jOut.String(), jErr.String(), "verify start", output.CodeInternalError)
+	if !strings.Contains(errDetail.Message, "verification completed with status INCOMPLETE") {
+		t.Errorf("Error.Message = %q, want substring %q", errDetail.Message, "verification completed with status INCOMPLETE")
+	}
 }
 
 func TestVerifyStartCommand_DefaultConfigPath(t *testing.T) {
@@ -1193,19 +1189,14 @@ spec:
 			t.Fatalf("os.WriteFile: %v", err)
 		}
 
-		var runOut, runErr bytes.Buffer
-		err := cli.Run(t.Context(), []string{"verify", "start"}, &runOut, &runErr)
-		if !errors.Is(err, cli.ErrNotImplemented) {
-			t.Fatalf("Run(verify start) err = %v, want errors.Is(_, cli.ErrNotImplemented)", err)
-		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
 
-		code, out, errOut := executeCLI(t, "verify", "start")
+		var stdout, stderr bytes.Buffer
+		code := cli.Execute(ctx, []string{"verify", "start"}, &stdout, &stderr)
 		if code != cli.ExitCodeRuntime {
-			t.Fatalf("Execute(verify start) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, errOut)
+			t.Fatalf("Execute(verify start, canceled ctx) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, stderr.String())
 		}
-		if out != "" {
-			t.Errorf("stdout = %q, want empty", out)
-		}
-		assertSingleLineStderr(t, errOut, "firesync verify start", cli.ErrNotImplemented.Error())
+		assertSingleLineStderr(t, stderr.String(), "verification completed with status INCOMPLETE")
 	})
 }
