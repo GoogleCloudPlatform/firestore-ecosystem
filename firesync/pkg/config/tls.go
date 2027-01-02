@@ -157,19 +157,38 @@ func (c *Config) endpointConnections() []endpointConn {
 	return out
 }
 
+// ValidateConnectionTransport validates a single endpoint connection URI against
+// FireSync's TLS 1.2+ transport security policy. When allowInsecure is false,
+// plaintext or weakened-TLS URIs return a sanitized error; when allowInsecure is
+// true, they return a sanitized warning string and a nil error.
+func ValidateConnectionTransport(label, uri string, allowInsecure bool) (string, error) {
+	issues, err := InspectConnectionTransport(uri)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", label, err)
+	}
+	if len(issues) == 0 {
+		return "", nil
+	}
+	sanitized := SanitizeConnectionString(uri)
+	if !allowInsecure {
+		return "", fmt.Errorf(
+			"%s (%q) rejected by transport security policy (%s): enable TLS 1.2+ (for example ?tls=true or mongodb+srv://) or pass -allow-insecure-transport / set \"allowInsecureTransport\": true for local or debug environments",
+			label, sanitized, strings.Join(issues, "; "),
+		)
+	}
+	return fmt.Sprintf(
+		"%s (%q) is using insecure transport (%s); allowInsecureTransport/-allow-insecure-transport is active and must not be used in production",
+		label, sanitized, strings.Join(issues, "; "),
+	), nil
+}
+
 // ValidateTransportSecurity verifies that all configured source and target connection
 // strings use valid TLS 1.2+ transport unless AllowInsecureTransport is true.
 func (c *Config) ValidateTransportSecurity() error {
 	for _, ep := range c.endpointConnections() {
-		issues, err := InspectConnectionTransport(ep.uri)
-		if err != nil {
-			return fmt.Errorf("database pair %d %s connectionString: %w", ep.pairIndex, ep.role, err)
-		}
-		if len(issues) > 0 && !c.AllowInsecureTransport {
-			return fmt.Errorf(
-				"database pair %d %s connectionString (%q) rejected by transport security policy (%s): enable TLS 1.2+ (for example ?tls=true or mongodb+srv://) or pass -allow-insecure-transport / set \"allowInsecureTransport\": true for local or debug environments",
-				ep.pairIndex, ep.role, SanitizeConnectionString(ep.uri), strings.Join(issues, "; "),
-			)
+		label := fmt.Sprintf("database pair %d %s connectionString", ep.pairIndex, ep.role)
+		if _, err := ValidateConnectionTransport(label, ep.uri, c.AllowInsecureTransport); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -183,14 +202,10 @@ func (c *Config) InsecureTransportWarnings() []string {
 	}
 	var warnings []string
 	for _, ep := range c.endpointConnections() {
-		issues, err := InspectConnectionTransport(ep.uri)
-		if err != nil || len(issues) == 0 {
-			continue
+		label := fmt.Sprintf("database pair %d %s", ep.pairIndex, ep.role)
+		if warn, err := ValidateConnectionTransport(label, ep.uri, true); err == nil && warn != "" {
+			warnings = append(warnings, warn)
 		}
-		warnings = append(warnings, fmt.Sprintf(
-			"database pair %d %s (%q) is using insecure transport (%s); allowInsecureTransport/-allow-insecure-transport is active and must not be used in production",
-			ep.pairIndex, ep.role, SanitizeConnectionString(ep.uri), strings.Join(issues, "; "),
-		))
 	}
 	return warnings
 }

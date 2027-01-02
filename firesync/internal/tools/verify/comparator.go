@@ -20,6 +20,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
 )
 
 // SliceResult holds the verification counts and optional error for one slice.
@@ -75,7 +77,18 @@ func decodeRawID(raw bson.Raw) (idRecord, error) {
 	if err := rawID.Unmarshal(&id); err != nil {
 		return idRecord{}, fmt.Errorf("failed unmarshaling _id: %w", err)
 	}
-	return idRecord{ID: id, IDKey: bsonIDKey(rawID)}, nil
+	targetID, converted := migration.TargetDocumentID(id)
+	if !converted {
+		return idRecord{ID: id, IDKey: bsonIDKey(rawID)}, nil
+	}
+	valType, valBytes, err := bson.MarshalValue(targetID)
+	if err != nil {
+		return idRecord{}, fmt.Errorf("failed marshaling transformed _id: %w", err)
+	}
+	return idRecord{
+		ID:    targetID,
+		IDKey: bsonIDKey(bson.RawValue{Type: valType, Value: valBytes}),
+	}, nil
 }
 
 // bsonIDKey builds a comparable, collision-free Go map key from a raw BSON _id value.

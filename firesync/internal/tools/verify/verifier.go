@@ -21,15 +21,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/config"
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
+	pkgconfig "github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/config"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/db"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/logger"
 	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/pkg/migration"
@@ -50,6 +54,7 @@ const defaultPartitionSampleSize = 1000
 // Options holds runtime parameters for a verification run.
 type Options struct {
 	RunID                      string
+	OutputDir                  string // Optional base output directory (defaults to <stateDir>/verify)
 	Workers                    int
 	BatchSize                  int
 	MaxPartitionsPerCollection int
@@ -118,11 +123,53 @@ type sliceWork struct {
 	filter  bson.D
 }
 
+type mismatchTracker struct {
+	limit   int64
+	count   atomic.Int64
+	reached atomic.Bool
+	cancel  context.CancelFunc
+}
+
+func newMismatchTracker(limit int, cancel context.CancelFunc) *mismatchTracker {
+	if limit <= 0 {
+		return nil
+	}
+	return &mismatchTracker{
+		limit:  int64(limit),
+		cancel: cancel,
+	}
+}
+
+func (m *mismatchTracker) add(n int64) bool {
+	if m == nil || n <= 0 {
+		return false
+	}
+	if m.count.Add(n) >= m.limit {
+		m.reached.Store(true)
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return true
+	}
+	return false
+}
+
+func (m *mismatchTracker) exceeded() bool {
+	return m != nil && m.reached.Load()
+}
+
 // Run executes ID-only verification across all configured DatabasePairs and writes
 // validation_summary.json and collection_stats.jsonl.
 func (v *Verifier) Run(ctx context.Context) (*ValidationSummary, error) {
+	if v.cfg == nil {
+		return nil, fmt.Errorf("verifier config must not be nil")
+	}
 	startTime := time.Now().UTC()
-	writer, err := NewReportWriter(DefaultOutputDir, v.opts.RunID)
+	outputDir := v.opts.OutputDir
+	if strings.TrimSpace(outputDir) == "" {
+		outputDir = filepath.Join(state.ResolveDir(v.cfg.Spec.StateDir), DefaultOutputSubdir)
+	}
+	writer, err := NewReportWriter(outputDir, v.opts.RunID)
 	if err != nil {
 		return nil, err
 	}
@@ -148,29 +195,45 @@ func (v *Verifier) Run(ctx context.Context) (*ValidationSummary, error) {
 		if err != nil {
 			return nil, fmt.Errorf("source connection string file failed: %w", err)
 		}
+		if err := validateEndpointTransport("source", srcURI); err != nil {
+			return nil, err
+		}
 		tgtURI, err := readConnectionStringFile(v.cfg.Spec.Target.ConnectionStringFile)
 		if err != nil {
 			return nil, fmt.Errorf("target connection string file failed: %w", err)
+		}
+		if err := validateEndpointTransport("target", tgtURI); err != nil {
+			return nil, err
 		}
 
 		srcConn, err := db.NewMongoDB(srcURI, v.cfg.Spec.Source.Database, 4, poolSize, 0, nil, v.log)
 		if err != nil {
 			return nil, fmt.Errorf("source connection failed: %w", err)
 		}
+		defer closeConnections(srcConn)
+
 		tgtConn, err := db.NewMongoDB(tgtURI, v.cfg.Spec.Target.Database, 4, poolSize, 0, nil, v.log)
 		if err != nil {
-			_ = srcConn.Close(ctx)
 			return nil, fmt.Errorf("target connection failed: %w", err)
 		}
+		defer closeConnections(tgtConn)
 
 		srcMongo := srcConn.GetClient().Database(v.cfg.Spec.Source.Database)
 		tgtMongo := tgtConn.GetClient().Database(v.cfg.Spec.Target.Database)
 
 		collections, err := resolveCollections(ctx, srcMongo, v.cfg.Spec.Collections)
 		if err != nil {
-			_ = srcConn.Close(ctx)
-			_ = tgtConn.Close(ctx)
 			return nil, fmt.Errorf("collection discovery failed: %w", err)
+		}
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		tracker := newMismatchTracker(v.opts.MaxMismatches, cancelRun)
+		compTracksBatches := false
+		if batchComp, ok := v.comparator.(*BatchInIDComparator); ok && tracker != nil {
+			batchComp.onMismatch = tracker.add
+			defer func() { batchComp.onMismatch = nil }()
+			compTracksBatches = true
 		}
 
 		for _, cp := range collections {
@@ -178,7 +241,11 @@ func (v *Verifier) Run(ctx context.Context) (*ValidationSummary, error) {
 				summary.Status = StatusIncomplete
 				break
 			}
-			stat := v.verifyCollection(ctx, srcMongo, tgtMongo, cp)
+			if tracker.exceeded() {
+				v.log.Warnf("Stopping verification early: reached maxMismatches limit (%d)", v.opts.MaxMismatches)
+				break
+			}
+			stat := v.verifyCollection(ctx, runCtx, srcMongo, tgtMongo, cp, tracker, compTracksBatches)
 			allStats = append(allStats, stat)
 
 			summary.TotalCollections++
@@ -197,11 +264,6 @@ func (v *Verifier) Run(ctx context.Context) (*ValidationSummary, error) {
 				summary.IncompleteCollections++
 			}
 		}
-
-		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = srcConn.Close(closeCtx)
-		_ = tgtConn.Close(closeCtx)
-		cancel()
 	}
 
 	summary.EndTimestamp = time.Now().UTC()
@@ -225,11 +287,18 @@ func (v *Verifier) Run(ctx context.Context) (*ValidationSummary, error) {
 }
 
 func (v *Verifier) verifyCollection(
-	ctx context.Context,
+	parentCtx context.Context,
+	runCtx context.Context,
 	srcDB *mongo.Database,
 	tgtDB *mongo.Database,
 	cp CollectionPair,
+	tracker *mismatchTracker,
+	compTracksBatches bool,
 ) CollectionStat {
+	if v.opts.SamplePercent == 0 {
+		return v.verifyCollectionCountOnly(parentCtx, runCtx, srcDB, tgtDB, cp, tracker)
+	}
+
 	collStart := time.Now().UTC()
 	srcColl := srcDB.Collection(cp.Source)
 	tgtColl := tgtDB.Collection(cp.Target)
@@ -242,7 +311,7 @@ func (v *Verifier) verifyCollection(
 		defaultPartitionSampleSize,
 		"auto",
 	)
-	filters, err := partitioner.Partition(ctx)
+	filters, err := partitioner.Partition(runCtx)
 	if err != nil {
 		v.log.Warnf("Partitioning %s.%s failed (%v); falling back to single slice", srcDB.Name(), cp.Source, err)
 		filters = []bson.D{{}}
@@ -278,28 +347,38 @@ func (v *Verifier) verifyCollection(
 		go func() {
 			defer wg.Done()
 			for work := range workCh {
-				if ctx.Err() != nil {
+				if tracker.exceeded() && parentCtx.Err() == nil {
+					return
+				}
+				if runCtx.Err() != nil {
 					mu.Lock()
 					failed++
 					mu.Unlock()
 					return
 				}
-				out := v.comparator.CompareSlice(ctx, srcColl, tgtColl, work.filter)
+				out := v.comparator.CompareSlice(runCtx, srcColl, tgtColl, work.filter)
 				if out.Err != nil {
+					if tracker.exceeded() && parentCtx.Err() == nil {
+						return
+					}
 					v.log.Errorf("Slice %s failed: %v", work.sliceID, out.Err)
 					mu.Lock()
 					failed++
 					mu.Unlock()
 					continue
 				}
+				sliceMismatches := out.Missing + out.Extra
 				mu.Lock()
 				stat.SourceDocCount += out.SourceCount
 				stat.TargetDocCount += out.TargetCount
 				stat.MatchedDocCount += out.Matched
 				stat.MissingInTarget += out.Missing
 				stat.ExtraInTarget += out.Extra
-				stat.MismatchedDocCount += out.Missing + out.Extra
+				stat.MismatchedDocCount += sliceMismatches
 				mu.Unlock()
+				if !compTracksBatches && sliceMismatches > 0 {
+					tracker.add(sliceMismatches)
+				}
 			}
 		}()
 	}
@@ -310,12 +389,101 @@ func (v *Verifier) verifyCollection(
 		stat.SourceDocCount, stat.MatchedDocCount, stat.MissingInTarget)
 
 	stat.EndTimestamp = time.Now().UTC()
-	if failed > 0 || ctx.Err() != nil {
+	if failed > 0 || parentCtx.Err() != nil {
 		stat.Status = StatusIncomplete
 	} else if stat.MismatchedDocCount > 0 {
 		stat.Status = StatusMismatch
 	} else {
 		stat.Status = StatusMatch
+	}
+	return stat
+}
+
+func (v *Verifier) verifyCollectionCountOnly(
+	parentCtx context.Context,
+	runCtx context.Context,
+	srcDB *mongo.Database,
+	tgtDB *mongo.Database,
+	cp CollectionPair,
+	tracker *mismatchTracker,
+) CollectionStat {
+	collStart := time.Now().UTC()
+	srcColl := srcDB.Collection(cp.Source)
+	tgtColl := tgtDB.Collection(cp.Target)
+
+	srcCount, err := srcColl.CountDocuments(runCtx, bson.D{})
+	if err != nil {
+		v.log.Errorf("CountDocuments failed for source %s.%s: %v", srcDB.Name(), cp.Source, err)
+		return CollectionStat{
+			RunID:            v.opts.RunID,
+			SourceDatabase:   srcDB.Name(),
+			TargetDatabase:   tgtDB.Name(),
+			SourceCollection: cp.Source,
+			TargetCollection: cp.Target,
+			Status:           StatusIncomplete,
+			StartTimestamp:   collStart,
+			EndTimestamp:     time.Now().UTC(),
+		}
+	}
+
+	tgtCount, err := tgtColl.CountDocuments(runCtx, bson.D{})
+	if err != nil {
+		v.log.Errorf("CountDocuments failed for target %s.%s: %v", tgtDB.Name(), cp.Target, err)
+		return CollectionStat{
+			RunID:            v.opts.RunID,
+			SourceDatabase:   srcDB.Name(),
+			TargetDatabase:   tgtDB.Name(),
+			SourceCollection: cp.Source,
+			TargetCollection: cp.Target,
+			SourceDocCount:   srcCount,
+			Status:           StatusIncomplete,
+			StartTimestamp:   collStart,
+			EndTimestamp:     time.Now().UTC(),
+		}
+	}
+
+	stat := buildCountOnlyStat(v.opts.RunID, srcDB.Name(), tgtDB.Name(), cp, srcCount, tgtCount, collStart, time.Now().UTC())
+	if parentCtx.Err() != nil {
+		stat.Status = StatusIncomplete
+	}
+	if stat.MismatchedDocCount > 0 {
+		tracker.add(stat.MismatchedDocCount)
+	}
+	v.log.Infof("Count-only verification finished for %s.%s in %.2fs (source=%d target=%d status=%s)",
+		srcDB.Name(), cp.Source, time.Since(collStart).Seconds(),
+		stat.SourceDocCount, stat.TargetDocCount, stat.Status)
+	return stat
+}
+
+func buildCountOnlyStat(
+	runID, srcDB, tgtDB string,
+	cp CollectionPair,
+	srcCount, tgtCount int64,
+	start, end time.Time,
+) CollectionStat {
+	stat := CollectionStat{
+		RunID:            runID,
+		SourceDatabase:   srcDB,
+		TargetDatabase:   tgtDB,
+		SourceCollection: cp.Source,
+		TargetCollection: cp.Target,
+		SourceDocCount:   srcCount,
+		TargetDocCount:   tgtCount,
+		Status:           StatusMatch,
+		StartTimestamp:   start,
+		EndTimestamp:     end,
+	}
+	switch {
+	case srcCount > tgtCount:
+		diff := srcCount - tgtCount
+		stat.MissingInTarget = diff
+		stat.MismatchedDocCount = diff
+		stat.Status = StatusMismatch
+	case tgtCount > srcCount:
+		diff := tgtCount - srcCount
+		stat.ExtraInTarget = diff
+		stat.MismatchedDocCount = diff
+		stat.Status = StatusMismatch
 	}
 	return stat
 }
@@ -366,6 +534,18 @@ func extractFilterType(f bson.D) (string, bool) {
 	return "", false
 }
 
+// closeConnections closes each non-nil MongoDB connection using a short
+// background timeout so cleanup succeeds even when the caller context is canceled.
+func closeConnections(conns ...*db.MongoDB) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, conn := range conns {
+		if conn != nil {
+			_ = conn.Close(closeCtx)
+		}
+	}
+}
+
 func readConnectionStringFile(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -376,6 +556,13 @@ func readConnectionStringFile(path string) (string, error) {
 		return "", fmt.Errorf("connection string file %q is empty", path)
 	}
 	return uri, nil
+}
+
+// validateEndpointTransport enforces TLS 1.2+ transport security on source/target URIs
+// via the shared pkg/config.ValidateConnectionTransport helper used by migration tooling.
+func validateEndpointTransport(role, uri string) error {
+	_, err := pkgconfig.ValidateConnectionTransport(role+" connectionString", uri, false)
+	return err
 }
 
 func resolveCollections(ctx context.Context, sourceDB *mongo.Database, configured config.CollectionsConfig) ([]CollectionPair, error) {

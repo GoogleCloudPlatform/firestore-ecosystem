@@ -21,19 +21,24 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/GoogleCloudPlatform/firestore-ecosystem/firesync/internal/state"
 )
 
-// DefaultOutputDir is the fixed base directory where verification reports are written.
-const DefaultOutputDir = "./verify_output"
+// DefaultOutputSubdir is the subdirectory under stateDir where verification reports are written.
+const DefaultOutputSubdir = "verify"
+
+// DefaultOutputDir is the fallback base directory used when no stateDir or OutputDir is supplied.
+var DefaultOutputDir = filepath.Join(state.DefaultStateDir, DefaultOutputSubdir)
 
 const (
-	dirPerm  os.FileMode = 0o755 // rwxr-xr-x
-	filePerm os.FileMode = 0o644 // rw-r--r--
+	dirPerm  os.FileMode = 0o700 // rwx------
+	filePerm os.FileMode = 0o600 // rw-------
 )
 
 // ReportWriter persists verification reports under:
 //
-//	./verify_output/<runID>/
+//	<stateDir>/verify/<runID>/
 //	  ├── validation_summary.json
 //	  └── collection_stats.jsonl
 type ReportWriter struct {

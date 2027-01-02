@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,12 +103,24 @@ func TestReportWriter_Outputs(t *testing.T) {
 		t.Fatalf("WriteSummary failed: %v", err)
 	}
 
+	dirInfo, err := os.Stat(writer.RunDir())
+	if err != nil {
+		t.Fatalf("expected run directory %s: %v", writer.RunDir(), err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("run directory perm = %04o, want 0700", perm)
+	}
+
 	for _, rel := range []string{
 		"validation_summary.json",
 		"collection_stats.jsonl",
 	} {
-		if _, err := os.Stat(filepath.Join(writer.RunDir(), rel)); err != nil {
+		info, err := os.Stat(filepath.Join(writer.RunDir(), rel))
+		if err != nil {
 			t.Fatalf("expected output file %s: %v", rel, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("output file %s perm = %04o, want 0600", rel, perm)
 		}
 	}
 }
@@ -127,10 +140,59 @@ func TestDecodeRawID_CompoundID(t *testing.T) {
 	cid := bson.D{{Key: "tenant", Value: "t1"}, {Key: "seq", Value: int32(42)}}
 	rec := mustIDRecord(t, cid)
 	if _, ok := rec.ID.(bson.D); !ok {
-		t.Fatalf("expected compound _id to decode as bson.D, got %T", rec.ID)
+		t.Fatalf("expected valid compound _id to decode as bson.D, got %T", rec.ID)
 	}
 	if rec.IDKey == "" {
 		t.Fatalf("expected non-empty IDKey for compound _id")
+	}
+}
+
+func TestDecodeRawID_TransformsUnsupportedIDs(t *testing.T) {
+	dec, err := primitive.ParseDecimal128("12.34")
+	if err != nil {
+		t.Fatalf("ParseDecimal128 failed: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		srcID  any
+		wantID string
+	}{
+		{
+			name:   "datetime",
+			srcID:  primitive.DateTime(1700000000000),
+			wantID: "_converted:datetime:1700000000000",
+		},
+		{
+			name:   "timestamp",
+			srcID:  primitive.Timestamp{T: 1700000000, I: 3},
+			wantID: "_converted:timestamp:1700000000_3",
+		},
+		{
+			name:   "decimal128",
+			srcID:  dec,
+			wantID: "_converted:decimal128:12.34",
+		},
+		{
+			name:   "invalid_composite_dollar_key",
+			srcID:  bson.D{{Key: "$bad", Value: int32(1)}},
+			wantID: `_converted:document:{"$bad":1}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := mustIDRecord(t, tc.srcID)
+			got, ok := rec.ID.(string)
+			if !ok || got != tc.wantID {
+				t.Fatalf("decodeRawID(%s).ID = %#v, want %q", tc.name, rec.ID, tc.wantID)
+			}
+			// IDKey must match the raw BSON string key stored on Target.
+			tgtRec := mustIDRecord(t, tc.wantID)
+			if rec.IDKey != tgtRec.IDKey {
+				t.Fatalf("transformed IDKey %q != target string IDKey %q", rec.IDKey, tgtRec.IDKey)
+			}
+		})
 	}
 }
 
@@ -189,7 +251,7 @@ func TestCompareBatchInIDStream(t *testing.T) {
 		return found, nil
 	}
 
-	res := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 2, 100, lookup)
+	res := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 2, 100, nil, lookup)
 	if res.Err != nil {
 		t.Fatalf("unexpected error: %v", res.Err)
 	}
@@ -217,7 +279,7 @@ func TestCompareBatchInIDStream_Sampling(t *testing.T) {
 			lookups++
 			return nil, nil
 		}
-		res := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 0, lookup)
+		res := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 0, nil, lookup)
 		if res.Err != nil {
 			t.Fatalf("unexpected error: %v", res.Err)
 		}
@@ -245,8 +307,8 @@ func TestCompareBatchInIDStream_Sampling(t *testing.T) {
 			}
 			return found, nil
 		}
-		res1 := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 50, lookup)
-		res2 := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 50, lookup)
+		res1 := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 50, nil, lookup)
+		res2 := compareBatchInIDStream(context.Background(), &sliceIDStream{items: srcIDs}, 10, 50, nil, lookup)
 		if res1.Err != nil || res2.Err != nil {
 			t.Fatalf("unexpected errors: %v, %v", res1.Err, res2.Err)
 		}
@@ -263,6 +325,45 @@ func TestCompareBatchInIDStream_Sampling(t *testing.T) {
 			t.Fatalf("Missing = %d, want 0", res1.Missing)
 		}
 	})
+}
+
+func TestCompareBatchInIDStream_MaxMismatches(t *testing.T) {
+	srcIDs := make([]idRecord, 10)
+	for i := range 10 {
+		srcIDs[i] = mustIDRecord(t, int64(i))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tracker := newMismatchTracker(3, cancel)
+
+	var batches int
+	lookup := func(_ context.Context, _ []any) (map[string]struct{}, error) {
+		batches++
+		// Empty target: every source doc is missing (2 mismatches per batch of 2).
+		return map[string]struct{}{}, nil
+	}
+
+	res := compareBatchInIDStream(ctx, &sliceIDStream{items: srcIDs}, 2, 100, tracker.add, lookup)
+	if res.Err != nil {
+		t.Fatalf("unexpected error on early stop: %v", res.Err)
+	}
+	if !tracker.exceeded() {
+		t.Fatalf("expected mismatchTracker.exceeded() == true")
+	}
+	if ctx.Err() == nil {
+		t.Fatalf("expected derived context to be canceled once maxMismatches reached")
+	}
+	if batches != 2 {
+		t.Fatalf("expected early stop after 2 batches (4 mismatches >= limit 3), got %d batches", batches)
+	}
+	if res.SourceCount != 4 || res.Missing != 4 || res.Matched != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	if unlimited := newMismatchTracker(0, cancel); unlimited != nil {
+		t.Fatalf("expected nil tracker for limit=0, got %+v", unlimited)
+	}
 }
 
 func TestOptionsFromConfig(t *testing.T) {
@@ -302,4 +403,74 @@ func TestGenerateRunID_Deterministic(t *testing.T) {
 	if got != want {
 		t.Fatalf("generateRunID() = %q, want %q", got, want)
 	}
+}
+
+func TestVerifier_RunNilConfig(t *testing.T) {
+	v := New(nil, Options{}, nil)
+	if _, err := v.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "config must not be nil") {
+		t.Fatalf("Run(nil cfg) err = %v, want nil config error", err)
+	}
+}
+
+func TestBuildCountOnlyStat(t *testing.T) {
+	now := time.Now().UTC()
+	cp := CollectionPair{Source: "orders", Target: "orders"}
+
+	t.Run("equal_counts_match", func(t *testing.T) {
+		stat := buildCountOnlyStat("run-1", "src", "tgt", cp, 42, 42, now, now)
+		if stat.Status != StatusMatch || stat.SourceDocCount != 42 || stat.TargetDocCount != 42 || stat.MismatchedDocCount != 0 {
+			t.Fatalf("unexpected stat: %+v", stat)
+		}
+	})
+
+	t.Run("empty_target_is_mismatch_not_match", func(t *testing.T) {
+		stat := buildCountOnlyStat("run-1", "src", "tgt", cp, 100, 0, now, now)
+		if stat.Status != StatusMismatch || stat.MissingInTarget != 100 || stat.MismatchedDocCount != 100 || stat.ExtraInTarget != 0 {
+			t.Fatalf("unexpected stat: %+v", stat)
+		}
+	})
+
+	t.Run("extra_in_target_is_mismatch", func(t *testing.T) {
+		stat := buildCountOnlyStat("run-1", "src", "tgt", cp, 10, 15, now, now)
+		if stat.Status != StatusMismatch || stat.ExtraInTarget != 5 || stat.MismatchedDocCount != 5 || stat.MissingInTarget != 0 {
+			t.Fatalf("unexpected stat: %+v", stat)
+		}
+	})
+}
+
+func TestValidateEndpointTransport(t *testing.T) {
+	t.Run("accepts_tls_and_srv_uris", func(t *testing.T) {
+		for _, uri := range []string{
+			"mongodb://user:secret@localhost:27017/?tls=true",
+			"mongodb+srv://user:secret@cluster.example.net/db",
+		} {
+			if err := validateEndpointTransport("source", uri); err != nil {
+				t.Errorf("validateEndpointTransport(%q) unexpected error: %v", uri, err)
+			}
+		}
+	})
+
+	t.Run("rejects_plaintext_and_weakened_tls_without_leaking_credentials", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			uri  string
+		}{
+			{name: "plaintext", uri: "mongodb://alice:supersecret@localhost:27017/db"},
+			{name: "tls_insecure", uri: "mongodb://alice:supersecret@localhost:27017/db?tls=true&tlsInsecure=true"},
+			{name: "invalid_certs", uri: "mongodb://alice:supersecret@localhost:27017/db?tls=true&tlsAllowInvalidCertificates=true"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validateEndpointTransport("source", tc.uri)
+				if err == nil {
+					t.Fatalf("expected transport security error for %s, got nil", tc.name)
+				}
+				if strings.Contains(err.Error(), "supersecret") {
+					t.Fatalf("error leaked raw credential: %q", err.Error())
+				}
+				if !strings.Contains(err.Error(), "transport security policy") {
+					t.Errorf("error = %q, want transport security policy message", err.Error())
+				}
+			})
+		}
+	})
 }

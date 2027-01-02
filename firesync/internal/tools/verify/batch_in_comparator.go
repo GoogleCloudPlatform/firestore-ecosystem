@@ -31,6 +31,9 @@ import (
 type BatchInIDComparator struct {
 	BatchSize     int
 	SamplePercent int
+	MaxMismatches int // Maximum mismatches before stopping early (0 means no limit)
+
+	onMismatch func(int64) bool // optional shared tracker callback set by Verifier
 }
 
 // NewBatchInIDComparator creates a BatchInIDComparator with the given cursor/$in batch size
@@ -74,7 +77,16 @@ func (c *BatchInIDComparator) CompareSlice(
 	defer srcCur.Close(ctx)
 
 	srcStream := &mongoIDStream{ctx: ctx, cur: srcCur, side: "source"}
-	return compareBatchInIDStream(ctx, srcStream, batchSize, c.SamplePercent, func(ctx context.Context, ids []any) (map[string]struct{}, error) {
+	onMismatch := c.onMismatch
+	if onMismatch == nil && c.MaxMismatches > 0 {
+		var seen int64
+		limit := int64(c.MaxMismatches)
+		onMismatch = func(n int64) bool {
+			seen += n
+			return seen >= limit
+		}
+	}
+	return compareBatchInIDStream(ctx, srcStream, batchSize, c.SamplePercent, onMismatch, func(ctx context.Context, ids []any) (map[string]struct{}, error) {
 		return lookupTargetIDs(ctx, tgtColl, ids)
 	})
 }
@@ -120,11 +132,13 @@ func compareBatchInIDStream(
 	src idStream,
 	batchSize int,
 	samplePercent int,
+	onMismatch func(int64) bool,
 	lookupTarget idBatchLookupFn,
 ) SliceResult {
 	var out SliceResult
 	batch := make([]idRecord, 0, batchSize)
 	ids := make([]any, 0, batchSize)
+	stopEarly := false
 
 	flush := func() error {
 		if len(batch) == 0 {
@@ -152,10 +166,17 @@ func compareBatchInIDStream(
 
 		batch = batch[:0]
 		ids = ids[:0]
+
+		if missing > 0 && onMismatch != nil && onMismatch(missing) {
+			stopEarly = true
+		}
 		return nil
 	}
 
 	for {
+		if stopEarly {
+			break
+		}
 		if ctx.Err() != nil {
 			out.Err = ctx.Err()
 			return out
@@ -183,8 +204,10 @@ func compareBatchInIDStream(
 		}
 	}
 
-	if err := flush(); err != nil {
-		out.Err = err
+	if !stopEarly {
+		if err := flush(); err != nil {
+			out.Err = err
+		}
 	}
 	return out
 }

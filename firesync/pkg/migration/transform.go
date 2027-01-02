@@ -357,6 +357,17 @@ func isValidCompositeIDValue(v interface{}, depth int) bool {
 	}
 }
 
+// TargetDocumentID returns the _id value written to target Firestore for a
+// source document _id when invalid _id conversion is enabled. Valid _id types
+// are returned unchanged (converted=false); unsupported _id types are
+// deterministically serialized to their "_converted:..." string (converted=true).
+func TargetDocumentID(id any) (any, bool) {
+	if isValidIDType(id) {
+		return id, false
+	}
+	return serializeIDDeterministically(id), true
+}
+
 func isValidIDType(id interface{}) bool {
 	switch val := id.(type) {
 	case primitive.ObjectID,

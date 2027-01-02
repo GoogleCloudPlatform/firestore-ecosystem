@@ -1146,6 +1146,16 @@ verify:
 		t.Fatalf("Execute(verify start, canceled ctx) exit code = %d, want %d; stderr = %q", code, cli.ExitCodeRuntime, stderr.String())
 	}
 	assertSingleLineStderr(t, stderr.String(), "verification completed with status INCOMPLETE")
+
+	var jOut, jErr bytes.Buffer
+	jCode := cli.Execute(ctx, []string{"--json", "verify", "start", "-c", cfgPath}, &jOut, &jErr)
+	if jCode != cli.ExitCodeRuntime {
+		t.Fatalf("Execute(--json verify start, canceled ctx) exit code = %d, want %d; stderr = %q", jCode, cli.ExitCodeRuntime, jErr.String())
+	}
+	errDetail := assertJSONErrorEnvelope(t, jOut.String(), jErr.String(), "verify start", output.CodeInternalError)
+	if !strings.Contains(errDetail.Message, "verification completed with status INCOMPLETE") {
+		t.Errorf("Error.Message = %q, want substring %q", errDetail.Message, "verification completed with status INCOMPLETE")
+	}
 }
 
 func TestVerifyStartCommand_DefaultConfigPath(t *testing.T) {
